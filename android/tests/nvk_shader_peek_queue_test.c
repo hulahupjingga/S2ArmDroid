@@ -12,18 +12,55 @@ static void queue_done(void *ctx, const struct rp_prog *p) {
     atomic_fetch_add(&callbacks, 1);
 }
 
+// 两组身份仅末字节不同。回调里重入同一身份，验证旧批次不会误摘新订阅。
+enum { WRITERS = 8 };
+static const uint8_t ids[2][32] = {{0}, {[31] = 1}};
+static _Atomic int seen[CAP + 1];
+static void cancelled(void *ctx, const struct rp_prog *p) {
+    const uintptr_t i = (uintptr_t)ctx;
+    assert(!p && i <= CAP && atomic_fetch_add(&seen[i], 1) == 0);
+    if (i == 0) {
+        pthread_mutex_lock(&g_progs_mu);
+        assert(!peek_sub_add_locked(ids[0], g_progs_epoch, cancelled, (void *)(uintptr_t)CAP));
+        pthread_mutex_unlock(&g_progs_mu);
+    }
+}
+static void *subscribe(void *arg) {
+    for (uintptr_t i = (uintptr_t)arg; i < CAP; i += WRITERS) {
+        pthread_mutex_lock(&g_progs_mu);
+        assert(!peek_sub_add_locked(ids[i & 1], g_progs_epoch, cancelled, (void *)i));
+        pthread_mutex_unlock(&g_progs_mu);
+    }
+    return NULL;
+}
+static void subscriptions(void) {
+    pthread_t t[WRITERS];
+    for (uintptr_t i = 0; i < WRITERS; i++) assert(!pthread_create(&t[i], NULL, subscribe, (void *)i));
+    for (int i = 0; i < WRITERS; i++) assert(!pthread_join(t[i], NULL));
+    struct peek_batch batch;
+    pthread_mutex_lock(&g_progs_mu);
+    for (int w = 0; w < CAP / 64; w++) assert(g_sub_used[w] == UINT64_MAX);
+    assert(peek_sub_add_locked(ids[0], g_progs_epoch, cancelled, NULL) < 0);
+    const int n = peek_subs_detach_locked(ids[0], &batch);
+    assert(n == 64);
+    pthread_mutex_unlock(&g_progs_mu);
+    peek_subs_dispatch(&batch, n, 0, g_progs_epoch);
+    for (int i = 0; i < CAP; i++) assert(atomic_load(&seen[i]) == !(i & 1));
+    assert(!atomic_load(&seen[CAP]));
+    // 换代必须恰好撤销另一组 512 笔和回调内新增的 1 笔，且在锁外回调。
+    rp_shader_reset();
+    for (int i = 0; i <= CAP; i++) assert(atomic_load(&seen[i]) == 1);
+    for (int w = 0; w < CAP / 64; w++) assert(!g_sub_used[w] && !g_sub_reserved[w]);
+}
+
 int shader_peek_queue_test(void) {
-    assert(PEEK_FETCH_Q == CAP && PEEK_NOTIFY_Q == CAP && PEEK_SUB_MAX == 128);
+    assert(PEEK_FETCH_Q == CAP && PEEK_NOTIFY_Q == CAP && PEEK_SUB_MAX == CAP);
     assert(sizeof g_pf_queued / sizeof g_pf_queued[0] == CAP);
     assert(sizeof g_pf_used / sizeof g_pf_used[0] == CAP / 64);
     assert(!rp_shader_peek_fetch_busy());
+    subscriptions();
     uint8_t id[32] = {0};
     const uint64_t old = g_progs_epoch + 1;   // 模拟已失效的作业，不访问编译器
-    struct peek_sub detached[128];
-    for (int i = 0; i < 128; i++) assert(!peek_sub_add_locked(id, old, queue_done, NULL));
-    assert(peek_sub_add_locked(id, old, queue_done, NULL) < 0);
-    assert(peek_subs_detach_locked(id, detached, 128) == 128);
-
     g_pf_started = 1;   // 暂缓自动起线程，容量与出队顺序不受调度影响
     g_pf_head = g_pf_nhead = CAP - 6;   // 两条环都跨尾
     for (uintptr_t i = 0; i < CAP; i++)
@@ -54,6 +91,6 @@ int shader_peek_queue_test(void) {
     while (atomic_load(&callbacks) < 2 * CAP) usleep(1000);
     assert(!rp_shader_peek_fetch_busy());
     for (int w = 0; w < CAP / 64; w++) assert(!g_pf_used[w]);
-    puts("peek queue: 1024 notifications + 1024 fetches, 128 subscriptions, busy -> idle OK");
+    puts("peek queue: 1024 notifications + 1024 fetches, 1024 subscriptions + reentry/reset, busy -> idle OK");
     return 0;
 }

@@ -53,9 +53,9 @@ def main():
         # 新版 glibc 里 realpath 不算在 _POSIX_C_SOURCE 200809 的可见集里）。宏只加在测试侧、只加给非 macOS：
         # 这两个文件还要给 NDK 和苹果宿主编，在源文件里定义会改变 macOS 上的可见声明。
         base.append('-D_GNU_SOURCE')
-    if sys.argv[1:2] == ['--tsan']:
-        sys.argv.pop(1)
-        base += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-g']
+    if sys.argv[1:2] in (['--tsan'], ['--asan']):
+        sanitizer = 'thread' if sys.argv.pop(1) == '--tsan' else 'address'
+        base += ['-fsanitize=' + sanitizer, '-fno-omit-frame-pointer', '-g']
     base += ['-I'+str(p) for p in inc]
     original = native/'gfx_plat/nvk_shader.c'
 
@@ -659,6 +659,8 @@ void main() {{
         # 首遇并行的负对照（--peek-live 的合同各自必须红在对应那条断言上）
         text = original.read_text()
         mutants = [
+            ('sub-cap-128', 'PEEK_SUB_MAX = 1024', 'PEEK_SUB_MAX = 128',
+             'multi-sub: accepted 128 of 512 followers'),
             ('one-thread', 'const unsigned want = peek_threads_want();', 'const unsigned want = peek_threads_want() ? 1u : 1u;',
              'three programs compile at the same time on three peek threads'),
             ('no-cap', '        if (cap && mono_ms() - t0 >= cap) {', '        if (0) {',

@@ -445,8 +445,8 @@ static void inflight_done_locked(const uint8_t identity[32]) {
     f->used = 0;
     pthread_cond_broadcast(&g_progs_cv);
 }
-enum { PEEK_FETCH_Q = 1024, PEEK_SUB_MAX = 128, PEEK_NOTIFY_Q = 1024 };
-struct peek_sub { uint8_t used; uint8_t identity[32]; uint64_t epoch; void (*done)(void *, const struct rp_prog *); void *ctx; };
+enum { PEEK_FETCH_Q = 1024, PEEK_SUB_MAX = 1024, PEEK_SUB_BATCH = 64, PEEK_NOTIFY_Q = 1024 };
+struct peek_sub { uint8_t identity[32]; uint64_t epoch; void (*done)(void *, const struct rp_prog *); void *ctx; };
 struct peek_queued_ent { uint8_t identity[32]; uint64_t epoch; };
 static struct peek_sub g_peek_subs[PEEK_SUB_MAX];               // 受 g_progs_mu 保护：同程序多 PSO 订阅者
 static struct peek_queued_ent g_pf_queued[PEEK_FETCH_Q];        // 受 g_progs_mu 保护：已入 g_pf_q 待取的图形程序身份
@@ -477,45 +477,81 @@ static void pf_queued_drop_locked(int i, const uint8_t identity[32], uint64_t ep
     if (i >= 0 && i < PEEK_FETCH_Q && g_pf_queued[i].epoch == epoch && !memcmp(g_pf_queued[i].identity, identity, 32))
         g_pf_used[i / 64] &= ~(UINT64_C(1) << (i % 64));
 }
+// 发布、撤销、换代都在 g_progs_mu 内一次划定归属。未复制的槽留给摘走它的批次，
+// 回调重入时允许重用已释放的槽；不能重新按身份扫描，否则会把下一轮同程序的订阅也摘走。
+_Static_assert(PEEK_SUB_MAX % 64 == 0, "whole subscription words");
+static uint64_t g_sub_used[PEEK_SUB_MAX / 64], g_sub_reserved[PEEK_SUB_MAX / 64];
+struct peek_batch {
+    struct peek_sub subs[PEEK_SUB_BATCH];
+    uint64_t pending[PEEK_SUB_MAX / 64];
+    int word, end;
+};
+_Static_assert(sizeof(struct peek_batch) <= 4096, "bounded subscriber dispatch stack");
+
 static int peek_sub_add_locked(const uint8_t identity[32], uint64_t epoch, void (*done)(void *, const struct rp_prog *), void *ctx) {
-    for (int i = 0; i < PEEK_SUB_MAX; i++) {
-        if (g_peek_subs[i].used) continue;
-        g_peek_subs[i].used = 1; memcpy(g_peek_subs[i].identity, identity, 32);
-        g_peek_subs[i].epoch = epoch; g_peek_subs[i].done = done; g_peek_subs[i].ctx = ctx;
+    for (int w = 0; w < PEEK_SUB_MAX / 64; w++) {
+        const uint64_t avail = ~(g_sub_used[w] | g_sub_reserved[w]);
+        if (!avail) continue;
+        const int bit = __builtin_ctzll(avail);
+        struct peek_sub *s = &g_peek_subs[w * 64 + bit];
+        g_sub_used[w] |= UINT64_C(1) << bit;
+        memcpy(s->identity, identity, 32);
+        s->epoch = epoch; s->done = done; s->ctx = ctx;
         return 0;
     }
     return -1;
 }
-static int peek_subs_detach_locked(const uint8_t identity[32], struct peek_sub *out, int cap) {
+static int peek_subs_take_locked(struct peek_batch *batch) {
     int n = 0;
-    for (int i = 0; i < PEEK_SUB_MAX; i++) {
-        if (!g_peek_subs[i].used || memcmp(g_peek_subs[i].identity, identity, 32)) continue;
-        if (n < cap) out[n++] = g_peek_subs[i];
-        g_peek_subs[i].used = 0;
+    while (batch->word < batch->end && n < PEEK_SUB_BATCH) {
+        const int w = batch->word;
+        uint64_t bits = batch->pending[w];
+        while (bits && n < PEEK_SUB_BATCH) {
+            batch->subs[n++] = g_peek_subs[w * 64 + __builtin_ctzll(bits)];
+            bits &= bits - 1;
+        }
+        g_sub_reserved[w] &= ~(batch->pending[w] ^ bits);
+        batch->pending[w] = bits;
+        if (!bits) batch->word++;
     }
     return n;
 }
-static int peek_subs_detach_all_locked(struct peek_sub *out, int cap) {
-    int n = 0;
-    for (int i = 0; i < PEEK_SUB_MAX; i++) {
-        if (!g_peek_subs[i].used) continue;
-        if (n < cap) out[n++] = g_peek_subs[i];
-        g_peek_subs[i].used = 0;
+static int peek_subs_detach_locked(const uint8_t *identity, struct peek_batch *batch) {
+    batch->word = batch->end = 0;
+    for (int w = 0; w < PEEK_SUB_MAX / 64; w++) {
+        uint64_t take = g_sub_used[w];
+        if (identity) for (uint64_t bits = take; bits; bits &= bits - 1) {
+            const int bit = __builtin_ctzll(bits);
+            if (memcmp(g_peek_subs[w * 64 + bit].identity, identity, 32)) take &= ~(UINT64_C(1) << bit);
+        }
+        batch->pending[w] = take;
+        if (!take) continue;
+        if (!batch->end) batch->word = w;
+        batch->end = w + 1;
+        g_sub_used[w] &= ~take;
+        g_sub_reserved[w] |= take;
     }
+    return peek_subs_take_locked(batch);
+}
+static int peek_subs_next(struct peek_batch *batch) {
+    if (batch->word == batch->end) return 0;
+    pthread_mutex_lock(&g_progs_mu);
+    const int n = peek_subs_take_locked(batch);
+    pthread_mutex_unlock(&g_progs_mu);
     return n;
 }
-static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch);
+static void peek_subs_dispatch(struct peek_batch *batch, int n, int ok, uint64_t cur_epoch);
 void rp_peek_on_shader_miss(void) __attribute__((weak));   // rp_peek.inc：前台现编前提前触发推演；隔离宿主用例不链它
 void rp_lf_prog_add(uint64_t ns) __attribute__((weak));   // rp_draw.c 长帧拆账「取程序」：慢路墙钟纳秒；隔离宿主用例不链它
 
 static void inflight_abort(const uint8_t identity[32]) {
-    struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; uint64_t ep = 0;
+    struct peek_batch detached; int n_det = 0; uint64_t ep = 0;
     pthread_mutex_lock(&g_progs_mu);
     inflight_done_locked(identity);
     ep = g_progs_epoch;
-    if (pf_queued_find_locked(identity, ep) < 0) n_det = peek_subs_detach_locked(identity, detached, PEEK_SUB_MAX);
+    if (pf_queued_find_locked(identity, ep) < 0) n_det = peek_subs_detach_locked(identity, &detached);
     pthread_mutex_unlock(&g_progs_mu);
-    if (n_det) peek_subs_dispatch(detached, n_det, 0, ep);
+    if (n_det) peek_subs_dispatch(&detached, n_det, 0, ep);
 }
 // 绑定核对拒收（lib_bad）的出库程序被现编版顶替后，旧 entry 从身份表摘除但对象不立刻释放：
 // 预热后台可能还借用它（rp_prog* 在借用方手里）。登记到这里，收尾按借用判据统一回收；表满宁可泄漏不 UAF。
@@ -597,7 +633,7 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, const stru
     const int from_warm = warm_rec != NULL;
     if (existing) *existing = NULL;
     if (failed) *failed = 0;
-    struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; int sub_ok = 0; uint64_t pub_epoch = 0;
+    struct peek_batch detached; int n_det = 0; int sub_ok = 0; uint64_t pub_epoch = 0;
     pthread_mutex_lock(&g_progs_mu);
     struct entry *have = progs_get_locked(identity);
     int rc;
@@ -627,9 +663,9 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, const stru
         rc = 1;
     }
     pub_epoch = g_progs_epoch;
-    if (rc >= 0 || pf_queued_find_locked(identity, pub_epoch) < 0) n_det = peek_subs_detach_locked(identity, detached, PEEK_SUB_MAX);
+    if (rc >= 0 || pf_queued_find_locked(identity, pub_epoch) < 0) n_det = peek_subs_detach_locked(identity, &detached);
     pthread_mutex_unlock(&g_progs_mu);
-    if (n_det) peek_subs_dispatch(detached, n_det, sub_ok, pub_epoch);
+    if (n_det) peek_subs_dispatch(&detached, n_det, sub_ok, pub_epoch);
     return rc;
 }
 // 结果合并的比对键（#1355）。除「结果摘要 + 负载长度」外，挂在程序对象上、**由身份推出来而不是由负载字节读出来**的东西都在这里比对，不一致就不合并：
@@ -5419,7 +5455,7 @@ static _Atomic uint64_t g_pf_got, g_pf_miss, g_pf_full;
 static const struct rp_prog *peek_fetch_one(const struct work_snap *s, uint64_t epoch, int qslot,
                                             void (*done)(void *, const struct rp_prog *), void *ctx, int *handed_off) {
     *handed_off = 0;
-    struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; int det_ok = 0; uint64_t cur_ep = 0;
+    struct peek_batch detached; int n_det = 0; int det_ok = 0; uint64_t cur_ep = 0;
     pthread_mutex_lock(&g_progs_mu);
     pf_queued_drop_locked(qslot, s->identity, epoch);
     struct entry *have = progs_get_locked(s->identity);
@@ -5428,9 +5464,9 @@ static const struct rp_prog *peek_fetch_one(const struct work_snap *s, uint64_t 
     const int inf = inflight_find_locked(s->identity) != NULL;
     if (have) {
         det_ok = !have->failed && !have->prog.lib_bad;
-        if (!inf && pf_queued_find_locked(s->identity, cur_ep) < 0) n_det = peek_subs_detach_locked(s->identity, detached, PEEK_SUB_MAX);
+        if (!inf && pf_queued_find_locked(s->identity, cur_ep) < 0) n_det = peek_subs_detach_locked(s->identity, &detached);
         pthread_mutex_unlock(&g_progs_mu);
-        if (n_det) peek_subs_dispatch(detached, n_det, det_ok, cur_ep);
+        if (n_det) peek_subs_dispatch(&detached, n_det, det_ok, cur_ep);
         return det_ok ? &have->prog : NULL;   // 前面一条作业（或真回放）已经取到 / 建过
     }
     if (!stale && inf) {
@@ -5440,9 +5476,9 @@ static const struct rp_prog *peek_fetch_one(const struct work_snap *s, uint64_t 
     }
     int claim = stale ? 0 : inflight_claim_locked(s->identity, 1);
     if (claim <= 0 && pf_queued_find_locked(s->identity, cur_ep) < 0)
-        n_det = peek_subs_detach_locked(s->identity, detached, PEEK_SUB_MAX);
+        n_det = peek_subs_detach_locked(s->identity, &detached);
     pthread_mutex_unlock(&g_progs_mu);
-    if (n_det) peek_subs_dispatch(detached, n_det, 0, cur_ep);
+    if (n_det) peek_subs_dispatch(&detached, n_det, 0, cur_ep);
     if (claim <= 0) return NULL;   // 换代 / 静默 / 表满
     if (shader_enter()) { inflight_abort(s->identity); return NULL; }
     struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, peek_live() ? WR_BG_LIVE : WR_BG_LIB);   // 库取不到就在本线程现编（nvk_peek_live=0：只取库）
@@ -5605,13 +5641,13 @@ int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q
     if (qslot < 0) { atomic_fetch_add_explicit(&g_pf_full, 1, memory_order_relaxed); goto out; }
     if (!pf_push((struct peek_fetch_job){snap, NULL, NULL, epoch, qslot, done, ctx}, &g_pf_full)) { snap = NULL; rc = 0; }
     else {
-        struct peek_sub detached[PEEK_SUB_MAX]; int n_det = 0; uint64_t cur_ep = 0;
+        struct peek_batch detached; int n_det = 0; uint64_t cur_ep = 0;
         pthread_mutex_lock(&g_progs_mu);
         pf_queued_drop_locked(qslot, sha, epoch);
         cur_ep = g_progs_epoch;
-        if (!inflight_find_locked(sha)) n_det = peek_subs_detach_locked(sha, detached, PEEK_SUB_MAX);
+        if (!inflight_find_locked(sha)) n_det = peek_subs_detach_locked(sha, &detached);
         pthread_mutex_unlock(&g_progs_mu);
-        if (n_det) peek_subs_dispatch(detached, n_det, 0, cur_ep);
+        if (n_det) peek_subs_dispatch(&detached, n_det, 0, cur_ep);
     }
 out:
     snap_free(snap);
@@ -5659,15 +5695,18 @@ static int pf_notify_push(const uint8_t identity[32], uint64_t epoch, int has_pr
     pthread_mutex_unlock(&g_pf_mu);
     return 0;
 }
-static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint64_t cur_epoch) {
+static void peek_subs_dispatch(struct peek_batch *batch, int n, int ok, uint64_t cur_epoch) {
+    const struct peek_sub *subs = batch->subs;
     int queued = 0;
-    for (int i = 0; i < n; i++) {
-        if (ok && subs[i].epoch == cur_epoch && !pf_notify_push(subs[i].identity, subs[i].epoch, 1, subs[i].done, subs[i].ctx)) {
-            queued++;
-            continue;
+    for (; n; n = peek_subs_next(batch)) {
+        for (int i = 0; i < n; i++) {
+            if (ok && subs[i].epoch == cur_epoch && !pf_notify_push(subs[i].identity, subs[i].epoch, 1, subs[i].done, subs[i].ctx)) {
+                queued++;
+                continue;
+            }
+            atomic_fetch_add_explicit(&g_pf_miss, 1, memory_order_relaxed);
+            subs[i].done(subs[i].ctx, NULL);
         }
-        atomic_fetch_add_explicit(&g_pf_miss, 1, memory_order_relaxed);
-        subs[i].done(subs[i].ctx, NULL);
     }
     if (queued > 1) {
         pthread_mutex_lock(&g_pf_mu);
@@ -5854,12 +5893,13 @@ void rp_shader_reset(void) {
     atomic_store_explicit(&g_res_ready, 0, memory_order_release);
     memset(g_inflight, 0, sizeof g_inflight);
     memset(g_pf_used, 0, sizeof g_pf_used);
-    struct peek_sub reset_subs[PEEK_SUB_MAX];
-    const int n_reset_subs = peek_subs_detach_all_locked(reset_subs, PEEK_SUB_MAX);
+    struct peek_batch reset_subs;
+    int n_reset_subs = peek_subs_detach_locked(NULL, &reset_subs);
     g_inflight_n = g_inflight_bg = 0;
     g_warm_quiesced = 0;   // 下一局重新允许（open 也会清）
     pthread_mutex_unlock(&g_progs_mu);
-    for (int i = 0; i < n_reset_subs; i++) reset_subs[i].done(reset_subs[i].ctx, NULL);
+    for (; n_reset_subs; n_reset_subs = peek_subs_next(&reset_subs))
+        for (int i = 0; i < n_reset_subs; i++) reset_subs.subs[i].done(reset_subs.subs[i].ctx, NULL);
     g_peek_miss.valid = 0;
     lp_prepared_reset();
     g_profile.ok = 0;

@@ -4085,7 +4085,7 @@ static int live_compile_thread_test(int stale_properties) {
 //   提交线程到了这笔按在途表等，单条等满 fu_unsafe_ms 放弃这一笔（具名记账），在途那条照旧发布；后台被拒不发布失败项，交回提交线程自己编。
 // 期望值不跑被测实现就能定：「谁编的」看编译替身记的线程；「同时几份」由替身自己数；卡死阀 300 毫秒、替身挡 3 秒，等的时长落在两者之间。
 struct pk_done { _Atomic int done; const struct rp_prog *p; };
-static void pk_cb(void *ctx, const struct rp_prog *p) { struct pk_done *d = ctx; d->p = p; atomic_store(&d->done, 1); }
+static void pk_cb(void *ctx, const struct rp_prog *p) { struct pk_done *d = ctx; d->p = p; atomic_fetch_add(&d->done, 1); }
 static int pk_wait(struct pk_done *d, int ms) { const uint64_t t0 = pk_now_ms(); while (!atomic_load(&d->done) && pk_now_ms() - t0 < (uint64_t)ms) usleep(1000); return atomic_load(&d->done); }
 static int peek_live_test(void) {
     fixture_peek = 1; fixture_peek_threads = 3; fixture_unsafe_ms = 300; pk_submit_thread = pthread_self();
@@ -4140,21 +4140,36 @@ static int peek_live_test(void) {
     atomic_store(&pk_reject, 0);
     const int sub0 = atomic_load(&pk_on_submit);
     CHECK(rp_shader_resolve(&q, &p) == 0 && p && atomic_load(&pk_on_submit) == sub0 + 1, "after a background reject the submit thread compiles G itself");
-    // 4b) 同程序多 PSO 订阅扇出：同一份未编译程序连续交 3 个推演取库回调 → 只现编 1 次，3 个回调全部拿到同一有效程序
+    // 4b) 挡住主编译，令 512 笔同程序不同 PSO 的回调同时在途。第一笔跟随者也覆盖排队窗口。
     {
+        enum { FOLLOWERS = 512 };
+        static struct pk_done sub[FOLLOWERS + 1];
         struct rp_shader_req qh = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA16F}};
+        uint64_t full0, miss0, full1, miss1;
+        rp_shader_peek_fetch_stats(NULL, &miss0, &full0);
         const int calls_h0 = atomic_load(&pk_calls);
         atomic_store(&pk_block, 1); atomic_store(&pk_release, 0);
-        struct pk_done sub[3] = {{0}};
         CHECK(rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[0]) == 0, "multi-sub: primary H queued");
-        CHECK(rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[1]) == 0, "multi-sub: follower H#1 attached while queued/inflight");
-        { const uint64_t t0 = pk_now_ms(); while (atomic_load(&pk_calls) == calls_h0 && pk_now_ms() - t0 < 2000) usleep(1000); }
-        CHECK(rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[2]) == 0, "multi-sub: follower H#2 attached while inflight");
+        int accepted = rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[1]) == 0;
+        const uint64_t t0 = pk_now_ms();
+        while (!atomic_load(&pk_inside) && pk_now_ms() - t0 < 2000) usleep(1000);
+        for (int i = 2; i <= FOLLOWERS; i++)
+            accepted += rp_shader_peek_fetch(&rp_S, &qh, pk_cb, &sub[i]) == 0;
+        CHECK(atomic_load(&pk_inside) == 1 && !atomic_load(&sub[0].done), "multi-sub: primary still blocked");
+        CHECK(accepted == FOLLOWERS, "multi-sub: accepted %d of %d followers", accepted, FOLLOWERS);
         atomic_store(&pk_release, 1);
-        for (int i = 0; i < 3; i++)
-            CHECK(pk_wait(&sub[i], 4000) && sub[i].p, "multi-sub: callback %d received published program (done=%d p=%p)", i, atomic_load(&sub[i].done), (const void *)sub[i].p);
-        CHECK(sub[0].p && sub[1].p == sub[0].p && sub[2].p == sub[0].p, "multi-sub: all 3 subscribers share the same published rp_prog");
-        CHECK(atomic_load(&pk_calls) == calls_h0 + 1, "multi-sub: program compiled exactly once across 3 subscribers (calls=%d want=%d)", atomic_load(&pk_calls), calls_h0 + 1);
+        const uint64_t deadline = pk_now_ms() + 4000;
+        int received = 0;
+        for (int i = 0; i <= FOLLOWERS; i++) {
+            while (!atomic_load(&sub[i].done) && pk_now_ms() < deadline) usleep(1000);
+            received += atomic_load(&sub[i].done) == 1 && sub[i].p && sub[i].p == sub[0].p;
+        }
+        CHECK(received == FOLLOWERS + 1, "multi-sub: callbacks with same published program %d of %d", received, FOLLOWERS + 1);
+        CHECK(atomic_load(&pk_calls) == calls_h0 + 1, "multi-sub: program compiled exactly once across all subscribers");
+        rp_shader_peek_fetch_stats(NULL, &miss1, &full1);
+        CHECK(full1 == full0 && miss1 == miss0, "multi-sub: zero full/miss while publishing H");
+        printf("multi-sub: accepted=%d callbacks=%d compiles=%d full=%llu miss=%llu\n", accepted, received,
+               atomic_load(&pk_calls) - calls_h0, (unsigned long long)(full1 - full0), (unsigned long long)(miss1 - miss0));
         atomic_store(&pk_block, 0);
     }
     // 4c) 推演独立副本（S != &rp_S）上一次 miss 身份缓存：rp_shader_peek 返回 1 后紧接 rp_shader_peek_fetch 正确发布且与真解析同程序
