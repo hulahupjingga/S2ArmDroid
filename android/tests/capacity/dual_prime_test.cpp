@@ -176,6 +176,31 @@ int main(int argc, char **argv) {
     assert(!oryon_6p2({792, 1024}, 1, 7));
     assert(oryon_6p2({792, 1024}, 2, 6));
     const auto &plan = cluster_plan();
+    if (argc == 2 && !std::strcmp(argv[1], "probe")) {
+        self = helper;
+        s2a_capacity_pin_little();
+        assert(tasks.at(helper).mask == 3);
+        self = submit;
+        auto &worker = tasks.at(submit);
+        worker.mask = tasks.at(helper).mask;
+        s2a_capacity_child();
+        assert(worker.mask == 3);  // 没有游戏线程入口的探针只调此函数仍会继承两核
+        s2a_capacity_restore_worker();
+        assert(worker.mask == 255 && tasks.at(helper).mask == 3);
+        worker.mask = 3;
+        worker.cpuset = 3;
+        s2a_capacity_restore_worker();
+        assert(worker.mask == 3);
+        worker.cpuset = 255;
+        worker.mask = 0x12;  // 外部自定义掩码
+        s2a_capacity_restore_worker();
+        assert(worker.mask == 0x12);
+        worker.mask = 3;
+        fail_set = self;
+        s2a_capacity_restore_worker();
+        assert(!fail_set && worker.mask == 3 && !topology_failed);
+        return 0;
+    }
     if (argc == 2 && !std::strncmp(argv[1], "inherit-", 8)) {
         const std::string mode(argv[1] + 8);
         // 只注册录制角色。普通创建者先被调度器降到小核，子线程首次采样可能早于命名。

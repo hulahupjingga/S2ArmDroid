@@ -30,6 +30,7 @@ grep -Eq 'actual=0,1 .*original=0,1,2 .*result=external-drift' "$O/drift.log"
 "$CXX" -std=c++17 -Wall -Wextra -Werror "$H/android/tests/capacity/dual_prime_test.cpp" -pthread \
     -Wl,--wrap=sched_getaffinity,--wrap=sched_setaffinity,--wrap=sysconf,--wrap=clock_gettime,--wrap=getpid,--wrap=syscall,--wrap=opendir,--wrap=fopen -o "$O/dual-prime"
 "$O/dual-prime"
+"$O/dual-prime" probe
 "$O/dual-prime" restore
 "$O/dual-prime" fallback
 "$O/dual-prime" limits

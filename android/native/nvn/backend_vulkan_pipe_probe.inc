@@ -125,12 +125,18 @@ static int pipe_probe_round(struct pipe_probe *p, int threads, int first, int pe
     *cpu = (double)sum / done;
     return 1;
 }
+// capacity_affinity.cpp；独立 Vulkan 夹具允许不链接平台调度器。
+void s2a_capacity_child(void) __attribute__((weak));
+void s2a_capacity_restore_worker(void) __attribute__((weak));
 static void *pipe_probe_main(void *arg) {
+    // 创建者可能已被收窄。先恢复，再数核，两个测量档都继承同一允许集。
+    if (s2a_capacity_child) s2a_capacity_child();
+    if (s2a_capacity_restore_worker) s2a_capacity_restore_worker();
     const uint64_t start = pipe_probe_ns(CLOCK_MONOTONIC);
-    struct pipe_probe p = {.device = (VkDevice)arg, .deadline = start + 125000000,
+    struct pipe_probe p = {.device = (VkDevice)arg, .deadline = start + 250000000,
         .salt = (uint32_t)start & 0xfffff, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
     int cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || (defined(S2A_PIPE_GATE_TEST) && defined(__linux__))
     cpu_set_t allowed;
     if (!sched_getaffinity(0, sizeof allowed, &allowed)) cores = CPU_COUNT(&allowed);
 #endif

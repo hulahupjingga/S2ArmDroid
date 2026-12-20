@@ -1019,6 +1019,17 @@ extern "C" void s2a_capacity_pin_little(void) {
     }
     if (p.ready && !p.little_cpus.empty()) apply_cpu_list_self(p.little_cpus);
 }
+// 受动态放置策略管理的游戏线程由自己的入口决定目标，capacity_child 不动它们。
+// 短命工作线程没有该入口。沿用相同的继承判定，外部掩码不动，内核可再按
+// cpuset 裁剪。由调用者读回实际核数，探针失败不触发整局策略回退。
+extern "C" void s2a_capacity_restore_worker(void) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (!have_process_allowed || !foreground || stopping || topology_failed || !enabled() || role_thread) return;
+    const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+    cpu_set_t cur{}, allowed{};
+    if (!sched_getaffinity(tid, sizeof(cur), &cur) && inherited_allowed(tid, cur, allowed))
+        (void)sched_setaffinity(tid, sizeof(allowed), &allowed);
+}
 extern "C" void s2a_capacity_child(void) {
     if(!enabled()) return;
     std::lock_guard<std::mutex> lock(mu);

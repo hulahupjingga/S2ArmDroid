@@ -34,7 +34,7 @@ src=(
     "$repo/android/native/nvn/nvn_vk_driver_cache.c"
     "$repo/runtime/src/s2a_sha256.c"
 )
-cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+cc -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_PIPE_GATE_TEST=1 \
     "${inc[@]}" "${src[@]}" \
     -Wl,--wrap=vkEnumerateDeviceExtensionProperties \
