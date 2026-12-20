@@ -97,6 +97,8 @@ static VkResult plc_vk_gfx(VkDevice dev, VkPipelineCache cache, uint32_t n, cons
     return vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
 }
 
+static _Thread_local int t_warm_scope, t_demand_worker;
+#include "backend_vulkan_pipe_gate.inc"
 #include "backend_vulkan_gpl.inc"
 
 static void make_key(uint8_t out[32], uint8_t bucket, uint8_t tag) {
@@ -932,6 +934,30 @@ int main(void) {
         assert(fs_tot  == NKEYS);
         gpl_close();
     }
+
+    // 停局时 PRE / FS 背景未准入必须撤销占位；VI、OUT 和只探缓存不取名额。
+    pipe_compile_gate_close();
+    t_demand_worker = 1;
+    for (unsigned part = 0; part < GPL_PARTS; part++) {
+        make_key(k, 5, (uint8_t)part);
+        const int gated = part == GPL_PRE || part == GPL_FS;
+        assert(gpl_get(part, k, &ci, &ref) == (gated ? VK_NOT_READY : VK_SUCCESS));
+        if (gated) {
+            assert(!ref.handle && !ref.entry);
+            ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+            assert(gpl_get(part, k, &ci, &ref) == VK_SUCCESS);
+            ci.flags = 0;
+        }
+        assert(ref.entry && ref.handle);
+        ref.entry->pins--;
+    }
+    t_demand_worker = 0;
+    gpl_close();
+    make_key(k, 9, 1);
+    assert(gpl_get_ex(GPL_PRE, k, &ci, &ref, NULL, 1) == VK_NOT_READY);
+    pipe_compile_gate_open(3);
+    assert(gpl_get_ex(GPL_PRE, k, &ci, &ref, NULL, 1) == VK_SUCCESS);
+    gpl_close();
 
     printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/dynrender/eds/warm+race/close-reset verified)\n");
     return 0;

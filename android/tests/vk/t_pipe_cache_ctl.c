@@ -9,6 +9,8 @@
 //       退回原后台路径，像素逐字节一致，VVL + SyncVal 0 错。
 #include <pthread.h>
 #include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
+#include <stdatomic.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +41,8 @@ extern void __real_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice, VkPhysicalDevi
 extern VkResult __real_vkCreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo *, const VkAllocationCallbacks *, VkDevice *);
 extern VkResult __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo *, const VkAllocationCallbacks *, VkPipeline *);
 
+static int gate_case;
+static _Atomic int gate_calls, gate_logged, gate_release, gate_valid;
 static int g_hide_ext, g_hide_feat, g_flag_off, g_no_plc, g_serial_mode;
 static unsigned g_probe_calls, g_probe_hits, g_probe_misses, g_full_builds, g_dev_ext_enabled, g_dev_feat_enabled;
 static const char *gpl_mode;
@@ -176,6 +180,13 @@ VkResult __wrap_vkCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *
 
 VkResult __wrap_vkCreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count,
                                           const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc, VkPipeline *pipes) {
+    if (gate_case && count == 1 && infos[0].stageCount == 2 && infos[0].pStages[0].pSpecializationInfo &&
+        infos[0].pStages[1].pSpecializationInfo) {
+        if (cache) return VK_ERROR_INITIALIZATION_FAILED;
+        atomic_fetch_add(&gate_calls, 1);
+        while (gate_case == 2 && !atomic_load(&gate_release)) nanosleep(&(struct timespec){0, 1000000}, NULL);
+        return __real_vkCreateGraphicsPipelines(dev, cache, count, infos, alloc, pipes);
+    }
     int is_probe = 0;
     for (uint32_t i = 0; i < count; i++)
         if (infos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) is_probe = 1;
@@ -252,6 +263,7 @@ static void loaded_bytes_cb(void *u, const char *name, uint64_t v) {
 // 平台桩：控制 debug.s2a.* 开关
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
+    if (!strcmp(name, "nvk_pipe_bg_limit")) return gate_case ? dflt : 3;
     if (!strcmp(name, "nvk_pipe_cache_ctl")) return g_flag_off ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_cache")) return g_no_plc ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_serial")) return g_serial_mode ? 1 : 0;
@@ -262,7 +274,12 @@ int nvn_plat_flag(const char *name, int dflt) {
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {
-    (void)level; (void)cls; (void)text;
+    (void)level; (void)cls;
+    if (strstr(text, "pipe_gate probe:")) {
+        printf("pipe-cache-ctl %s\n", text);
+        atomic_store(&gate_valid, strstr(text, "valid=1") != NULL);
+        atomic_fetch_add(&gate_logged, 1);
+    }
 }
 
 static struct rp_prog g_prog_a, g_prog_b, g_prog_c;
@@ -515,7 +532,8 @@ int main(int argc, char **argv) {
     }
     const char *sdir = argv[1];
     const char *cdir = argv[2];
-    const char *mode = argv[3];
+    gate_case = !strcmp(argv[3], "gate-probe") ? 1 : !strcmp(argv[3], "gate-close") ? 2 : 0;
+    const char *mode = gate_case ? "on" : argv[3];
     if (!strncmp(mode, "gpl-", 4)) gpl_mode = mode;
     if (!gpl_mode || gpl_arm("gpl-off")) setenv("debug.s2a.nvk_pipe_gpl", "0", 1);
     else if (gpl_arm("gpl-on")) setenv("debug.s2a.nvk_pipe_gpl", "1", 1);
@@ -571,6 +589,23 @@ int main(int argc, char **argv) {
     od.cache_dir = cdir;
     nvn_gpu_err err = {0};
     GPU(nvn_gpu_open(&od, &err));
+    if (gate_case) {
+        const int can_probe = sysconf(_SC_NPROCESSORS_ONLN) >= 4;
+        if (can_probe && gate_case == 2) {
+            while (!atomic_load(&gate_calls) && !atomic_load(&gate_logged)) nanosleep(&(struct timespec){0, 1000000}, NULL);
+            REQUIRE(atomic_load(&gate_calls) == 1);
+            REQUIRE(nvn_gpu_close(0, &err).code == NVN_GPU_E_TIMEOUT);
+            atomic_store(&gate_release, 1);
+        } else {
+            while (!atomic_load(&gate_logged)) nanosleep(&(struct timespec){0, 1000000}, NULL);
+        }
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+        REQUIRE(atomic_load(&gate_logged) == 1 && atomic_load(&gate_valid) == (can_probe && gate_case == 1));
+        REQUIRE(atomic_load(&gate_calls) == (!can_probe ? 0 : gate_case == 1 ? 24 : 1));
+        s2a_vk_device_destroy(&dev1, 1);
+        free(vspv); free(fspv);
+        return 0;
+    }
     nvn_vk_pipe_demand_start();
 
     static const nvn_gpu_layout empty_layout = {0};

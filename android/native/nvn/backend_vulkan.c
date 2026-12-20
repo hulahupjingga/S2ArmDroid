@@ -18,6 +18,9 @@
 //   2. done.signal 的「0 = 不推进」与 commit 的「signal 严格递增」冲突；本实现按后者：signal = 0 直接 E_ARG，
 //      因为失败终止用 F = 0 表示「没有失败」，无信号段一旦失败无法表达。等契约属主定稿后同批改。
 
+#if defined(__ANDROID__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1    // Bionic 的 sched_getaffinity / CPU_COUNT 需要在首个系统头之前声明
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "../../../runtime/include/s2a_mono_wait.h"
@@ -174,6 +177,14 @@ static void pd_clear_bits(VkCommandBuffer cb, uint32_t mask) {
     atomic_fetch_and_explicit(&g_pd[i].frag_pending, ~mask, memory_order_acq_rel);
 }
 static void pd_frag_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i >= 0) atomic_store_explicit(&g_pd[i].frag_pending, 0u, memory_order_release); }
+
+#include "backend_vulkan_pipe_gate.inc"
+#if (defined(__ANDROID__) && !defined(__OHOS__)) || defined(S2A_PIPE_GATE_TEST)
+static int pipe_call_enter(nvn_gpu_err *err);
+static void pipe_call_leave(void);
+// 探针对象从不进入录制队列，直接销毁；放在 DQ 包装宏之前。
+#include "backend_vulkan_pipe_probe.inc"
+#endif
 
 #include "backend_vulkan_objcount.inc"   // 驱动侧对象计数（memacct tick 的 objs 段）：要在两级回放之前，两级回放的真销毁经它过数
 #include "nvn_vk_dq.inc"   // 两级回放：从这里往下 vkCmd* 等名字走它的包装（调试开关 nvk_dq，缺省开）
@@ -5487,7 +5498,12 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     texsub_open(g.d);
     pre_open();   // 跨局预建共用层（backend_vulkan_pre.inc）：先定设备指纹，各类再登记
     bp_open();
+    const int bg_limit = nvn_plat_flag("nvk_pipe_bg_limit", 0);
+    pipe_compile_gate_open(bg_limit);
     g_open = 1;
+#if (defined(__ANDROID__) && !defined(__OHOS__)) || defined(S2A_PIPE_GATE_TEST)
+    if (bg_limit <= 0) pipe_probe_start(g.d);
+#endif
     rpp_open(d->cache_dir);
     tip_open(d->cache_dir);
     tex_stg_prewarm();   // 只在这里轻触；不放进首个游戏帧（nvk_stg_pretouch=0 可关闭）
@@ -5648,6 +5664,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     fence_notify_locked(1);   // close 可能在 stop 前超时，先叫醒在途等待者
     atomic_store_explicit(&g_texsub_accepting, 0, memory_order_release);
     pthread_mutex_unlock(&g_mu);
+    pipe_compile_gate_close();   // 在等待任何预热线程和 pipe_calls_active 之前唤醒被挡住的建者
     uint64_t deadline = add_sat(now_ns(), timeout_ns);
     if (!pre_stop_until(deadline)) {
         pthread_mutex_lock(&g_mu);
@@ -10436,17 +10453,24 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             dyn_ri.pNext = gp.pNext;
             gp.pNext = &dyn_ri;
         }
+        const int bg = canon || t_warm_scope || t_demand_worker;
+        if (!cache_probe && !pipe_compile_gate_enter(bg)) {
+            if (s2a_fatal_note) s2a_fatal_note(NULL);
+            destroy_pipe_objects(p);
+            return fail(err, NVN_GPU_E_STOPPED, "关闭时取消后台图形管线编译");
+        }
         const unsigned others = atomic_fetch_add_explicit(&g_gfx_creating, 1, memory_order_relaxed),
                        canon_others = atomic_load_explicit(&g_canon_creating, memory_order_relaxed);
         if (canon) atomic_fetch_add_explicit(&g_canon_creating, 1, memory_order_relaxed);
-        else if (!t_warm_scope) draw_create_begin();
+        else if (!bg && !cache_probe) draw_create_begin();
         const uint64_t c0 = thread_cpu_ns(), w0 = now_ns();
         gvr = plc_vk_gfx(g.d, g_plc, 1, &gp, NULL, &p->pipe);
         const uint64_t w1 = now_ns(), c1 = thread_cpu_ns();
         if (canon) atomic_fetch_sub_explicit(&g_canon_creating, 1, memory_order_relaxed);
-        else if (!t_warm_scope) draw_create_end();
+        else if (!bg && !cache_probe) draw_create_end();
         atomic_fetch_sub_explicit(&g_gfx_creating, 1, memory_order_relaxed);
-        if (gvr == VK_SUCCESS && !canon && !cache_probe && !t_warm_scope && w1 - w0 >= 100000000ull)
+        if (!cache_probe) pipe_compile_gate_leave(bg);
+        if (gvr == VK_SUCCESS && !bg && !cache_probe && w1 - w0 >= 100000000ull)
             first_use_slow_note(d, w1 - w0, c1 - c0, others, canon_others, want_feedback ? &feedback : NULL);
     }
     if (s2a_fatal_note) s2a_fatal_note(NULL);
@@ -10458,7 +10482,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     }
     pipe_creation_note(0, wall_ns, gvr == VK_SUCCESS && want_feedback ? &feedback : NULL);
     if (gvr != VK_SUCCESS) {
-        nvn_gpu_rc bad = fail(err, pipe_vk_res_code(gvr, create_error), "%s 失败（%s %d）", create_op, pipe_vk_res_name(gvr), (int)gvr);
+        nvn_gpu_rc bad = fail(err, gvr == VK_NOT_READY ? NVN_GPU_E_STOPPED : pipe_vk_res_code(gvr, create_error), "%s 失败（%s %d）", create_op, pipe_vk_res_name(gvr), (int)gvr);
         destroy_pipe_objects(p);
         return bad;
     }
@@ -10698,7 +10722,7 @@ nvn_gpu_rc nvn_gpu_vk_gpl_warm_parts(const nvn_gpu_pipe_desc *d, unsigned part_m
         VkResult vr = gpl_part_get(GPL_PRE, d, &gp, &lay.pli, &lay.pre_pli, pre_layout, &lay.fs_pli, fs_layout,
                                    &dummy_ri, guard_slots, /*is_warm=*/1, &ref, &missed);
         if (vr != VK_SUCCESS) {
-            result = fail(err, pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "GPL warm PRE failed (%s %d)", pipe_vk_res_name(vr), (int)vr);
+            result = fail(err, vr == VK_NOT_READY ? NVN_GPU_E_STOPPED : pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "GPL warm PRE failed (%s %d)", pipe_vk_res_name(vr), (int)vr);
             goto cleanup;
         }
         if (out_hit) out_hit[0] = missed ? 0 : 1;
@@ -10710,7 +10734,7 @@ nvn_gpu_rc nvn_gpu_vk_gpl_warm_parts(const nvn_gpu_pipe_desc *d, unsigned part_m
         VkResult vr = gpl_part_get(GPL_FS, d, &gp, &lay.pli, &lay.pre_pli, pre_layout, &lay.fs_pli, fs_layout,
                                    &dummy_ri, guard_slots, /*is_warm=*/1, &ref, &missed);
         if (vr != VK_SUCCESS) {
-            result = fail(err, pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "GPL warm FS failed (%s %d)", pipe_vk_res_name(vr), (int)vr);
+            result = fail(err, vr == VK_NOT_READY ? NVN_GPU_E_STOPPED : pipe_vk_res_code(vr, NVN_GPU_E_COMPILE), "GPL warm FS failed (%s %d)", pipe_vk_res_name(vr), (int)vr);
             goto cleanup;
         }
         if (out_hit) out_hit[1] = missed ? 0 : 1;
@@ -11054,9 +11078,9 @@ static VkResult cpipe_create_handle(VkShaderModule module, const char *entry,
     const int want_feedback = compute_feedback_safe() && atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
     if (want_feedback) cp.pNext = &feedback_info;
     const uint64_t pc_t0 = now_ns();   // 同图形管线：超过 3 毫秒打一行，用来对长帧
-    if (!t_warm_scope) draw_create_begin();
+    if (!t_warm_scope && !t_demand_worker) draw_create_begin();
     VkResult cpvr = plc_vk_compute(g.d, g_plc, 1, &cp, NULL, out);
-    if (!t_warm_scope) draw_create_end();
+    if (!t_warm_scope && !t_demand_worker) draw_create_end();
     const uint64_t wall_ns = now_ns() - pc_t0;
     pipe_creation_note(1, wall_ns, cpvr == VK_SUCCESS && want_feedback ? &feedback : NULL);
     if (cpvr == VK_SUCCESS) {

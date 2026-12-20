@@ -499,9 +499,15 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
         atomic_fetch_add_explicit(&st->temp_fallback, 1, memory_order_relaxed);
     }
     VkPipeline lib = VK_NULL_HANDLE;
+    // 此处已放开 gpl_mu。停局拒收也走下方失败发布，释放占位并唤醒同键等待者。
+    const int gated = (part == GPL_PRE || part == GPL_FS) &&
+                      !(ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT);
+    const int bg = is_warm || t_warm_scope || t_demand_worker;
+    const int admitted = !gated || pipe_compile_gate_enter(bg);
     const uint64_t t0 = now_ns();
-    VkResult r = plc_vk_gfx(g.d, g_plc, 1, ci, NULL, &lib);
+    VkResult r = admitted ? plc_vk_gfx(g.d, g_plc, 1, ci, NULL, &lib) : VK_NOT_READY;
     const uint64_t dt = now_ns() - t0;
+    if (admitted && gated) pipe_compile_gate_leave(bg);
     if (!is_warm) {
         atomic_fetch_add_explicit(&st->build_ns_sum, dt, memory_order_relaxed);
         gpl_atomic_max(&st->build_ns_max, dt);

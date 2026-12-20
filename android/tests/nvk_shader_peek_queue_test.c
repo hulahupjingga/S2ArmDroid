@@ -5,7 +5,10 @@
 
 #define CAP 1024   // 宏而非匿名枚举：与 nvk_shader.c 的匿名枚举比较，gcc -Wenum-compare 会报错（门禁 Linux）
 static _Atomic int callbacks;
+static _Thread_local int demand_worker;
+void nvk_pipe_demand_worker_enter(void) { demand_worker++; }
 static void queue_done(void *ctx, const struct rp_prog *p) {
+    assert(demand_worker == 1);
     const int i = atomic_load(&callbacks);
     assert(!p && (uintptr_t)ctx == (uintptr_t)i);   // 通知优先，各自 FIFO
     assert(rp_shader_peek_fetch_busy() == (i < 2 * CAP - 1));   // 最后一笔正在执行，已经不算排队

@@ -5545,8 +5545,10 @@ static const struct rp_prog *peek_compute_one(const struct nvk_prog_rec *rec, co
     return failed ? NULL : &e->prog;
 }
 void s2a_capacity_child(void) __attribute__((weak));   // capacity_affinity.cpp；鸿蒙 / 宿主用例不链它
+void nvk_pipe_demand_worker_enter(void) __attribute__((weak));   // 隔离编译器夹具不链 Vulkan 后端
 static void *peek_fetch_main(void *arg) {
     (void)arg;
+    if (nvk_pipe_demand_worker_enter) nvk_pipe_demand_worker_enter();
     // 推演从收窄过的角色线程发起，新线程继承它的窄掩码（12-16 vivo：2,3,4,5 四核，和游戏线程挤）；先放回宽掩码再干活
     if (s2a_capacity_child) s2a_capacity_child();
 #if defined(__linux__)
