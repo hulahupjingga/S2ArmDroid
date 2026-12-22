@@ -457,14 +457,20 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         in->profile_json[in->profile_bytes - 1] != '}') return -1;
     if (!in->request_id || !*in->request_id || !in->translator_closure) return -1;
     if (in->stage_count < 1 || in->stage_count > 5) return -1;
-    static const char *const stage_names[] = {"vs", "fs", "gs", "tcs", "tes"};
+    // 槽位名：NVN 3 / 4 槽按控制段阶段字节是细分（tcs / tes）还是 NVN2 任务 / 网格（ts / ms）。
+    //   slot_names 记实际阶段名（stageTextureBufferLengths 用它），stage_mask 沿用槽位位。
+    static const char *const stage_alias[5][2] = {{"vs", NULL}, {"fs", NULL}, {"gs", NULL}, {"tcs", "ts"}, {"tes", "ms"}};
+    char slot_names[5][4] = {"vs", "fs", "gs", "tcs", "tes"};
     uint32_t stage_mask = 0;
-    int slot = 0;
+    int slot = 0, has_tess = 0;
     for (int i = 0; i < in->stage_count; i++) {
         const struct s2a_compile_stage_src *s = &in->stages[i];
         if (!s->stage || !s->code || !s->code_bytes || !s->control || !s->control_bytes) return -1;
-        while (slot < 5 && strcmp(s->stage, stage_names[slot])) slot++;
+        while (slot < 5 && strcmp(s->stage, stage_alias[slot][0]) &&
+               !(stage_alias[slot][1] && !strcmp(s->stage, stage_alias[slot][1]))) slot++;
         if (slot == 5) return -1;
+        if (!strcmp(s->stage, "tcs") || !strcmp(s->stage, "tes")) has_tess = 1;
+        snprintf(slot_names[slot], sizeof slot_names[slot], "%s", s->stage);
         stage_mask |= 1u << slot++;
     }
     const int span = s2a_direct_graphics_stage_span(stage_mask);
@@ -562,8 +568,8 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         GS_BOOL("tessCw", 1, (tm & 0x100) != 0);
         GS_STR("tessPatchType", 1, patch[tm & 3]);
         GS_STR("tessSpacing", 1, spacing[(tm >> 4) & 3]);
-    } else if (!(stage_mask & 0x18u)) {
-        // 没有曲面阶段（tcs / tes）：这三项编译器照样必填（DirectProgram.cs），但只有曲面阶段读它，取值不影响结果；
+    } else if (!has_tess) {
+        // 没有曲面阶段（tcs / tes；含 NVN2 任务 / 网格）：这三项编译器照样必填（DirectProgram.cs），但只有曲面阶段读它，取值不影响结果；
         //   写固定值 = tess_mode 1（三角、等距、逆时针，同 nvk_shader.c 与 iOS dmsh_xlate 的缺省）。原先记缺口不写，
         //   NVN2 着色器的控制段没有 +0x744，整笔被编译器按 MISSING_FIELD 拒掉
         GS_BOOL("tessCw", 1, 0);
@@ -748,7 +754,6 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
     {
         // 用户常量缓冲里的句柄数组长度：每 8 字节一个 32 位组合句柄（Ryujinx QueryTextureArrayLengthFromBuffer = 绑定字节数 / 8）。
         // 按阶段写，避免 VS / FS 同一 cbuf 槽绑定范围不同时猜到另一边；只有 >= 8 字节（至少一个句柄槽）才写。
-        static const char *const st_names[5] = {"vs", "fs", "gs", "tcs", "tes"};
         int any = 0;
         for (int st = 0; st < 5; st++) for (int i = 0; i < 16; i++) if (in->ubo_bytes[st][i] >= 8) any = 1;
         if (any) {
@@ -762,7 +767,7 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
                 if (!has) continue;
                 if (!first_st) sb_puts(&b, ",");
                 first_st = 0;
-                sb_json_string(&b, st_names[st]);
+                sb_json_string(&b, slot_names[st]);
                 sb_puts(&b, ":{");
                 int first = 1;
                 for (int i = 0; i < 16; i++) {

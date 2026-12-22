@@ -138,6 +138,8 @@ int s2a_input_identity_encode(const struct s2a_input_identity *in, uint8_t *buf,
         else if (t->stage && !strcmp(t->stage, "gs")) stage_idx = 3;
         else if (t->stage && !strcmp(t->stage, "tcs")) stage_idx = 4;
         else if (t->stage && !strcmp(t->stage, "tes")) stage_idx = 5;
+        else if (t->stage && !strcmp(t->stage, "ts")) stage_idx = 6;
+        else if (t->stage && !strcmp(t->stage, "ms")) stage_idx = 7;
         else return -1;   // 缺 stage 不等同 vs：NULL 与 "vs" 不能编成同一个输入
         uint8_t target_idx = 0;
         uint16_t format_idx = 0;
@@ -227,8 +229,8 @@ static int rd_flag(struct rdr *r, int *v) {
 }
 static void set_why(char *why, size_t n, const char *text) { if (why && n) snprintf(why, n, "%s", text); }
 
-// 纹理 stage 索引 → 名字（与 encode 的 {"vs","fs","cs","gs"} 同源）。
-static const char *const g_stage_names[] = { "vs", "fs", "cs", "gs", "tcs", "tes" };
+// 纹理 stage 索引 → 名字（与 encode 的 0..7 索引同源：vs fs cs gs tcs tes ts ms）。
+static const char *const g_stage_names[] = { "vs", "fs", "cs", "gs", "tcs", "tes", "ts", "ms" };
 
 int s2a_input_identity_decode(const uint8_t *buf, size_t len, struct s2a_input_identity_decoded *out,
                               char *why, size_t why_size) {

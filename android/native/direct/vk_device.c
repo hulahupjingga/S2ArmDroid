@@ -877,6 +877,28 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     }
     if (out->pipe_exec_props_enabled) device_ext[device_ext_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
     fprintf(stderr, "[s2a] vk pipeline executable properties: enabled=%d\n", out->pipe_exec_props_enabled);
+    // VK_EXT_mesh_shader + VK_KHR_spirv_1_4：NVN2 任务 / 网格（taskShader + meshShader 都要求）。
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+    const int has_mesh_ext = has_device_extension(out->physical, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    const int has_spirv14 = has_device_extension(out->physical, VK_KHR_SPIRV_1_4_EXTENSION_NAME);
+    if (has_mesh_ext) {
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &mesh_q};
+        vkGetPhysicalDeviceFeatures2(out->physical, &q);
+        VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &mesh_props};
+        vkGetPhysicalDeviceProperties2(out->physical, &pp);
+    }
+    out->mesh_shader_enabled = has_mesh_ext && has_spirv14 && mesh_q.taskShader == VK_TRUE && mesh_q.meshShader == VK_TRUE;
+    out->spirv_1_4_enabled = out->mesh_shader_enabled;
+    if (out->mesh_shader_enabled) {
+        memcpy(&out->mesh_props, &mesh_props, sizeof out->mesh_props);
+        device_ext[device_ext_count++] = VK_KHR_SPIRV_1_4_EXTENSION_NAME;
+        device_ext[device_ext_count++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+    }
+    fprintf(stderr, "[s2a] vk mesh shader: ext=%d spirv14=%d task=%d mesh=%d enabled=%d maxOutV=%u maxOutP=%u maxMeshShared=%u maxTaskShared=%u maxPayload=%u maxMeshGroups=%u\n",
+            has_mesh_ext, has_spirv14, (int)mesh_q.taskShader, (int)mesh_q.meshShader, out->mesh_shader_enabled,
+            mesh_props.maxMeshOutputVertices, mesh_props.maxMeshOutputPrimitives, mesh_props.maxMeshSharedMemorySize,
+            mesh_props.maxTaskSharedMemorySize, mesh_props.maxTaskPayloadSize, mesh_props.maxMeshWorkGroupCount[0]);
     out->device_extension_count = device_ext_count;
 
     // #975：NVN 16 位打包格式的路由（格式表在 nvn_vk_format.c 的 k_p16，弱引用同 #398 深度替换）。
@@ -1022,6 +1044,13 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         imageless.pNext = (void *)device_info.pNext;
         device_info.pNext = &imageless;
     }
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_en = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    if (out->mesh_shader_enabled) {
+        mesh_en.taskShader = VK_TRUE;
+        mesh_en.meshShader = VK_TRUE;
+        mesh_en.pNext = (void *)device_info.pNext;
+        device_info.pNext = &mesh_en;
+    }
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
         device_info.pNext = &gpl;
@@ -1055,6 +1084,26 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
         dynr.dynamicRendering = VK_FALSE;
         eds1_en.extendedDynamicState = VK_FALSE;
         S2A_DLOG("[s2a] vk graphics pipeline library: device create rejected (%d), retry without GPL\n", (int)device_result);
+        device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
+    }
+    if (device_result != VK_SUCCESS && out->mesh_shader_enabled &&
+        (device_result == VK_ERROR_FEATURE_NOT_PRESENT || device_result == VK_ERROR_EXTENSION_NOT_PRESENT ||
+         device_result == VK_ERROR_INITIALIZATION_FAILED)) {
+        // 驱动公布 VK_EXT_mesh_shader 的 taskShader + meshShader，建逻辑设备时仍可能拒绝：撤回网格扩展与特性，回落老路径。
+        //   逐项剔除（前面的 GPL 回退可能已把扩展表前移，不能按加入时的下标删）。
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < device_info.enabledExtensionCount; i++) {
+            if (!strcmp(device_ext[i], VK_KHR_SPIRV_1_4_EXTENSION_NAME) || !strcmp(device_ext[i], VK_EXT_MESH_SHADER_EXTENSION_NAME)) continue;
+            device_ext[keep++] = device_ext[i];
+        }
+        device_info.enabledExtensionCount = keep;
+        VkBaseOutStructure *link = (VkBaseOutStructure *)&device_info;
+        while (link->pNext && link->pNext != (VkBaseOutStructure *)&mesh_en) link = link->pNext;
+        if (link->pNext == (VkBaseOutStructure *)&mesh_en) link->pNext = mesh_en.pNext;
+        out->mesh_shader_enabled = 0;
+        out->spirv_1_4_enabled = 0;
+        memset(&out->mesh_props, 0, sizeof out->mesh_props);
+        S2A_DLOG("[s2a] vk mesh shader: device create rejected (%d), retry without VK_EXT_mesh_shader\n", (int)device_result);
         device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     }
     if (device_result == VK_SUCCESS && custom_device_fault_wanted()) {
@@ -1239,6 +1288,18 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
              out->descriptor_indexing_sampled_update_after_bind, out->descriptor_indexing_enabled,
              out->properties.limits.maxPerStageDescriptorSampledImages, out->properties.limits.maxPerStageDescriptorSamplers,
              out->properties.limits.maxDescriptorSetSampledImages, out->properties.limits.maxDescriptorSetSamplers);
+    if (out->mesh_shader_enabled) {
+        const uint32_t eff = s2a_vk_effective_api(out->properties.apiVersion);
+        out->cmd_draw_mesh_tasks = (PFN_vkCmdDrawMeshTasksEXT)s2a_vk_dev_entry(out->device, eff, 0,
+            NULL, 1, "vkCmdDrawMeshTasksEXT");
+        out->cmd_draw_mesh_tasks_indirect = (PFN_vkCmdDrawMeshTasksIndirectEXT)s2a_vk_dev_entry(out->device, eff, 0,
+            NULL, 1, "vkCmdDrawMeshTasksIndirectEXT");
+        if (!out->cmd_draw_mesh_tasks || !out->cmd_draw_mesh_tasks_indirect) {
+            S2A_DLOG("【红】VK_EXT_mesh_shader 已启用但缺 vkCmdDrawMeshTasksEXT / IndirectEXT 入口，任务 / 网格关闭\n");
+            out->mesh_shader_enabled = 0;
+            out->spirv_1_4_enabled = 0;
+        }
+    }
     if (indirect_count_ext) {
         const uint32_t eff = s2a_vk_effective_api(out->properties.apiVersion);   // 走到这里 = 已启用 VK_KHR_draw_indirect_count
         out->draw_indirect_count = (PFN_vkCmdDrawIndirectCountKHR)s2a_vk_dev_entry(out->device, eff, VK_API_VERSION_1_2,

@@ -21,6 +21,8 @@ namespace S2A.DirectCompiler
         // Switch 2（NVN2）程序：控制段是 NVN2 的（graphics/tools/direct/nvn2/Nvn2Control.cs）。机器码是 Ampere 的，交翻译器的 Ampere 前端（TranslationFlags.Ampere）；
         //   Code 只留指令区（+0x38，图形阶段含 0x80 字节 SPH v4），c1 常量段等代码区尾巴不进翻译器（同出库链 Dsh.cs Nvn2Job）。CodeSource 仍是请求里整段代码的摘要
         public readonly bool Ampere;
+        // NVN2 任务 / 网格阶段（"ts" / "ms"）：交翻译器当计算着色器翻，Code 是去掉 0x80 字节 SPH 后的指令区；阶段内存在 Shared/Peer 包装里按 Mesh.Layout 寻址
+        public readonly S2A.Direct.Nvn2MeshInfo Mesh;
 
         public DirectStage(string stage, byte[] code, byte[] control, byte[] c1, uint cbUse)
         {
@@ -29,6 +31,43 @@ namespace S2A.DirectCompiler
             ControlSource = "control:sha256:" + Sha256Hex(control);
             C1Source = "c1:sha256:" + Sha256Hex(c1);
             Ampere = S2A.Direct.Nvn2Control.Is(control);
+            bool taskMesh = stage == "ts" || stage == "ms";
+            if (taskMesh)
+            {
+                if (!Ampere)
+                    throw new DirectCompileException("UNSUPPORTED_PROGRAM", stage + ": task/mesh stages require an NVN2 control segment");
+                int ctlStage = S2A.Direct.Nvn2Control.Stage(control);
+                int expected = stage == "ts" ? 6 : 7;
+                if (ctlStage != expected)
+                    throw new DirectCompileException("INVALID_JSON", $"{stage}: control stage byte {ctlStage} does not match (expected {expected})");
+                uint instructions = S2A.Direct.Nvn2Control.InstructionBytes(control);
+                if (instructions <= 0x80 || instructions % 8 != 0 || instructions > code.Length)
+                    throw new DirectCompileException("CONTROL_INVALID",
+                        $"{stage}: NVN2 instruction bytes 0x{instructions:x} do not fit the 0x{code.Length:x}-byte code area (needs 0x80 SPH + instructions)");
+                try { Mesh = S2A.Direct.Nvn2Mesh.Parse(control, code); }
+                catch (Exception e) { throw new DirectCompileException("CONTROL_INVALID", stage + ": " + e.Message); }
+                if (Mesh.Threads < 1 || Mesh.Threads > 1024)
+                    throw new DirectCompileException("CONTROL_INVALID", $"{stage}: control +0x58 thread count {Mesh.Threads} is outside 1..1024");
+                if (stage == "ms")
+                {
+                    if (Mesh.MaxV < 1 || Mesh.MaxP < 1)
+                        throw new DirectCompileException("CONTROL_INVALID", $"{stage}: control max vertices / primitives {Mesh.MaxV} / {Mesh.MaxP} contains zero");
+                    if (!Mesh.Vertex.Exists(v => v.N == null))
+                        throw new DirectCompileException("CONTROL_INVALID", $"{stage}: SPH OMAP enables no position component");
+                    for (int a = 0; a < 32; a++)
+                    {
+                        bool v = Mesh.Vertex.Exists(x => x.N == a), p = Mesh.Primitive.Exists(x => x.N == a);
+                        if (v && p)
+                            throw new DirectCompileException("UNSUPPORTED_PROGRAM", $"{stage}: attribute {a} is both per-vertex and per-primitive");
+                    }
+                }
+                byte[] body = code.AsSpan(0x80, (int)instructions - 0x80).ToArray();
+                if (S2A.Direct.Nvn2Mesh.OwnShared(body))
+                    throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                        $"{stage}: instruction stream contains its own shared-memory access (LDS / STS / ATOMS) over the stage memory");
+                Code = body;
+                return;
+            }
             if (Ampere)
             {
                 if (control.Length < 0xbc)
@@ -46,6 +85,8 @@ namespace S2A.DirectCompiler
         public bool IsFragment => Stage == "fs";
         public bool IsVertex => Stage == "vs";
         public bool IsCompute => Stage == "cs";
+        public bool IsTask => Stage == "ts";
+        public bool IsMesh => Stage == "ms";
     }
 
     public sealed class DirectTextureFact
@@ -217,10 +258,24 @@ namespace S2A.DirectCompiler
                 if (requestVersion == 2 && stageJson.ValueKind == JsonValueKind.Null) continue;
                 JsonStrict.OnlyKeys(stageJson, sw, "stage", "code", "control", "c1", "constantBufferUse");
                 string stage = JsonStrict.String(stageJson, "stage", sw, 3);
-                if (stage != "vs" && stage != "fs" && stage != "cs" && !(requestVersion == 2 && stage is "gs" or "tcs" or "tes"))
+                if (stage != "vs" && stage != "fs" && stage != "cs" &&
+                    !(requestVersion == 2 && (stage is "gs" or "tcs" or "tes" or "ts" or "ms")))
                     throw new DirectCompileException("UNSUPPORTED_PROGRAM", sw + ".stage " + stage + " is not implemented");
-                if (requestVersion == 2 && stage != new[] { "vs", "fs", "gs", "tcs", "tes" }[stageSlot])
-                    throw new DirectCompileException("INVALID_JSON", sw + ".stage does not match its NVN slot");
+                if (requestVersion == 2)
+                {
+                    string[] slots = { "vs", "fs", "gs", "tcs/ts", "tes/ms" };
+                    bool slotOk = stageSlot switch
+                    {
+                        0 => stage == "vs",
+                        1 => stage == "fs",
+                        2 => stage == "gs",
+                        3 => stage is "tcs" or "ts",
+                        4 => stage is "tes" or "ms",
+                        _ => false,
+                    };
+                    if (!slotOk)
+                        throw new DirectCompileException("INVALID_JSON", sw + ".stage " + stage + " does not match its NVN slot (" + slots[Math.Min(stageSlot, 4)] + ")");
+                }
                 if (stages.Any(s => s.Stage == stage))
                     throw new DirectCompileException("INVALID_JSON", sw + ".stage duplicates " + stage);
                 byte[] code = JsonStrict.Base64(stageJson, "code", sw, 16 << 20);
@@ -230,7 +285,7 @@ namespace S2A.DirectCompiler
                     throw new DirectCompileException("RESOURCE_LIMIT", sw + ".code must be non-empty, 4-byte aligned and < 16 MiB");
                 if (stage != "cs" && code.Length < 0x50)
                     throw new DirectCompileException("INVALID_JSON", sw + ".code has no 0x50-byte Maxwell header");
-                if (requestVersion == 2)
+                if (requestVersion == 2 && (stage is "vs" or "tcs" or "tes" or "gs" or "fs"))
                 {
                     int expectedStage = stage switch { "vs" => 1, "tcs" => 2, "tes" => 3, "gs" => 4, "fs" => 5, _ => -1 };
                     if (((BitConverter.ToUInt32(code, 0) >> 10) & 15) != expectedStage)
@@ -255,15 +310,30 @@ namespace S2A.DirectCompiler
             }
             else
             {
-                // v1 接 VS+FS 或只有 VS。v2 也接几何，以及 VS 与成对细分阶段。
+                // v1 接 VS+FS 或只有 VS。v2 也接几何、VS 与成对细分阶段，以及 NVN2 任务 / 网格阶段（ts+ms，片元可选）。
                 bool vsFs = stages.Count == 2 && stages.Any(s => s.IsVertex) && stages.Any(s => s.IsFragment);
                 bool vsOnly = stages.Count == 1 && stages[0].IsVertex;
                 bool vsGsFs = requestVersion == 2 && stages.Count == 3 && stages.Any(s => s.IsVertex) &&
                               stages.Any(s => s.IsFragment) && stages.Any(s => s.Stage == "gs");
                 bool tess = requestVersion == 2 && stages.Any(s => s.IsVertex) &&
                             stages.Any(s => s.Stage == "tcs") && stages.Any(s => s.Stage == "tes");
-                if (!vsFs && !vsOnly && !vsGsFs && !tess)
-                    throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ": graphics requires VS and paired TCS/TES when tessellating");
+                bool meshGroup = requestVersion == 2 && stages.Any(s => s.IsMesh) &&
+                                 stages.All(s => s.Stage is "ts" or "ms" or "fs");
+                bool taskOnly = stages.Any(s => s.IsTask) && !stages.Any(s => s.IsMesh);
+                if (taskOnly)
+                    throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ": a task stage requires a mesh stage");
+                if (!vsFs && !vsOnly && !vsGsFs && !tess && !meshGroup)
+                    throw new DirectCompileException("UNSUPPORTED_PROGRAM", where + ": graphics requires VS and paired TCS/TES when tessellating, or NVN2 ts+ms");
+                if (stages.Any(s => s.IsTask) && stages.Any(s => s.IsMesh))
+                {
+                    DirectStage ts = stages.First(s => s.IsTask), ms = stages.First(s => s.IsMesh);
+                    if (ms.Mesh.Task != true)
+                        throw new DirectCompileException("CONTROL_MISMATCH", where + ": task stage present but mesh control +0x5e says no task shader");
+                    if (ts.Mesh.Payload != ms.Mesh.Payload)
+                        throw new DirectCompileException("CONTROL_MISMATCH", where + $": task payload {ts.Mesh.Payload} differs from mesh payload {ms.Mesh.Payload}");
+                }
+                else if (stages.Any(s => s.IsMesh) && stages.First(s => s.IsMesh).Mesh.Task)
+                    throw new DirectCompileException("CONTROL_MISMATCH", where + ": mesh control +0x5e expects a task shader but the program binds no task stage");
                 if (requestVersion == 1) stages = stages.OrderBy(s => s.IsVertex ? 0 : 1).ToList();
             }
             bool tf = JsonStrict.Bool(e, "transformFeedbackEnabled", where);
@@ -337,7 +407,7 @@ namespace S2A.DirectCompiler
                     throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths is not an object");
                 foreach (JsonProperty stageProp in stageLengths.EnumerateObject())
                 {
-                    if (stageProp.Name is not ("vs" or "fs" or "gs" or "tcs" or "tes" or "cs"))
+                    if (stageProp.Name is not ("vs" or "fs" or "gs" or "tcs" or "tes" or "ts" or "ms" or "cs"))
                         throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths stage is unknown");
                     if (stageProp.Value.ValueKind != JsonValueKind.Object)
                         throw new DirectCompileException("INVALID_JSON", where + ".stageTextureBufferLengths." + stageProp.Name + " is not an object");

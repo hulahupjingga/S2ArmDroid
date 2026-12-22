@@ -12,6 +12,7 @@
     <DirectClosureSource Include="$(MSBuildThisFileDirectory)../../../widen/shader/SpirvCbufUse.cs" />
     <DirectClosureSource Include="$(MSBuildThisFileDirectory)../../../nvn/advblend/S2AAdvancedBlend.cs" />
     <DirectClosureSource Include="$(MSBuildThisFileDirectory)../nvn2/Nvn2Control.cs" />
+    <DirectClosureSource Include="$(MSBuildThisFileDirectory)../nvn2/Nvn2Mesh.cs" />
     <!-- 编译器自己的工程文件也算输入：TargetFramework/DefineConstants 等改变产物语义。 -->
     <DirectClosureSource Include="$(MSBuildThisFileDirectory)*.csproj" />
     <DirectClosureSource Include="$(DirectRyuSrc)Ryujinx.Graphics.Gpu/**/*.cs;$(DirectRyuSrc)Ryujinx.Graphics.Gpu/*.csproj" />

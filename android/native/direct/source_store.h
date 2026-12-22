@@ -99,6 +99,8 @@ struct s2a_source_pin_stats {
 void s2a_source_pin_stats(struct s2a_source_pin_stats *out);
 // 内容/磁盘身份用：唯一命中返回 0 并给出完整摘要与真实长度；缺源返回 -1（调用方准确失败）。
 int s2a_source_identity(const uint8_t key[8], uint8_t sha[32], uint32_t *code_bytes, uint32_t *control_bytes);
+// 源快照控制段的 NVN2 阶段字节（+0x56：6 任务 / 7 网格，3 / 4 细分，…）：不是 NVN2 控制段 / 缺源 / 认不出返回 -1。
+int s2a_source_ctl_stage(const uint8_t key[8]);
 
 struct s2a_source_stamp {
     uint8_t sha[32];

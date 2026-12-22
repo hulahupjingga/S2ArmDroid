@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+// 任务输出派生数前缀和 → 网格组表（每项 (任务组 << 10) | 组内序号）与网格 dispatch / 绘制参数。单工作组 256 线程。
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) buffer Xo { uint w[]; } xo;
+shared uint part[256];
+shared uint total;
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint ntasks = min(xo.w[6], xo.w[3]);
+    uint cap = xo.w[4];
+    uint count_off = xo.w[0];
+    uint group_off = xo.w[2];
+    uint per = (ntasks + 255u) / 256u;
+    uint a = min(lid * per, ntasks);
+    uint lim = min(a + per, ntasks);
+    uint s = 0u;
+    for (uint t = a; t < lim; t++) s += xo.w[count_off + t];
+    part[lid] = s;
+    barrier();
+    if (lid == 0u) {
+        uint acc = 0u;
+        for (uint i = 0u; i < 256u; i++) {
+            uint v = part[i];
+            part[i] = acc;
+            acc += v;
+        }
+        total = acc;
+    }
+    barrier();
+    uint o = part[lid];
+    for (uint t = a; t < lim; t++) {
+        uint c = xo.w[count_off + t];
+        uint j = 0u;
+        while (j < c) {
+            if (o >= cap) break;
+            xo.w[group_off + o] = (t << 10) | j;
+            o++;
+            j++;
+        }
+        o += c - j;
+    }
+    barrier();
+    if (lid == 0u) {
+        uint m = min(total, cap);
+        xo.w[8] = m; xo.w[9] = 1u; xo.w[10] = 1u;
+        xo.w[13] = m * xo.w[7] * 3u;
+        xo.w[14] = 1u; xo.w[15] = 0u; xo.w[16] = 0u; xo.w[17] = 0u;
+        xo.w[18] = total;
+        xo.w[19] = ntasks;
+    }
+}

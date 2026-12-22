@@ -13,12 +13,15 @@ extern "C" {
 // Shared production policy for direct runtime, captured facts and offline identity.
 // Historical decoder re-encoding retains the policy stored in its wire version.
 // 图形槽按 NVN 的 VS/FS/GS/TCS/TES 排列；细分必须成对，GS 或 FS 可留空。
+// NVN2 任务 / 网格（ts / ms）复用 3 / 4 槽（nvn2_stage_host）；网格必须有一个，任务可选，片元可选。
 static inline int s2a_direct_graphics_stage_span(uint32_t mask) {
     switch (mask) {
         case 1u: return 1;
         case 3u: return 2;
         case 7u: return 3;
         case 0x19u: case 0x1bu: case 0x1du: case 0x1fu: return 5;
+        // NVN2 任务 / 网格程序（ts / ms 占 3 / 4 槽）：网格可无任务、可无片元
+        case 0x10u: case 0x12u: case 0x18u: case 0x1au: return 5;
         default: return 0;
     }
 }

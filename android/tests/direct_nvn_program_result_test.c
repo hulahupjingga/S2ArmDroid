@@ -131,6 +131,82 @@ static int parse_v2(const char *bindings, struct fd_program *p, char *why, size_
     return nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, p, why, cap);
 }
 
+static int parse_mesh_json(const char *stages, const char *bindings, struct fd_program *p, char *why, size_t cap) {
+    char json[4096];
+    int n = snprintf(json, sizeof json,
+        "{\"schema\":\"s2a-direct-program-v2\",\"content\":{\"contract\":\"s2a-direct-program-content-v2\","
+        "\"stages\":[%s],\"bindings\":[%s]}}", stages, bindings);
+    if (n <= 0 || (size_t)n >= sizeof json) return -2;
+    memset(p, 0, sizeof *p); why[0] = 0;
+    return nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, p, why, cap);
+}
+static void t_mesh_result(void) {
+    struct fd_program p; char why[256]; int rc;
+    static const char mesh_bindings[] =
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"ts\",\"kind\":\"mesh\",\"set\":1,\"binding\":3,\"count\":1},"
+        "{\"stage\":\"ms\",\"kind\":\"mesh\",\"set\":1,\"binding\":4,\"count\":1}";
+    char stages[1024];
+    snprintf(stages, sizeof stages,
+        "{\"stage\":\"fs\",\"spirv\":\"%s\"},{\"stage\":\"ts\",\"spirv\":\"%s\"},{\"stage\":\"ms\",\"spirv\":\"%s\"}", k_spirv, k_spirv, k_spirv);
+    rc = parse_mesh_json(stages, mesh_bindings, &p, why, sizeof why);
+    CHECK(rc == 0 && p.stage[1].present && p.stage[3].present && p.stage[4].present, "mesh result ts+ms+fs parses");
+    CHECK(p.stage[3].stage_kind == FD_STAGE_KIND_TASK && p.stage[4].stage_kind == FD_STAGE_KIND_MESH,
+          "mesh result carries stage_kind task/mesh (0/1 slots untouched)");
+    CHECK(p.stage[0].stage_kind == 0 && p.stage[1].stage_kind == 0, "normal stages keep stage_kind 0");
+    CHECK(p.binding_count == 3 && p.bindings[1].kind == 6 && p.bindings[2].kind == 6 &&
+          p.bindings[1].stage_idx == 3 && p.bindings[2].stage_idx == 4 && !strcmp(p.bindings[1].stage, "ts") &&
+          !strcmp(p.bindings[2].stage, "ms") && p.bindings[1].set == 1 && p.bindings[1].binding == 3 &&
+          p.bindings[2].set == 1 && p.bindings[2].binding == 4 && p.bindings[1].count == 1 && p.bindings[2].count == 1,
+          "mesh bindings parse as kind 6 on ts/ms slots");
+    if (!rc) nvn_vk_program_free(&p);
+
+    snprintf(stages, sizeof stages, "{\"stage\":\"ms\",\"spirv\":\"%s\"}", k_spirv);
+    rc = parse_mesh_json(stages,
+        "{\"stage\":\"program\",\"kind\":\"support\",\"set\":0,\"binding\":0,\"count\":1},"
+        "{\"stage\":\"ms\",\"kind\":\"mesh\",\"set\":1,\"binding\":3,\"count\":1}", &p, why, sizeof why);
+    CHECK(rc == 0 && p.stage[4].present && p.stage[4].stage_kind == FD_STAGE_KIND_MESH && !p.stage[1].present &&
+          p.binding_count == 2 && p.bindings[1].kind == 6, "mesh-only program (no task, no fragment) parses");
+    if (!rc) nvn_vk_program_free(&p);
+
+    snprintf(stages, sizeof stages, "{\"stage\":\"fs\",\"spirv\":\"%s\"},{\"stage\":\"ts\",\"spirv\":\"%s\"}", k_spirv, k_spirv);
+    rc = parse_mesh_json(stages, mesh_bindings, &p, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "task stage requires a mesh stage") != NULL, "negative: task without mesh stage is rejected");
+    if (!rc) nvn_vk_program_free(&p);
+
+    snprintf(stages, sizeof stages, "{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"ms\",\"spirv\":\"%s\"}", k_spirv, k_spirv);
+    rc = parse_mesh_json(stages, mesh_bindings, &p, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "mesh program has a vertex or geometry stage") != NULL, "negative: mesh with vertex stage is rejected");
+    if (!rc) nvn_vk_program_free(&p);
+
+    snprintf(stages, sizeof stages, "{\"stage\":\"tcs\",\"spirv\":\"%s\"},{\"stage\":\"ms\",\"spirv\":\"%s\"}", k_spirv, k_spirv);
+    rc = parse_mesh_json(stages, mesh_bindings, &p, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "mesh program has a non-task stage in slot 3") != NULL, "negative: mesh with hull stage is rejected");
+    if (!rc) nvn_vk_program_free(&p);
+
+    snprintf(stages, sizeof stages, "{\"stage\":\"fs\",\"spirv\":\"%s\"},{\"stage\":\"ts\",\"spirv\":\"%s\"},{\"stage\":\"ms\",\"spirv\":\"%s\"}", k_spirv, k_spirv, k_spirv);
+    rc = parse_mesh_json(stages,
+        "{\"stage\":\"fs\",\"kind\":\"mesh\",\"set\":1,\"binding\":3,\"count\":1}", &p, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "invalid mesh binding") != NULL, "negative: mesh binding on fragment stage is rejected");
+    if (!rc) nvn_vk_program_free(&p);
+    rc = parse_mesh_json(stages,
+        "{\"stage\":\"ts\",\"kind\":\"mesh\",\"set\":1,\"binding\":3,\"count\":1,\"slot\":0}", &p, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "invalid mesh binding") != NULL, "negative: mesh binding with guest slot is rejected");
+    if (!rc) nvn_vk_program_free(&p);
+    rc = parse_mesh_json(stages,
+        "{\"stage\":\"ts\",\"kind\":\"mesh\",\"set\":1,\"binding\":3,\"count\":2}", &p, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "invalid mesh binding") != NULL, "negative: mesh binding array count != 1 is rejected");
+    if (!rc) nvn_vk_program_free(&p);
+    {
+        char json[1024];
+        int n = snprintf(json, sizeof json, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":[{\"stage\":\"fs\",\"spirv\":\"%s\"},{\"stage\":\"ms\",\"spirv\":\"%s\"}],\"bindings\":[{\"stage\":\"ms\",\"kind\":\"mesh\",\"set\":1,\"binding\":3,\"count\":1}]}}", k_spirv, k_spirv);
+        memset(&p, 0, sizeof p); why[0] = 0;
+        rc = nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, &p, why, sizeof why);
+        CHECK(rc != 0 && strstr(why, "invalid mesh binding") != NULL, "negative: mesh binding requires v2 result");
+        if (!rc) nvn_vk_program_free(&p);
+    }
+}
+
 // ---- 两段接口核对（nvn_vk_spirv_link_ok）用的最小 SPIR-V：只含核对要读的指令，不是可装载的模块 ----
 struct spv { uint32_t w[256]; size_t n; };
 static void spv_begin(struct spv *m) { m->n = 0; uint32_t h[5] = {0x07230203u, 0x00010300u, 0, 64, 0}; for (int i = 0; i < 5; i++) m->w[m->n++] = h[i]; }
@@ -822,6 +898,7 @@ int main(void) {
         free(json); free(text); free(mod);
     }
 
+    t_mesh_result();
     t_link();
     if (fails) { printf("direct nvn program result test: %d FAILED\n", fails); return 1; }
     printf("direct nvn program result test: ok\n");

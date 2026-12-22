@@ -32,8 +32,10 @@ struct fd_image_declaration {
     uint8_t known, dim, arrayed, ms, cls;
     uint32_t format;
 };
+enum { FD_STAGE_KIND_NONE = 0, FD_STAGE_KIND_TASK = 1, FD_STAGE_KIND_MESH = 2 };
 struct fd_stage {
     int present;
+    uint8_t stage_kind;              // 0 = 按槽位（vs/fs/gs/tcs/tes/cs），1 = 任务（ts），2 = 网格（ms）；3 / 4 槽的真实阶段由它区分
     uint8_t *spirv;
     size_t spirv_bytes;
     uint32_t attr_mask;
@@ -56,7 +58,7 @@ struct fd_ubo_word { uint8_t slot, sid, pair, pair_slot, pair_sid; uint16_t offs
 enum { FD_SAMP_NONE = 0, FD_SAMP_UBO, FD_SAMP_ID, FD_SAMP_SLOT };   // fd_binding.samp_src
 
 struct fd_binding {
-    int set, binding, kind;   // kind: 0 uniform/support, 1 storage, 2 texture, 3 image, 4 计算共享内存溢出缓冲（spill），5 整池贴图已读标记缓冲（poolMark，回放 NVN_RB_PMARK）
+    int set, binding, kind;   // kind: 0 uniform/support, 1 storage, 2 texture, 3 image, 4 计算共享内存溢出缓冲（spill），5 整池贴图已读标记缓冲（poolMark，回放 NVN_RB_PMARK），6 任务/网格绘制参数缓冲（mesh，回放 NVN_RB_MESH），7 任务/网格计算仿真交换缓冲（meshExchange，回放 NVN_RB_MESH_XO）
     int slot;
     uint16_t count;           // 描述符数组长度（不是数组为 1）。kind==2 且 count>1 = 从句柄表第 slot 项起的贴图数组
     char stage[16];
@@ -104,6 +106,17 @@ struct fd_binding {
 #define FD_VC_MAX_BINDINGS (1 + FD_STAGE_MAX_UNIFORMS + FD_STAGE_MAX_STORAGE + FD_STAGE_MAX_TEXTURES + FD_STAGE_MAX_IMAGES)
 #define FD_VC_INFO_BYTES 1056u   // VertexInfoBuffer：vertex_counts、geometry_counts 两个 uvec4 + vertex_strides、vertex_offsets 各 32 个 uvec4（std140 步长 16）
 #define FD_VC_MAX_OUTPUT_BYTES 1024u   // 每顶点输出上限：Ryujinx FillIoOffsetMap 至多 位置 4 + 点大小 1 + 裁剪距离 8 + 层 / 视口号 / 视口掩码 + 32 个通用属性 × 4 < 256 个 32 位字
+#define FD_MESH_EMU_MAX_BINDINGS 8
+struct fd_mesh_emu {
+    int present;
+    struct fd_stage vs;               // 生成的顶点着色器（读交换缓冲里的顶点记录）
+    struct fd_stage task;             // 计算仿真的任务阶段（可选）
+    struct fd_stage mesh;             // 计算仿真的网格阶段
+    uint32_t payload_words, max_vertices, max_primitives, record_words, shared_bytes;
+    int has_task, has_primitive_attrs;
+    struct fd_binding bindings[FD_MESH_EMU_MAX_BINDINGS];
+    int binding_count;
+};
 struct fd_vertex_compute {
     int present;
     struct fd_stage stage;            // 计算版 SPIR-V（GLCompute）
@@ -122,6 +135,7 @@ struct fd_program {
     int binding_count;
     uint32_t support_bytes;
     struct fd_vertex_compute vc;      // vc.present = 0：没有顶点存储拆分
+    struct fd_mesh_emu mesh_emu;      // mesh_emu.present = 0：没有任务 / 网格计算仿真产物
 };
 
 #ifdef __cplusplus

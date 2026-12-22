@@ -14,7 +14,8 @@ enum { NVN_RB_CBUF = 1, NVN_RB_SAMP, NVN_RB_TEX, NVN_RB_IMG, NVN_RB_TBUF,
        NVN_RB_SBUFP, NVN_RB_SUPPORT, NVN_RB_C1, NVN_RB_DRV0, NVN_RB_DRV2, NVN_RB_SAMPT, NVN_RB_UBOP, NVN_RB_TEXU, NVN_RB_SAMPU, NVN_RB_SAMPI, NVN_RB_SBUFU, NVN_RB_TEXD, NVN_RB_SAMPD, NVN_RB_IMGA, NVN_RB_TEXA, NVN_RB_SAMPA, NVN_RB_GEOMETRY, NVN_RB_UVX, NVN_RB_LB, NVN_RB_UBOLEN, NVN_RB_SBSZ, NVN_RB_PUSH, NVN_RB_TBUFU, NVN_RB_IMGU, NVN_RB_GMEM, NVN_RB_GMEML, NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_UBOA, NVN_RB_TBLEAD, NVN_RB_SBUFQ, NVN_RB_SPILL,
        NVN_RB_FBC,   // NVN_RB_FBC：高级混合的目标快照（片元按本像素取本笔之前的颜色目标 0；回放绑当前颜色附件 0 的视图，后端反馈快照在画前拷，rp_draw.c）
        NVN_RB_VAC,   // NVN_RB_VAC（同步自 S2Harmony，取值紧接 FBC、与它一致）：顶点存储拆分的计算版保留位（src_reg 0 = vb_info、1 = vertex_output、2 = 索引缓冲纹理；回放 rp_draw.c vac_dispatch）。S2Arm 翻译器目前不产生它
-       NVN_RB_PMARK };   // NVN_RB_PMARK：整池贴图已读标记缓冲（安卓直连编译器 S2APoolReadMark；回放绑 rp_res.c 自持的那块，按它判贴图副本闲置 / 缺页，nvn_tex_reclaim.h）
+       NVN_RB_PMARK,
+       NVN_RB_MESH, NVN_RB_MESH_XO };   // NVN_RB_MESH：NVN2 任务 / 网格绘制参数缓冲（安卓直连编译器 DirectMeshStage；回放绑逐笔 {count,1,1,0,first} / 间接换算出的 8 字参数）；NVN_RB_MESH_XO：任务 / 网格计算仿真交换缓冲（回放自持一块，跨计算 / 顶点阶段）
 enum { NVN_REFL_PUSH_SLOTS = 8, NVN_REFL_PUSH_BYTES = 256 };   // SBUFQ bounds: NVN2 push-constant slots and their bytes (= nvn2_cmd.h NVN2_PUSH_SLOTS / NVN2_PUSH_BYTES, asserted in nvn_mtl.m)   // UBOA: 计算存储缓冲来自「用户 UBO 内 8 字节 guest 裸指针」（map 3，UBO 槽 src_reg + 字节偏移 src_off）   // UVX: S2Arm widen 16:9 sampling remap table (dmsh_build.py fs_uvx; widen_glue.inc uvx_fill); LB: #800 sampler LOD bias table (dmsh_red.py fs_lb; nvn_mtl.m lb_fill)
 // TEXA / SAMPA: an array of n handles in the driver table c2 that the shader indexes at run time (dmsh_build.py c2_array): element k = the texture / sampler of the slot whose c2 word lies
 // at byte off + 8k (combined, else separate); words outside both tables give the dummy. Luigi's Mansion 3's shadow cascades

@@ -222,6 +222,42 @@ int main(void) {
         CHECK(s2a_input_identity_encode(&m, other, sizeof other, &mn) != 0, "texture facts cannot be silently dropped");
     }
 
+    // NVN2 任务 / 网格纹理事实：ts / ms 各占独立 stage 索引（6 / 7），与细分 tcs / tes 不串号，解码按名字还原。
+    {
+        struct s2a_input_identity m = in;
+        struct s2a_compile_graphics_src mg = g;
+        struct s2a_compile_texture_src mt[2] = { texts[0], texts[1] };
+        mt[0].stage = "ts"; mt[1].stage = "ms";
+        m.gfx = &mg; m.textures = mt;
+        m.requires_linked_varying_interface = 0;
+        m.stage_mask = 0x1au;   // FS + TS + MS
+        m.source_present = 0x7;
+        m.source_sha[2][0] = 0x77;
+        m.source_code_bytes[2] = 2048;
+        m.source_control_bytes[2] = 0x7a0;
+        static uint8_t mbuf[4096], mre[4096];
+        size_t mn = 0, rn = 0;
+        static struct s2a_input_identity_decoded mdec;
+        char mwhy[192] = "";
+        CHECK(s2a_input_identity_encode(&m, mbuf, sizeof mbuf, &mn) == 0, "mesh texture stages ts / ms encode");
+        CHECK(s2a_input_identity_decode(mbuf, mn, &mdec, mwhy, sizeof mwhy) == 0 &&
+              mdec.id.texture_count == 2 && mdec.tex[0].stage && !strcmp(mdec.tex[0].stage, "ts") &&
+              mdec.tex[1].stage && !strcmp(mdec.tex[1].stage, "ms") &&
+              mdec.tex_stage[0] && !strcmp(mdec.tex_stage[0], "ts") &&
+              mdec.tex_stage[1] && !strcmp(mdec.tex_stage[1], "ms"),
+              "mesh texture stages decode back as ts / ms");
+        CHECK(s2a_input_identity_encode(&mdec.id, mre, sizeof mre, &rn) == 0 && rn == mn && !memcmp(mre, mbuf, mn),
+              "mesh identity round-trips byte for byte");
+        struct s2a_input_identity tcs = m;
+        struct s2a_compile_texture_src tct[2] = { mt[0], mt[1] };
+        tct[0].stage = "tcs"; tct[1].stage = "tes";
+        tcs.textures = tct;
+        size_t tn = 0;
+        CHECK(s2a_input_identity_encode(&tcs, other, sizeof other, &tn) == 0 &&
+              (tn != mn || memcmp(other, mbuf, mn) != 0),
+              "ts / ms stage indices differ from tcs / tes");
+    }
+
     // 缺完整源证明（少一个阶段 / 多置位 / 长度为 0 / 没有阶段）一律编码失败：
     // 不能拿短 key 冒充“内容相同”，也不能让缺项悄悄退化成零摘要。
     {

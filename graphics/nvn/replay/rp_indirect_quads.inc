@@ -8,7 +8,7 @@
 //   前瞻的停止条件（hz_pass_op）、作废条件（换命令 / 换段 / 主段里又录了写镜像的传输）和按顺序消费都与 hz 表相同，理由见那里。
 #include "rp_indirect_quads_spv.h"
 enum { IQ_MAX = 128, IQ_MAX_QUADS = 65536 };   // 共享索引盖住的四边形数，同 iOS SHARED_IB_N
-enum { IQ_NONE = 0, IQ_QUADS = 1, IQ_STRIP = 2 };
+enum { IQ_NONE = 0, IQ_QUADS = 1, IQ_STRIP = 2, IQ_MESH = 3 };
 struct iq_ent { const void *rec; uint64_t ind; nvn_gpu_buf src; uint64_t soff; nvn_gpu_slice out; uint8_t kind, words; };
 static struct { struct iq_ent e[IQ_MAX]; int n, cur; nvn_gpu_cmd c; uint64_t seg, wgen; } g_iq;
 static struct { nvn_gpu_pipe pipe; nvn_gpu_buf ib; int bad; } g_iq_res;
@@ -17,6 +17,7 @@ static struct { nvn_gpu_pipe pipe; nvn_gpu_buf ib; int bad; } g_iq_res;
 static int iq_kind(uint32_t prim, int indexed, int gs, int restart) {
     if (prim == 7 && !indexed) return IQ_QUADS;
     if (prim == 8 && !gs && !restart) return IQ_STRIP;
+    if (prim == DM_PRIM_MESH_TASKS && !indexed) return IQ_MESH;   // NVN2 {count, first} → 8 字网格参数
     return IQ_NONE;
 }
 static void iq_reset(void) {   // 管线归后端缓存；缓冲是自己的
@@ -56,7 +57,7 @@ static int iq_open(const void *rec) {
 // 录一次换算：n 条记录、间隔 stride 字节。成功时 *out 是换好的记录（紧排）。管线由调用方先设好，屏障由调用方发。
 static int iq_record(nvn_gpu_cmd c, int kind, uint32_t words, nvn_gpu_buf src, uint64_t soff, uint32_t n, uint64_t stride, nvn_gpu_slice *out, const void *rec) {
     const uint32_t al = caps_cached()->min_ssbo_align > 4 ? caps_cached()->min_ssbo_align : 4;
-    const uint32_t ow = kind == IQ_QUADS ? 5 : words;
+    const uint32_t ow = kind == IQ_QUADS ? 5 : kind == IQ_MESH ? 8 : words;
     nvn_gpu_err err = {0}; const uint64_t bytes = (uint64_t)n * ow * 4;
     nvn_gpu_rc rc = nvn_gpu_arena_alloc(c, bytes, al, out, &err);
     if (!nvn_gpu_ok(rc)) { arena_fail_detail(rc, &err, bytes); skip("arena_alloc_failed", rec); return 0; }
@@ -65,7 +66,7 @@ static int iq_record(nvn_gpu_cmd c, int kind, uint32_t words, nvn_gpu_buf src, u
     b[0].cls = b[1].cls = NVN_GPU_RES_SSBO; b[1].ent = 1;
     b[0].u.b.buf = src; b[0].u.b.off = soff - pad; b[0].u.b.len = pad + (uint64_t)(n - 1) * stride + words * 4;
     b[1].u.b.buf = out->buf; b[1].u.b.off = out->off; b[1].u.b.len = bytes;
-    const uint32_t job[5] = {(uint32_t)(pad / 4), (uint32_t)(stride / 4), words, kind == IQ_QUADS ? 0 : 1, IQ_MAX_QUADS};
+    const uint32_t job[5] = {(uint32_t)(pad / 4), (uint32_t)(stride / 4), words, kind == IQ_MESH ? 2 : kind == IQ_QUADS ? 0 : 1, IQ_MAX_QUADS};
     nvn_gpu_bind(c, NVN_GPU_SH_CS, b, 2);
     nvn_gpu_push(c, NVN_GPU_SH_CS, 0, job, sizeof job);
     nvn_gpu_dispatch(c, g_iq_res.pipe, n, 1, 1, NULL, 0);
@@ -83,7 +84,8 @@ static void iq_scan(const void *rec) {
             if (ix) { p_draw_idx t; const p_draw_idx *d = draw_idx_rec(p + 8, h.size, &t); ind = d->ind; skip_it = d->mdi_cnt; prim = d->prim; }
             else { p_draw t; const p_draw *d = draw_rec(p + 8, h.size, &t); ind = d->ind; skip_it = d->mdi_cnt | d->tfc; prim = d->prim; }
             const int kind = ind && !skip_it ? iq_kind((uint32_t)prim, ix, 0, 0) : IQ_NONE;
-            if (kind) g_iq.e[g_iq.n++] = (struct iq_ent){.rec = p, .ind = ind, .kind = (uint8_t)kind, .words = ix ? 5 : 4};
+            if (kind) g_iq.e[g_iq.n++] = (struct iq_ent){.rec = p, .ind = ind, .kind = (uint8_t)kind,
+                                                         .words = kind == IQ_MESH ? 2 : ix ? 5 : 4};
         } else if (!hz_pass_op(h.op)) break;
         p += h.size;
     }

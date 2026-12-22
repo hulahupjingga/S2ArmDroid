@@ -1384,6 +1384,195 @@ internal static unsafe class Program
             string v1 = Fail(Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute-v1", cs: cs, localSize: 64, sharedBytes: 0x100), (0, cs2.code, notNvn2, cs2.c1)));
             Check(v1 != null && v1.Contains("control segment is shorter than 0x758"), "a non-NVN2 short control keeps the Switch 1 rule: " + v1);
 
+            // NVN2 任务 / 网格阶段（ts / ms）：合成控制段 + SPH + AStageOut，走真实翻译器与 DirectMeshStage 包装；SPIR-V 1.4 + MeshShadingEXT，
+            //   任务入口为 TaskEXT / OpEmitMeshTasksEXT，网格入口为 MeshEXT / OpSetMeshOutputsEXT + OutputVertices/OutputPrimitivesEXT/OutputTrianglesEXT。
+            {
+                static UInt128 StageStore(int mode, int off, int rb) => Ins(0x927, (24, 255), (32, (ulong)rb), (40, (ulong)off), (72, (ulong)mode));
+                static System.Text.Json.Nodes.JsonObject StageNode(string name, byte[] code, byte[] ctl, byte[] c1) => new()
+                {
+                    ["stage"] = name,
+                    ["code"] = Convert.ToBase64String(code),
+                    ["control"] = Convert.ToBase64String(ctl),
+                    ["c1"] = Convert.ToBase64String(c1),
+                    ["constantBufferUse"] = 0,
+                };
+                byte[] meshSph = new byte[0x80]; meshSph[0x35] = 0xf0;   // position x y z w
+                // 任务：stage[2]+4（载荷字 1，网格组数）= 1；stage[2]+0x10（载荷字 4）= 0x1234；
+                var task = Nvn2(new byte[0x80], A(Movi(1, 1), StageStore(0xb8, 4, 1), Movi(4, 0x1234), StageStore(0xb8, 0x10, 4), exit), 6, c => { BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x58), 32); BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x5a), 0x100); });
+                // 网格：图元数 1（字节 +3 = 1）、顶点 0 位置（0.5,0.5,0.5,1.0，分量步长 0x80 字节）、索引字节 0,1,2。
+                var mesh = Nvn2(meshSph, A(
+                    Movi(1, 1), StageStore(0x88, 3, 1),
+                    Movi(2, 0x3f000000), Movi(3, 0x3f800000),
+                    StageStore(0xf8, 0, 2), StageStore(0xf8, 0x80, 2), StageStore(0xf8, 0x100, 2), StageStore(0xf8, 0x180, 3),
+                    Movi(4, 0), Movi(5, 1), Movi(6, 2),
+                    StageStore(0x80, 4, 4), StageStore(0x80, 5, 5), StageStore(0x80, 6, 6),
+                    exit), 7, c =>
+                    {
+                        BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x58), 32);
+                        BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x5a), 0x100);
+                        c[0x5e] = 1;   // mesh takes the task stage
+                        BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x60), 4);
+                        BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x62), 4);
+                    });
+                var reqNode = System.Text.Json.Nodes.JsonNode.Parse(RequestJson(profile, "graphics", 1, 1, "nvn2-mesh", vs, fs2.code));
+                reqNode["schema"] = DirectShaderCompiler.GraphicsRequestSchemaV2;
+                var meshStages = new System.Text.Json.Nodes.JsonArray();
+                meshStages.Add(null);
+                meshStages.Add(StageNode("fs", fs2.code, fs2.ctl, fs2.c1));
+                meshStages.Add(null);
+                meshStages.Add(StageNode("ts", task.code, task.ctl, task.c1));
+                meshStages.Add(StageNode("ms", mesh.code, mesh.ctl, mesh.c1));
+                reqNode["program"]["stages"] = meshStages;
+                byte[] meshReq = Encoding.UTF8.GetBytes(reqNode.ToJsonString());
+                string meshFail = Fail(meshReq);
+                Check(meshFail == null, "NVN2 ts + ms + fs compiles through the task/mesh wrapper" + (meshFail == null ? "" : ": " + meshFail));
+                if (meshFail == null)
+                {
+                    using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(meshReq));
+                    var root = doc.RootElement.GetProperty("content");
+                    byte[] tsSpv = null, msSpv = null;
+                    foreach (var st in root.GetProperty("stages").EnumerateArray())
+                    {
+                        if (st.GetProperty("stage").GetString() == "ts") tsSpv = st.GetProperty("spirv").GetBytesFromBase64();
+                        if (st.GetProperty("stage").GetString() == "ms") msSpv = st.GetProperty("spirv").GetBytesFromBase64();
+                    }
+                    static bool SpvHas(byte[] spv, uint opcode)
+                    {
+                        for (int i = 5; i < spv.Length / 4;)
+                        {
+                            uint head = BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan(i * 4)); int n = (int)(head >> 16); if (n == 0) break;
+                            if ((head & 0xffff) == opcode) return true;
+                            i += n;
+                        }
+                        return false;
+                    }
+                    Check(tsSpv != null && msSpv != null, "mesh result carries ts and ms stages");
+                    if (tsSpv != null && msSpv != null)
+                    {
+                        Check(BinaryPrimitives.ReadUInt32LittleEndian(tsSpv.AsSpan(4)) == 0x00010400 && BinaryPrimitives.ReadUInt32LittleEndian(msSpv.AsSpan(4)) == 0x00010400, "task/mesh stages are emitted as SPIR-V 1.4");
+                        Check(SpvHas(tsSpv, 5294) && !SpvHas(tsSpv, 5295), "task stage emits OpEmitMeshTasksEXT");
+                        Check(SpvHas(msSpv, 5295) && !SpvHas(msSpv, 5294), "mesh stage emits OpSetMeshOutputsEXT");
+                        var meshBindings = root.GetProperty("bindings").EnumerateArray().Where(b => b.GetProperty("kind").GetString() == "mesh").Select(b => b.GetProperty("stage").GetString()).ToArray();
+                        Check(meshBindings.Contains("ts") && meshBindings.Contains("ms"), "task and mesh stages each carry a mesh params binding");
+                        string dir = Environment.GetEnvironmentVariable("S2A_MESH_SPV_DIR");
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            Directory.CreateDirectory(dir);
+                            File.WriteAllBytes(Path.Combine(dir, "ts.spv"), tsSpv);
+                            File.WriteAllBytes(Path.Combine(dir, "ms.spv"), msSpv);
+                            File.WriteAllBytes(Path.Combine(dir, "mesh.program.json"), DirectShaderCompiler.Compile(meshReq));
+                        }
+                    }
+                }
+                // 负对照：网格控制段说没有任务着色器，却绑了任务阶段 → 明确拒收
+                var noTaskMesh = Nvn2(meshSph, A(exit), 7, c =>
+                {
+                    BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x58), 32);
+                    BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x5a), 0x100);
+                    c[0x5e] = 0;
+                    BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x60), 4);
+                    BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0x62), 4);
+                });
+                var badNode = (System.Text.Json.Nodes.JsonObject)reqNode.DeepClone();
+                badNode["program"]["stages"][4] = StageNode("ms", noTaskMesh.code, noTaskMesh.ctl, noTaskMesh.c1);
+                string badFail = Fail(Encoding.UTF8.GetBytes(badNode.ToJsonString()));
+                Check(badFail != null && badFail.Contains("no task shader"), "task stage without the mesh control task flag is rejected: " + badFail);
+
+                // 逐图元属性 + 片元读该属性：网格逐图元 SPH 输出 / 片元输入都要带 PerPrimitiveEXT（SPIR-V 1.4），过 spirv-val。
+                // depthMode=true 时网格位置 z 做 (z + w) / 2 改写（同顶点阶段的 DepthMode）。
+                byte[] perSph = new byte[0x80]; perSph[0x36] = 0x10;   // 属性 1 的 x 分量
+                byte[] meshPerCode = mesh.code.Concat(perSph).ToArray();
+                int perAt = mesh.code.Length;
+                var meshCtl = (byte[])mesh.ctl.Clone();
+                BinaryPrimitives.WriteUInt32LittleEndian(meshCtl.AsSpan(0x64), (uint)perAt);
+                meshCtl[0x68] |= 0x80;
+                BinaryPrimitives.WriteUInt32LittleEndian(meshCtl.AsSpan(0x44), (uint)meshPerCode.Length);
+                byte[] fsSph = Sph(2u | 3u << 5 | 5u << 10, true);
+                fsSph[24 + 1] = 0xAA;   // 属性 1 四分量：Perspective
+                var fsPer = Nvn2(fsSph, A(Ins(0x326, (16, 0), (64, 0x24), (78, 0)), exit), 1);   // IPA R0, a[0x90]（属性 1）
+                var perNode = (System.Text.Json.Nodes.JsonObject)reqNode.DeepClone();
+                perNode["program"]["stages"][1] = StageNode("fs", fsPer.code, fsPer.ctl, fsPer.c1);
+                perNode["program"]["stages"][4] = StageNode("ms", meshPerCode, meshCtl, mesh.c1);
+                string perFail = Fail(Encoding.UTF8.GetBytes(perNode.ToJsonString()));
+                Check(perFail == null, "mesh per-primitive SPH + fragment reading it compiles" + (perFail == null ? "" : ": " + perFail));
+                static int CountOp(byte[] spv, uint opcode)
+                {
+                    int count = 0;
+                    for (int i = 5; i < spv.Length / 4;)
+                    {
+                        uint head = BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan(i * 4)); int n = (int)(head >> 16); if (n == 0) break;
+                        if ((head & 0xffff) == opcode) count++;
+                        i += n;
+                    }
+                    return count;
+                }
+                static bool HasPerPrimitive(byte[] spv)
+                {
+                    for (int i = 5; i < spv.Length / 4;)
+                    {
+                        uint head = BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan(i * 4)); int n = (int)(head >> 16); if (n == 0) break;
+                        if ((head & 0xffff) == 71 && n >= 3 && BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan((i + 2) * 4)) == 5271) return true;
+                        i += n;
+                    }
+                    return false;
+                }
+                static void ValidateSpv(byte[] spv, string tag)
+                {
+                    string path = Path.Combine(Path.GetTempPath(), "s2a-mesh-" + Environment.ProcessId + "-" + tag + ".spv");
+                    File.WriteAllBytes(path, spv);
+                    try
+                    {
+                        using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                            Environment.GetEnvironmentVariable("SPIRV_VAL") ?? "spirv-val", "--target-env vulkan1.3 \"" + path + "\"")
+                            { RedirectStandardError = true, RedirectStandardOutput = true });
+                        string msg = proc.StandardError.ReadToEnd() + proc.StandardOutput.ReadToEnd(); proc.WaitForExit();
+                        Check(proc.ExitCode == 0, "mesh SPIR-V " + tag + " passes spirv-val: " + msg.Trim());
+                    }
+                    catch (System.ComponentModel.Win32Exception) { Check(false, "spirv-val not found: set SPIRV_VAL"); }
+                    finally { File.Delete(path); }
+                }
+                if (perFail == null)
+                {
+                    using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(perNode.ToJsonString())));
+                    JsonElement content = doc.RootElement.GetProperty("content");
+                    static byte[] StageSpv(JsonElement content, string want)
+                    {
+                        foreach (var st in content.GetProperty("stages").EnumerateArray())
+                            if (st.GetProperty("stage").GetString() == want) return st.GetProperty("spirv").GetBytesFromBase64();
+                        return null;
+                    }
+                    byte[] fsSpv = StageSpv(content, "fs");
+                    byte[] msSpv = StageSpv(content, "ms");
+                    Check(BinaryPrimitives.ReadUInt32LittleEndian(fsSpv.AsSpan(4)) == 0x00010400 && HasPerPrimitive(fsSpv),
+                          "per-primitive fragment input is decorated PerPrimitiveEXT in SPIR-V 1.4");
+                    Check(BinaryPrimitives.ReadUInt32LittleEndian(msSpv.AsSpan(4)) == 0x00010400 && HasPerPrimitive(msSpv),
+                          "mesh per-primitive output is decorated PerPrimitiveEXT");
+                    ValidateSpv(fsSpv, "per-fs");
+                    ValidateSpv(msSpv, "per-ms");
+                }
+                {
+                    var depthNode = (System.Text.Json.Nodes.JsonObject)reqNode.DeepClone();
+                    depthNode["program"]["graphicsState"]["depthMode"] = true;
+                    string depthFail = Fail(Encoding.UTF8.GetBytes(depthNode.ToJsonString()));
+                    Check(depthFail == null, "mesh depthMode variant compiles" + (depthFail == null ? "" : ": " + depthFail));
+                    if (depthFail == null)
+                    {
+                        using JsonDocument baseDoc = ParseResult(DirectShaderCompiler.Compile(meshReq));
+                        using JsonDocument depthDoc = ParseResult(DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(depthNode.ToJsonString())));
+                        static byte[] StageSpv2(JsonElement content, string want)
+                        {
+                            foreach (var st in content.GetProperty("stages").EnumerateArray())
+                                if (st.GetProperty("stage").GetString() == want) return st.GetProperty("spirv").GetBytesFromBase64();
+                            return null;
+                        }
+                        byte[] baseMs = StageSpv2(baseDoc.RootElement.GetProperty("content"), "ms");
+                        byte[] depthMs = StageSpv2(depthDoc.RootElement.GetProperty("content"), "ms");
+                        int bm = CountOp(baseMs, 133), ba = CountOp(baseMs, 129), dm = CountOp(depthMs, 133), da = CountOp(depthMs, 129);
+                        Check(bm == 0 && ba == 0 && dm > 0 && da > 0, $"mesh depthMode rewrites position z with FMul + FAdd (base {bm}/{ba}, depth {dm}/{da})");
+                    }
+                }
+            }
+
             // 安卓 HMMA 读取合并（android/native/nvn/nvn_vk_hmma_gather.h，standalone/hmma-gather.sh）的料：真编译器出的计算 SPIR-V，
             //   里面是翻译器自己生成的 dmsh_hmma16816_f16（HelperFunctionManager.GenerateHmma16816F16）。改写只认这个辅助函数的规范化指纹，
             //   所以料必须来自翻译器本身，不能用手写 GLSL 仿造；翻译器改了这个函数，安卓那边的判据就红。

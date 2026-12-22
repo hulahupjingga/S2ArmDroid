@@ -18,6 +18,7 @@
     <Compile Include="../../../nvn/advblend/S2AAdvancedBlend.cs" Link="AdvancedBlend/S2AAdvancedBlend.cs" />
     <!-- Switch 2（NVN2）控制段读法：C# 侧共用一份（../nvn2/Nvn2Control.cs），进直连编译器闭包（DirectClosure.targets）。出库链 S2A.Dsh 下一个冷窗口改调它 -->
     <Compile Include="../nvn2/Nvn2Control.cs" Link="Nvn2/Nvn2Control.cs" />
+    <Compile Include="../nvn2/Nvn2Mesh.cs" Link="Nvn2/Nvn2Mesh.cs" />
     <Compile Remove="cli/**" />
     <Compile Remove="tests/**" />
   </ItemGroup>

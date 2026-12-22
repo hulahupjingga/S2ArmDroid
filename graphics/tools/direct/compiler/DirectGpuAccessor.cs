@@ -55,6 +55,9 @@ namespace S2A.DirectCompiler
         private int _uniforms, _storage, _textures, _images;
         public readonly int ReservedConstantBuffers;
         public readonly List<DirectBinding> Bindings = new();
+        // 任务 / 网格计算仿真专用绑定（交换存储缓冲）：与主绑定共用一个号段避免冲突，但单独写进结果 meshEmu.bindings，
+        //   原生 VK_EXT_mesh_shader 路径不声明它们，布局核对不会对不上。
+        public readonly List<DirectBinding> EmuBindings = new();
         // 请求里的 requestId 原样（宿主：各阶段 8 字节程序键的十六进制连写）。只在被拒的错误消息里标出是哪个程序，不参与任何判断；缺省 null（离线 / 用例）。
         public string RequestKey;
 
@@ -102,12 +105,30 @@ namespace S2A.DirectCompiler
             return new SetBindingPair(1, binding);
         }
 
+        // 任务 / 网格计算仿真交换存储缓冲（DirectMeshStage.WrapEmu / BuildVertex）：与存储缓冲同一组、同一计数，种类 meshExchange。
+        public SetBindingPair MeshExchange(string stage)
+        {
+            Count(stage, "storage", _profile.Caps.MaximumStorageBuffersPerStage);
+            int binding = _storage++;
+            EmuBindings.Add(new DirectBinding(stage, "meshExchange", "meshExchange", 1, binding, 1));
+            return new SetBindingPair(1, binding);
+        }
+
         // 共享内存溢出缓冲（DirectSharedSpill）：与存储缓冲同一组、同一计数，种类单列 spill，没有客体来源。
         public SetBindingPair Spill(string stage, int bytesPerGroup)
         {
             Count(stage, "storage", _profile.Caps.MaximumStorageBuffersPerStage);
             int binding = _storage++;
             Bindings.Add(new DirectBinding(stage, "spill", "sharedMemorySpill", 1, binding, 1) { SpillBytesPerGroup = bytesPerGroup });
+            return new SetBindingPair(1, binding);
+        }
+
+        // 任务 / 网格绘制的参数缓冲（回放逐笔填 {count,1,1,0,first}）：与存储缓冲同一组，种类 mesh，没有客体来源。
+        public SetBindingPair MeshParams(string stage)
+        {
+            Count(stage, "storage", _profile.Caps.MaximumStorageBuffersPerStage);
+            int binding = _storage++;
+            Bindings.Add(new DirectBinding(stage, "mesh", "meshArgs", 1, binding, 1));
             return new SetBindingPair(1, binding);
         }
 
@@ -222,13 +243,13 @@ namespace S2A.DirectCompiler
         public int CreateExtraSet() => Record("CreateExtraSet", "", -1, "first-version-four-sets");
 
         // ---------- compute ----------
-        public int QueryComputeLocalSizeX() => Record("QueryComputeLocalSizeX", "", NeedCompute("QueryComputeLocalSizeX").LocalSizeX, "computeState");
-        public int QueryComputeLocalSizeY() => Record("QueryComputeLocalSizeY", "", NeedCompute("QueryComputeLocalSizeY").LocalSizeY, "computeState");
-        public int QueryComputeLocalSizeZ() => Record("QueryComputeLocalSizeZ", "", NeedCompute("QueryComputeLocalSizeZ").LocalSizeZ, "computeState");
-        public int QueryComputeLocalMemorySize() => Record("QueryComputeLocalMemorySize", "", NeedCompute("QueryComputeLocalMemorySize").LocalMemoryBytes, "computeState");
-        public int QueryComputeSharedMemorySize() => Record("QueryComputeSharedMemorySize", "", NeedCompute("QueryComputeSharedMemorySize").SharedMemoryBytes, "computeState");
+        public int QueryComputeLocalSizeX() => Record("QueryComputeLocalSizeX", "", _stage.Mesh != null ? _stage.Mesh.Threads : NeedCompute("QueryComputeLocalSizeX").LocalSizeX, _stage.Mesh != null ? "stage control +0x58" : "computeState");
+        public int QueryComputeLocalSizeY() => Record("QueryComputeLocalSizeY", "", _stage.Mesh != null ? 1 : NeedCompute("QueryComputeLocalSizeY").LocalSizeY, _stage.Mesh != null ? "stage control +0x58" : "computeState");
+        public int QueryComputeLocalSizeZ() => Record("QueryComputeLocalSizeZ", "", _stage.Mesh != null ? 1 : NeedCompute("QueryComputeLocalSizeZ").LocalSizeZ, _stage.Mesh != null ? "stage control +0x58" : "computeState");
+        public int QueryComputeLocalMemorySize() => Record("QueryComputeLocalMemorySize", "", _stage.Mesh != null ? 0 : NeedCompute("QueryComputeLocalMemorySize").LocalMemoryBytes, _stage.Mesh != null ? "task/mesh has no local memory" : "computeState");
+        public int QueryComputeSharedMemorySize() => Record("QueryComputeSharedMemorySize", "", _stage.Mesh != null ? _stage.Mesh.Size : NeedCompute("QueryComputeSharedMemorySize").SharedMemoryBytes, _stage.Mesh != null ? "stage memory layout" : "computeState");
         private DirectComputeFacts NeedCompute(string method) =>
-            _program.Compute ?? throw Missing(method, "program kind=" + _program.Kind);
+            _program.Compute ?? throw Missing(method, "program kind=" + _program.Kind + " stage=" + _stage.Stage);
 
         // ---------- state ----------
         public uint QueryConstantBufferUse() =>
@@ -310,7 +331,9 @@ namespace S2A.DirectCompiler
         public int QueryHostMaximumFragmentInputComponents() => Record("QueryHostMaximumFragmentInputComponents", "", _profile.Caps.MaximumFragmentInputComponents, ProfileSource);
         public int QueryHostMaximumComputeWorkGroupInvocations() => Record("QueryHostMaximumComputeWorkGroupInvocations", "", _profile.Caps.S2AMaximumComputeWorkGroupInvocations, ProfileSource);
         public int QueryHostGatherBiasPrecision() => Record("QueryHostGatherBiasPrecision", "", _profile.Caps.GatherBiasPrecision, ProfileSource);
-        public bool QueryHostReducedPrecision() => Record("QueryHostReducedPrecision", "", _profile.Caps.ReduceShaderPrecision, ProfileSource);
+        // 任务 / 网格本体按计算核翻：降精度会去掉全部 NoContraction，同一位置在深度 / 着色两支网格里可能被融合成不同末位（同 iOS MeshStage fp contract off）。
+        public bool QueryHostReducedPrecision() => Record("QueryHostReducedPrecision", "", _stage.Mesh != null ? false : _profile.Caps.ReduceShaderPrecision,
+            _stage.Mesh != null ? "task/mesh stage: fp contract off" : ProfileSource);
         public bool QueryHostHasFrontFacingBug() => Record("QueryHostHasFrontFacingBug", "", _profile.Caps.HasFrontFacingBug, ProfileSource);
         public bool QueryHostHasVectorIndexingBug() => Record("QueryHostHasVectorIndexingBug", "", _profile.Caps.HasVectorIndexingBug, ProfileSource);
         public int QueryHostStorageBufferOffsetAlignment() => Record("QueryHostStorageBufferOffsetAlignment", "", _profile.Caps.StorageBufferOffsetAlignment, ProfileSource);
@@ -628,12 +651,14 @@ namespace S2A.DirectCompiler
             Record("QueryAmpereComputeC0Layout", "stage=" + _stage.Stage, layout == null ? "null" : string.Join(",", layout), _stage.ControlSource);
             return layout;
         }
-        // 任务 / 网格阶段的阶段内存（ISBERD / 0x927 按它寻址）：本编译器不收任务 / 网格阶段（DirectProgram 只认 vs/fs/gs/tcs/tes/cs），回 null = 不是任务 / 网格，
-        //   翻译器对 ISBERD 照普通拷贝、对 0x927 报不支持（InstEmitAmpereMem.cs AIsberd / AStageOut）
+        // 任务 / 网格阶段的阶段内存（ISBERD / 0x927 按它寻址）：本编译器只对 NVN2 的 ts / ms 阶段答这份 4 项布局，
+        //   其它阶段回 null = 不是任务 / 网格（翻译器对 ISBERD 照普通拷贝、对 0x927 报不支持）
         public int[] QueryAmpereStageMemory()
         {
             if (!_stage.Ampere) throw Missing("QueryAmpereStageMemory", "not an NVN2 program");
-            return Record<int[]>("QueryAmpereStageMemory", "stage=" + _stage.Stage, null, "direct-v1:no task/mesh stages");
+            int[] layout = _stage.Mesh?.Layout;
+            return Record<int[]>("QueryAmpereStageMemory", "stage=" + _stage.Stage, layout,
+                layout == null ? "direct-v1:no task/mesh stages" : "stage control layout");
         }
 
         // ---------- telemetry ----------

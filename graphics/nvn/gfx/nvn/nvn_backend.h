@@ -118,6 +118,7 @@ enum {
     NVN_GPU_CAP_XFB_DRAW          = 1u << 26,  // v30：按捕获量画（NVN DrawTransformFeedback；nvn_gpu_draw_args.xfb_cnt，Vulkan transformFeedbackDraw）
     NVN_GPU_CAP_REPORT_TS_DEVICE  = 1u << 27,  // v31（同步自 S2Harmony #336，那边是第 26 位；本仓第 26 位是 XFB_DRAW，规范值 27，反向对齐时改）：逐报告位置的时间戳是设备自己的钟（没校准到主机）：dev_ns 有效时同一设备上可以相减。只在没有 REPORT_TIMESTAMP 时置位
     NVN_GPU_CAP_INDEX_UINT8        = 1u << 28,  // 原生 8 位索引（含 GPU 写索引及间接绘制，无需宿主展开）
+    NVN_GPU_CAP_MESH_TASKS         = 1u << 29,  // 原生任务 / 网格着色器（VK_EXT_mesh_shader + VK_KHR_spirv_1_4，taskShader + meshShader）
 };
 // 绑定资源类别（布局项 cls；描述符上限按它分）
 enum { NVN_GPU_RES_UBO = 0, NVN_GPU_RES_SSBO, NVN_GPU_RES_TEX, NVN_GPU_RES_SAMP, NVN_GPU_RES_TEX_SAMP, NVN_GPU_RES_IMAGE,
@@ -326,8 +327,11 @@ typedef struct {
     const char *id_src;              // 身份来源（例 "s2a-direct-program-v1" / "dmsh-refl"），日志用
 } nvn_gpu_layout;
 typedef enum { NVN_GPU_BLOB_METALLIB = 1, NVN_GPU_BLOB_MSL = 2, NVN_GPU_BLOB_SPIRV = 3 } nvn_gpu_blob;
+/* NVN2 任务 / 网格阶段复用 NVN 细分阶段的 3 / 4 槽（nvn2_stage_host）；exec_kind 给出它们真实的执行阶段。 */
+enum { NVN_GPU_EXEC_NONE = 0, NVN_GPU_EXEC_TASK = 1, NVN_GPU_EXEC_MESH = 2 };
 typedef struct {
     nvn_gpu_stage stage;
+    uint8_t exec_kind;               // NVN_GPU_EXEC_*；0 = 按 stage 决定（普通图形 / 计算阶段）
     uint8_t key[8];                  // 阶段键：只作日志与缓存名
     nvn_gpu_blob kind;
     const void *blob; size_t bytes;  // 调用返回后后端不再引用

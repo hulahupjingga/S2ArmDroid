@@ -7962,6 +7962,118 @@ static void t_tessellation(void) {
     g_caps_extra = 0; g_caps_max_patch = 0; g_snap_prog = NULL; pass_fresh();
     nvn_be_pool_del(g_pmem);   // 用例自己注销（原来漏删，靠框架代注销）
 }
+// NVN2 任务 / 网格绘制（DM_PRIM_MESH_TASKS）：任务 / 网格阶段复用 3 / 4 槽，c0 驱动存储表基址 0x670 / 0x770；
+//   每笔参数缓冲 {count,1,1,0,first,0,0,0} 经 NVN_RB_MESH 绑定；间接绘制由换算核产出 8 字参数并当网格间接参数用；绘制参数图元按三角形列表（4）进管线/后端。
+static void t_mesh(void) {
+    pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0; nvn_unimpl_reset();
+    const int cpu_auto = g_buf_cpu_auto; g_buf_cpu_auto = 1;
+    memset(g_bind_calls, 0, sizeof g_bind_calls); memset(g_nfb, 0, sizeof g_nfb); g_nvb = 0;
+    memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    memset(g_pmem + PG, 0x44, 64); memset(g_pmem + 2 * PG, 0x55, 64);
+
+    // 先绑一份普通 VS+FS 程序，再绑无任务的网格程序（只有 ts+ms）：旧的 VS / FS 不能被网格程序沿用（同 iOS mesh_tasks_draw 只取本程序的 pr->sh[1/3/4]）。
+    prog_t pv = { .magic = MAGIC('P','R','O','G'), .serial = 1995, .nstage = 2 };
+    g_snap_prog = &pv; g_snap_ok = 0x03; memset(g_snap_keys, 0, sizeof g_snap_keys); memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    g_snap_stage[0] = 0; g_snap_stage[1] = 1; g_snap_keys[0][0] = 0x21; g_snap_keys[1][0] = 0x22;
+    { stream b = {0}; p_bind_program_id *id = put(&b, OP_BIND_PROGRAM, sizeof *id); id->prog = &pv; id->serial = pv.serial; id->stages = 0x03;
+      end(&b); nvn_be_exec(b.b); }
+    CHECK(rp_S.bser[0] == pv.serial && rp_S.bser[1] == pv.serial);
+    prog_t pm0 = { .magic = MAGIC('P','R','O','G'), .serial = 1996, .nstage = 2 };
+    g_snap_prog = &pm0; g_snap_ok = 0x18; memset(g_snap_keys, 0, sizeof g_snap_keys); memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    g_snap_stage[0] = 3; g_snap_stage[1] = 4; g_snap_keys[0][0] = 0x23; g_snap_keys[1][0] = 0x24;
+    { stream b = {0}; p_bind_program_id *id = put(&b, OP_BIND_PROGRAM, sizeof *id); id->prog = &pm0; id->serial = pm0.serial; id->stages = 0x1f;
+      end(&b); nvn_be_exec(b.b); }
+    CHECK(rp_S.bser[0] == 0 && rp_S.bser[1] == 0 && rp_S.bser[2] == 0 && rp_S.bser[3] == pm0.serial && rp_S.bser[4] == pm0.serial && rp_shader_graphics_stages() == 0x18u);
+
+    // 带片元的网格程序（ts+ms+fs），用于真绘制；绑定后阶段掩码应为 0x1a（无顶点）。
+    prog_t pm = { .magic = MAGIC('P','R','O','G'), .serial = 1997, .nstage = 3 };
+    g_snap_prog = &pm; g_snap_ok = 0x1a; memset(g_snap_keys, 0, sizeof g_snap_keys); memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    static const uint8_t mst[3] = {1, 3, 4};
+    for (int i = 0; i < 3; i++) { g_snap_stage[i] = mst[i]; g_snap_keys[i][0] = (uint8_t)(0x31 + i); }
+    { stream b = {0}; p_bind_program_id *id = put(&b, OP_BIND_PROGRAM, sizeof *id); id->prog = &pm; id->serial = pm.serial; id->stages = 0x1f;
+      end(&b); nvn_be_exec(b.b); }
+    CHECK(rp_S.bser[0] == 0 && rp_S.bser[1] == pm.serial && rp_S.bser[2] == 0 && rp_S.bser[3] == pm.serial && rp_S.bser[4] == pm.serial && rp_shader_graphics_stages() == 0x1au);
+
+    stream s = {0}; q_env(&s);
+    g_fprog.sh[0] = NULL; g_fprog.sh[1] = &g_fsh[1]; g_fprog.sh[2] = NULL; g_fprog.sh[3] = &g_fsh[3]; g_fprog.sh[4] = &g_fsh[4];
+    g_fprog.mesh = RP_MESH_TASK | RP_MESH_MESH;
+    static struct rp_tess_layout mlay[RP_PROG_STAGES - RP_PROG_INLINE_STAGES];
+    memset(mlay, 0, sizeof mlay); g_fprog.tess = mlay;
+    for (int st = NVN_GPU_SH_TCS; st <= NVN_GPU_SH_TES; st++) {
+        g_fprog.nent[st] = 2;
+        mlay[st - RP_PROG_INLINE_STAGES].ent[0].cls = NVN_GPU_RES_SSBO;
+        mlay[st - RP_PROG_INLINE_STAGES].ent[0].src_kind = NVN_RB_MESH;
+        mlay[st - RP_PROG_INLINE_STAGES].ent[0].access = NVN_GPU_ACC_R;
+        mlay[st - RP_PROG_INLINE_STAGES].ent[1].cls = NVN_GPU_RES_UBO;
+        mlay[st - RP_PROG_INLINE_STAGES].ent[1].src_kind = NVN_RB_DRV0;
+        mlay[st - RP_PROG_INLINE_STAGES].ent[1].access = NVN_GPU_ACC_R;
+    }
+    { p_bind_buf *sb = put(&s, OP_BIND_SSBO, sizeof *sb); sb->stage = NVN_GPU_SH_TCS; sb->index = 0; sb->addr = base + PG; sb->size = 64;
+      sb = put(&s, OP_BIND_SSBO, sizeof *sb); sb->stage = NVN_GPU_SH_TES; sb->index = 0; sb->addr = base + 2 * PG; sb->size = 64; }
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+
+    // 无能力：具名跳过 mesh_tasks_not_enabled
+    g_caps_extra = 0;
+    { stream off = {0}; p_draw *d = put(&off, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 3; d->count = 5; d->instances = 1;
+      end(&off); submit1(&off); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 0 && nvn_unimpl_count("draw", "mesh_tasks_not_enabled") == 1);
+
+    // 直接网格绘制：拓扑按三角形列表（4）、无顶点流；任务 / 网格各绑参数缓冲与 DRV0（0x670 / 0x770）
+    g_caps_extra = NVN_GPU_CAP_MESH_TASKS; g_gdraws = g_resolves = 0; g_nvb = 0; memset(g_nfb, 0, sizeof g_nfb); g_arena_used = 0;
+    { stream d0 = {0}; p_draw *d = put(&d0, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 3; d->count = 5; d->instances = 1;
+      end(&d0); submit1(&d0); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 1 && g_resolves == 1 && nvn_unimpl_count("draw", "mesh_tasks_not_enabled") == 1);
+    CHECK(g_last_da.prim == 4 && g_last_da.count == 5 && !g_last_da.ind && !g_last_da.ibuf && g_last_da.instances == 1);
+    CHECK(g_last_pdesc.prim == 4 && g_last_pdesc.st[NVN_GPU_SH_TCS].sh == &g_fsh[3] && g_last_pdesc.st[NVN_GPU_SH_TES].sh == &g_fsh[4] &&
+          g_last_pdesc.st[NVN_GPU_SH_FS].sh == &g_fsh[1] && !g_last_pdesc.st[NVN_GPU_SH_VS].sh);
+    CHECK(g_nvb == 0 && g_nfb[NVN_GPU_SH_TCS] == 2 && g_nfb[NVN_GPU_SH_TES] == 2);
+    for (int k = 0; k < 2; k++) {
+        int st = k ? NVN_GPU_SH_TES : NVN_GPU_SH_TCS;
+        const nvn_gpu_binding *mb = &g_fb[st][0], *db = &g_fb[st][1];
+        CHECK(mb->cls == NVN_GPU_RES_SSBO && db->cls == NVN_GPU_RES_UBO);
+        if (mb->cls == NVN_GPU_RES_SSBO && mb->u.b.buf == &g_arena_buf) {
+            uint32_t w[8]; memcpy(w, g_arena + mb->u.b.off, sizeof w);
+            CHECK(mb->u.b.len == 32 && w[0] == 5 && w[1] == 1 && w[2] == 1 && w[3] == 0 && w[4] == 3 && w[5] == 0 && w[6] == 0 && w[7] == 0);
+        } else CHECK(0);
+        const uint32_t drv = k ? 0x770u : 0x670u;
+        uint64_t a = 0; uint32_t sz = 0;
+        memcpy(&a, g_arena + db->u.b.off + drv, 8); memcpy(&sz, g_arena + db->u.b.off + drv + 8, 4);
+        const uint64_t want = k ? base + 2 * PG : base + PG;
+        CHECK(db->u.b.buf == &g_arena_buf && a == want && sz == 64);
+        // 旧细分基址（0x210 / 0x310）不应是这里写进去的地址
+        a = 0; memcpy(&a, g_arena + db->u.b.off + (k ? 0x310u : 0x210u), 8);
+        CHECK(a != want);
+    }
+
+    // 普通绘制用网格程序 / 网格绘制用普通程序：具名跳过（普通绘制前先解绑任务 / 网格阶段，否则会先按细分配对判）
+    { stream ub = {0}; p_bind_program_id *id = put(&ub, OP_BIND_PROGRAM, sizeof *id); id->prog = NULL; id->serial = 0; id->stages = 0x18;
+      end(&ub); nvn_be_exec(ub.b); }
+    { stream bad = {0}; p_draw *d = put(&bad, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1;
+      end(&bad); submit1(&bad); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 1 && nvn_unimpl_count("draw", "mesh_program_on_regular_draw") == 1);
+    { stream rb = {0}; p_bind_program_id *id = put(&rb, OP_BIND_PROGRAM, sizeof *id); id->prog = &pm; id->serial = pm.serial; id->stages = 0x1f;
+      end(&rb); nvn_be_exec(rb.b); }
+    g_fprog.mesh = 0;
+    { stream bad = {0}; p_draw *d = put(&bad, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 0; d->count = 1; d->instances = 1;
+      end(&bad); submit1(&bad); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 1 && nvn_unimpl_count("draw", "mesh_stage_missing") == 1);
+    g_fprog.mesh = RP_MESH_TASK | RP_MESH_MESH;
+
+    // 间接网格绘制：NVN {count, first} 经换算核（mode 2）写成 8 字参数，同一片既当网格参数缓冲又当网格间接参数
+    const uint64_t ind_addr = (uintptr_t)g_pmem + 3 * PG + 256;
+    const uint32_t ind_rec[2] = {4, 7};
+    memcpy(g_pmem + 3 * PG + 256, ind_rec, sizeof ind_rec);
+    int d0 = g_ndisp; g_arena_used = 0;
+    { stream ind = {0}; p_draw *d = put(&ind, OP_DRAW, sizeof *d); d->prim = DM_PRIM_MESH_TASKS; d->first = 0; d->count = 0; d->instances = 1; d->ind = ind_addr;
+      end(&ind); submit1(&ind); fake_complete(NVN_GPU_DONE_OK); }
+    CHECK(g_gdraws == 2 && g_ndisp == d0 + 1 && g_disp[0] == 1 && g_disp[1] == 1 && g_disp[2] == 1);
+    CHECK(g_last_da.ind == &g_arena_buf && g_last_da.stride == 32 && g_last_da.max_draws == 1 && g_last_da.ind_off == g_fb[NVN_GPU_SH_TES][0].u.b.off);
+    CHECK(g_last_pdesc.prim == 4 && g_last_pdesc.st[NVN_GPU_SH_TES].sh == &g_fsh[4]);
+
+    g_caps_extra = 0; g_snap_prog = NULL; g_buf_cpu_auto = cpu_auto; pass_fresh();
+    nvn_be_pool_del(g_pmem);
+}
 // 常量缓冲暂存交后端异步填（rp_draw.c alloc_fill）：替身挂起填充、到等 / 代拷 / 提交才拷。
 // 第一笔绑 A（512 字节，全 0x11）→ OP_UPDATE_UB 改 A 头 8 字节为 0xB2：改之前第一笔的填充必须已做完，所以第一片拷到的是 0x11；
 // 第二笔绑 A → 片头是 0xB2；再改一段与 A 不相交的内存（池里 A 之后 2 KB）：第二笔的填充还挂着也不用管。
@@ -17288,7 +17400,7 @@ int main(int argc, char **argv) {
     CASE(t_state_reserved_bits);
     CASE(t_pipe_fail_table);
     CASE(t_gs_dirty_and_topology);
-    CASE(t_gs_bind); CASE(t_tessellation); CASE(t_ub_fill_async); CASE(t_ub_fill_steal_all); CASE(t_ub_fill_hot_predictor); CASE(t_storage_null_binding); CASE(t_storage_sync_before_pass); CASE(t_vtx_store_war); CASE(t_stage_dropped_clears_binds); CASE(t_gmem_lookup); CASE(t_sbuf_window); CASE(t_sbuf_past_pool_end);
+    CASE(t_gs_bind); CASE(t_tessellation); CASE(t_mesh); CASE(t_ub_fill_async); CASE(t_ub_fill_steal_all); CASE(t_ub_fill_hot_predictor); CASE(t_storage_null_binding); CASE(t_storage_sync_before_pass); CASE(t_vtx_store_war); CASE(t_stage_dropped_clears_binds); CASE(t_gmem_lookup); CASE(t_sbuf_window); CASE(t_sbuf_past_pool_end);
     CASE(t_graphics_high_slots);
     CASE(t_graphics_pool);
     CASE(t_tbuf_replay);

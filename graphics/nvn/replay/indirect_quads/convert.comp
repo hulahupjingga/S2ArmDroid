@@ -4,14 +4,25 @@
 // 间接绘制记录换算（rp_indirect_quads.inc）。第 i 个工作组换第 i 条记录。
 //   mode 0：DrawArraysIndirect 的四边形 {顶点数, 实例数, 首顶点, 首实例} → 带索引的 {索引数, 实例数, 0, 首顶点, 首实例}，索引用共享的 0,1,2,0,2,3
 //   mode 1：四边形带，不带索引（words 4）或带索引（words 5）：只把顶点数取偶、不足 4 归零，其余照抄，按三角带画
+//   mode 2：NVN2 网格间接记录 {工作组数, 起始工作组号} → Vulkan 网格间接参数 + 网格参数缓冲 {count, 1, 1, 0, first, 0, 0, 0}（8 字）
 layout(local_size_x = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer Src { uint w[]; } src;
 layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint w[]; } dst;
 layout(push_constant) uniform Job { uint src_word, src_stride, words, mode, max_quads; } job;
 void main() {
-    uint i = gl_WorkGroupID.x, s = job.src_word + i * job.src_stride, d = i * (job.mode == 0 ? 5 : job.words);
+    uint ow = job.mode == 0 ? 5 : job.mode == 2 ? 8 : job.words;
+    uint i = gl_WorkGroupID.x, s = job.src_word + i * job.src_stride, d = i * ow;
     uint n = src.w[s];
-    if (job.mode == 0) {
+    if (job.mode == 2) {
+        dst.w[d] = n;
+        dst.w[d + 1] = 1;
+        dst.w[d + 2] = 1;
+        dst.w[d + 3] = 0;
+        dst.w[d + 4] = src.w[s + 1];
+        dst.w[d + 5] = 0;
+        dst.w[d + 6] = 0;
+        dst.w[d + 7] = 0;
+    } else if (job.mode == 0) {
         dst.w[d] = min(n / 4, job.max_quads) * 6;
         dst.w[d + 1] = src.w[s + 1];
         dst.w[d + 2] = 0;

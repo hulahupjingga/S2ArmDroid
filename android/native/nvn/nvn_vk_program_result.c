@@ -21,6 +21,16 @@ static int fail(char *why, size_t n, const char *text) {
     if (why && n) snprintf(why, n, "%s", text);
     return -1;
 }
+static void nvn_vk_program_free_mesh_emu(struct fd_mesh_emu *m) {
+    if (!m) return;
+    free(m->vs.spirv); m->vs.spirv = NULL;
+    free(m->task.spirv); m->task.spirv = NULL;
+    free(m->mesh.spirv); m->mesh.spirv = NULL;
+    free(m->vs.images); m->vs.images = NULL;
+    free(m->task.images); m->task.images = NULL;
+    free(m->mesh.images); m->mesh.images = NULL;
+    memset(m, 0, sizeof *m);
+}
 static int b64_value(char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
     if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -57,8 +67,8 @@ int nvn_vk_program_graphics_stage_index(const char *name) {
     if (!strcmp(name, "vs")) return 0;
     if (!strcmp(name, "fs")) return 1;
     if (!strcmp(name, "gs")) return 2;
-    if (!strcmp(name, "tcs")) return 3;
-    if (!strcmp(name, "tes")) return 4;
+    if (!strcmp(name, "tcs") || !strcmp(name, "ts")) return 3;   // NVN2 任务阶段复用 3 槽（stage_kind 区分）
+    if (!strcmp(name, "tes") || !strcmp(name, "ms")) return 4;   // NVN2 网格阶段复用 4 槽
     if (!strcmp(name, "cs")) return 5;
     return -1;
 }
@@ -173,6 +183,7 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
 static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *stages, struct fd_binding *list, int *count, int cap,
                               const char *what, const char *cap_note, char *why, size_t why_size);
 static int parse_vertex_compute(struct s2a_jv vcs, int v2, struct fd_program *out, char *why, size_t why_size);
+static int parse_mesh_emu(struct s2a_jv me, int v2, struct fd_program *out, char *why, size_t why_size);
 static int compute_spirv(struct s2a_jv v, struct fd_stage *stage);
 int nvn_vk_program_parse_graphics(const uint8_t *bytes, size_t length, struct fd_program *out, char *why, size_t why_size) {
     return parse_graphics(bytes, length, out, 0, why, why_size);
@@ -226,6 +237,8 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
             return fail(why, why_size, "spirv module is invalid");
         }
         out->stage[idx].present = 1;
+        out->stage[idx].stage_kind = !strcmp(name_text, "ts") ? FD_STAGE_KIND_TASK :
+                                      !strcmp(name_text, "ms") ? FD_STAGE_KIND_MESH : FD_STAGE_KIND_NONE;
         out->stage[idx].spirv = words;
         out->stage[idx].spirv_bytes = word_bytes;
         struct s2a_jv mask;
@@ -275,8 +288,32 @@ static int parse_graphics(const uint8_t *bytes, size_t length, struct fd_program
             out->support_bytes = required_v;
     }
     if (out->support_bytes < SUPPORT_DEFAULT_BYTES) return fail(why, why_size, "support layout is smaller than the compiler layout");
-    if (!out->stage[0].present) return fail(why, why_size, "program has no vertex stage");
-    if (!out->stage[1].present && !allow_vs_only) return fail(why, why_size, "program is not a vs+fs program");
+    // 程序形状：普通图形程序必须从顶点开始（可只有顶点）；NVN2 任务 / 网格程序以网格阶段（4 槽，stage_kind = mesh）为必需，
+    //   任务阶段（3 槽）可选，片元阶段可选；不可与顶点 / 几何 / 细分混在同一程序。
+    const int is_mesh = out->stage[4].present && out->stage[4].stage_kind == FD_STAGE_KIND_MESH;
+    if (out->stage[3].present && out->stage[3].stage_kind == FD_STAGE_KIND_TASK && !is_mesh)
+        return fail(why, why_size, "task stage requires a mesh stage");
+    if (is_mesh) {
+        if (out->stage[0].present || out->stage[2].present)
+            return fail(why, why_size, "mesh program has a vertex or geometry stage");
+        if (out->stage[3].present && out->stage[3].stage_kind != FD_STAGE_KIND_TASK)
+            return fail(why, why_size, "mesh program has a non-task stage in slot 3");
+    } else {
+        if ((out->stage[3].present && out->stage[3].stage_kind == FD_STAGE_KIND_TASK) ||
+            (out->stage[4].present && out->stage[4].stage_kind == FD_STAGE_KIND_MESH))
+            return fail(why, why_size, "mesh stage without mesh program");
+        if (!out->stage[0].present) return fail(why, why_size, "program has no vertex stage");
+        if (!out->stage[1].present && !allow_vs_only) return fail(why, why_size, "program is not a vs+fs program");
+    }
+    // 任务 / 网格计算仿真（设备没有 VK_EXT_mesh_shader 时用）：可选节；有就严格校验，不用到坏模块。
+    { struct s2a_jv memu;
+      if (!s2a_jv_obj_find(content, "meshEmu", &memu)) {
+          if (!is_mesh) return fail(why, why_size, "meshEmu on a non-mesh program");
+          int rc = parse_mesh_emu(memu, v2, out, why, why_size);
+          if (rc) return rc;
+          if (out->mesh_emu.has_task != (out->stage[3].present && out->stage[3].stage_kind == FD_STAGE_KIND_TASK))
+              return fail(why, why_size, "meshEmu.hasTask does not match the task stage");
+      } }
     // 顶点存储拆分（直连编译器在宿主没有 vertexPipelineStoresAndAtomics 时出）：stages 里的 vs 是去写版，写存储的那部分在 vertexCompute 里，
     //   回放在这笔绘制之前派发。这一节缺字段 / 号越界 / 绑定撞保留位整份拒收（具名）：不能只拿去写版照画——存储缓冲没人写，是静默画错
     { struct s2a_jv vcs;
@@ -338,6 +375,8 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
         else if (!strcmp(kind_text, "framebuffer")) { dst->kind = 2; dst->fb_color = 1; }   // 高级混合的目标快照（见 fb_color）
         else if (!strcmp(kind_text, "image")) dst->kind = 3;
         else if (!strcmp(kind_text, "poolMark")) dst->kind = 5;   // 整池贴图已读标记（编译器 S2APoolReadMark）：没有客体来源，回放绑自持的那块
+        else if (!strcmp(kind_text, "mesh")) dst->kind = 6;     // 任务 / 网格绘制参数缓冲（DirectMeshStage）：回放逐笔绑 NVN_RB_MESH
+        else if (!strcmp(kind_text, "meshExchange")) dst->kind = 7;   // 任务 / 网格计算仿真交换缓冲：回放绑 NVN_RB_MESH_XO
         else return fail(why, why_size, "unknown binding kind");
         for (int j = 0; j < *count; ++j)
             if (list[j].set == dst->set && list[j].binding == dst->binding)
@@ -397,6 +436,27 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
         dst->is_support = (uint8_t)(dst->kind == 0 && !strcmp(dst->stage, "program"));
         dst->ubo_slot = (int16_t)(dst->slot >= 3 ? dst->slot - 3 : 0);
         dst->tex_slot = -1; dst->samp_slot = -1;
+        if (dst->kind == 6) {   // 任务 / 网格参数缓冲：v2、单描述符、没有客体槽位，stage 必须是 ts / ms
+            if (!v2 || dst->count != 1 || has_slot || dst->slot >= 0 ||
+                (strcmp(dst->stage, "ts") && strcmp(dst->stage, "ms")) ||
+                (dst->stage_idx != 3 && dst->stage_idx != 4) ||
+                (dst->stage_idx == 3 && strcmp(dst->stage, "ts")) ||
+                (dst->stage_idx == 4 && strcmp(dst->stage, "ms")))
+                return fail(why, why_size, "invalid mesh binding");
+            (*count)++;
+            continue;
+        }
+        if (dst->kind == 7) {   // 任务 / 网格计算仿真交换缓冲：v2、单描述符、没有客体槽位，stage 必须是 vs / ts / ms
+            if (!v2 || dst->count != 1 || has_slot || dst->slot >= 0 ||
+                (strcmp(dst->stage, "vs") && strcmp(dst->stage, "ts") && strcmp(dst->stage, "ms")) ||
+                (dst->stage_idx != 0 && dst->stage_idx != 3 && dst->stage_idx != 4) ||
+                (dst->stage_idx == 0 && strcmp(dst->stage, "vs")) ||
+                (dst->stage_idx == 3 && strcmp(dst->stage, "ts")) ||
+                (dst->stage_idx == 4 && strcmp(dst->stage, "ms")))
+                return fail(why, why_size, "invalid meshExchange binding");
+            (*count)++;
+            continue;
+        }
         if (ubo_texture_parse(b, dst, why, why_size)) return -1;
         struct s2a_jv samp = { NULL, 0 }, csamp = { NULL, 0 }; uint32_t samp_v = 0, csamp_v = 0;
         int has_samp = !s2a_jv_obj_find(b, "samp_slot", &samp);
@@ -611,6 +671,61 @@ static int vc_fields_known(struct s2a_jv object, const char *const *known, int n
     return 1;
 }
 
+// content.meshEmu（直连编译器 DirectShaderCompiler.WriteContent）：任务 / 网格计算仿真产物。SPIR-V 1.3 GLCompute / Vertex；
+//   hasTask 与阶段 3 的 task 一致；绑定表只认 kind 7（meshExchange），且不能与顶层绑定撞 set / binding。
+static int parse_mesh_emu(struct s2a_jv me, int v2, struct fd_program *out, char *why, size_t why_size) {
+    static const char *const known[] = { "vs", "task", "mesh", "payloadWords", "maxVertices", "maxPrimitives", "recordWords",
+                                         "sharedBytes", "hasTask", "primitiveAttributes", "bindings" };
+    struct fd_mesh_emu tmp; memset(&tmp, 0, sizeof tmp);
+    struct s2a_jv v = { NULL, 0 }, bindings = { NULL, 0 };
+    int b = 0;
+#define ME_FAIL(msg) do { nvn_vk_program_free_mesh_emu(&tmp); return fail(why, why_size, msg); } while (0)
+    if (!v2 || compute_unique_fields(me) || !vc_fields_known(me, known, (int)(sizeof known / sizeof known[0])))
+        ME_FAIL("meshEmu fields invalid, duplicate or unknown");
+    if (s2a_jv_obj_find(me, "vs", &v) || compute_spirv(v, &tmp.vs) || tmp.vs.spirv_bytes < 20) ME_FAIL("meshEmu vs spirv is missing or invalid");
+    if (s2a_jv_obj_find(me, "mesh", &v) || compute_spirv(v, &tmp.mesh) || tmp.mesh.spirv_bytes < 20) ME_FAIL("meshEmu mesh spirv is missing or invalid");
+    if (s2a_jv_obj_find(me, "hasTask", &v) || s2a_jv_bool(v, &b)) ME_FAIL("meshEmu hasTask is missing or not a boolean");
+    tmp.has_task = b != 0;
+    int has_task_field = !s2a_jv_obj_find(me, "task", &v);
+    if (has_task_field != tmp.has_task) ME_FAIL("meshEmu task field does not match hasTask");
+    if (has_task_field) {
+        if (compute_spirv(v, &tmp.task) || tmp.task.spirv_bytes < 20) ME_FAIL("meshEmu task spirv is invalid");
+    }
+    if (s2a_jv_obj_find(me, "primitiveAttributes", &v) || s2a_jv_bool(v, &b)) ME_FAIL("meshEmu primitiveAttributes is not a boolean");
+    tmp.has_primitive_attrs = b != 0;
+    if (s2a_jv_obj_find(me, "payloadWords", &v) || compute_u32(v, &tmp.payload_words) || tmp.payload_words > 16384u) ME_FAIL("meshEmu payloadWords invalid");
+    if (s2a_jv_obj_find(me, "maxVertices", &v) || compute_u32(v, &tmp.max_vertices) || tmp.max_vertices < 1u || tmp.max_vertices > 1024u) ME_FAIL("meshEmu maxVertices outside 1..1024");
+    if (s2a_jv_obj_find(me, "maxPrimitives", &v) || compute_u32(v, &tmp.max_primitives) || tmp.max_primitives < 1u || tmp.max_primitives > 1024u) ME_FAIL("meshEmu maxPrimitives outside 1..1024");
+    if (s2a_jv_obj_find(me, "recordWords", &v) || compute_u32(v, &tmp.record_words) || tmp.record_words < 4u || tmp.record_words > 1024u) ME_FAIL("meshEmu recordWords outside 4..1024");
+    if (s2a_jv_obj_find(me, "sharedBytes", &v) || compute_u32(v, &tmp.shared_bytes) || tmp.shared_bytes > (1u << 20)) ME_FAIL("meshEmu sharedBytes invalid");
+    uint32_t w1; memcpy(&w1, tmp.vs.spirv + 4, 4); if (w1 != 0x00010300u) ME_FAIL("meshEmu vs is not SPIR-V 1.3");
+    memcpy(&w1, tmp.mesh.spirv + 4, 4); if (w1 != 0x00010300u) ME_FAIL("meshEmu mesh is not SPIR-V 1.3");
+    if (tmp.task.present) { memcpy(&w1, tmp.task.spirv + 4, 4); if (w1 != 0x00010300u) ME_FAIL("meshEmu task is not SPIR-V 1.3"); }
+    if (s2a_jv_obj_find(me, "bindings", &bindings) || !s2a_jv_is_array(bindings)) ME_FAIL("meshEmu bindings are missing");
+    int rc = parse_binding_list(bindings, v2, NULL, tmp.bindings, &tmp.binding_count, FD_MESH_EMU_MAX_BINDINGS,
+                                "meshEmu", "reserved exchange buffer count", why, why_size);
+    if (rc) { nvn_vk_program_free_mesh_emu(&tmp); return rc; }
+    for (int i = 0; i < tmp.binding_count; i++) {
+        if (tmp.bindings[i].kind != 7) ME_FAIL("meshEmu binding kind is not meshExchange");
+        for (int j = 0; j < out->binding_count; j++)
+            if (out->bindings[j].set == tmp.bindings[i].set && out->bindings[j].binding == tmp.bindings[i].binding)
+                ME_FAIL("meshEmu binding collides with a top-level binding");
+    }
+    // 内存池哨兵（gmem_map）的物理指针模块在顶层阶段解析时已降成池表 SSBO；仿真计算 SPIR-V 是独立解码的另一份，
+    //   要按同一组 set / binding 各降一次，否则会把 PhysicalStorageBufferAddresses 交给没有它的设备。
+    for (int j = 0; j < out->binding_count; j++) {
+        const struct fd_binding *b = &out->bindings[j];
+        if (b->kind != 1 || b->storage_kind != NVK_STORAGE_GMEM) continue;
+        struct fd_stage *st = b->stage_idx == 3 ? &tmp.task : b->stage_idx == 4 ? &tmp.mesh : NULL;
+        if (!st || !st->present) continue;
+        if (pool_stage(st, b)) ME_FAIL("meshEmu unsupported physical memory operation or pool binding");
+    }
+    tmp.present = 1;
+    out->mesh_emu = tmp;
+#undef ME_FAIL
+    return 0;
+}
+
 // content.vertexCompute（直连编译器 DirectShaderCompiler.WriteContent）：计算版 SPIR-V、保留位号、每顶点输出字节数、绑定表（与顶层 bindings 同一种写法，阶段 "vs"）。
 //   缺字段、号越界、绑定撞保留位、SPIR-V 里有既不在绑定表也不是保留位的描述符：一律具名拒收。顶点属性的 vb_data 缓冲贴图（set 2，
 //   vertexBufferTextureBinding + 位置）在编译器给了起始号时认作保留位、记进 vb_mask（回放 vac_dispatch 按位置绑）；没给起始号照旧拒收
@@ -738,6 +853,7 @@ void nvn_vk_program_free(struct fd_program *p) {
     }
     free(p->vc.stage.images); p->vc.stage.images = NULL; p->vc.stage.images_scanned = 0;
     free(p->vc.stage.spirv); p->vc.stage.spirv = NULL;
+    nvn_vk_program_free_mesh_emu(&p->mesh_emu);
 }
 
 /* The graphics reader above is deliberately unchanged. Compute validates the

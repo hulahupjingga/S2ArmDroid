@@ -38,7 +38,7 @@ enum s2a_spv_req {
     SPV_REQ_DESCRIPTOR_INDEXING, SPV_REQ_SBC_CLASS, SPV_REQ_POST_DEPTH,
     SPV_REQ_MULTIVIEW, SPV_REQ_STENCIL_EXPORT, SPV_REQ_SHADING_RATE,
     SPV_REQ_VARIABLE_POINTERS, SPV_REQ_BUFFER_DEVICE_ADDRESS, SPV_REQ_TRANSFORM_FEEDBACK,
-    SPV_REQ_TBUF_INDEXING,
+    SPV_REQ_TBUF_INDEXING, SPV_REQ_MESH_SHADER,
 };
 static inline const char *s2a_spv_req_name(int req) {
     switch (req) {
@@ -78,6 +78,7 @@ static inline const char *s2a_spv_req_name(int req) {
     case SPV_REQ_VARIABLE_POINTERS: return "VK_KHR_variable_pointers";
     case SPV_REQ_BUFFER_DEVICE_ADDRESS: return "VK_KHR_buffer_device_address";
     case SPV_REQ_TRANSFORM_FEEDBACK: return "VK_EXT_transform_feedback";
+    case SPV_REQ_MESH_SHADER: return "VK_EXT_mesh_shader";
     default: return "?";
     }
 }
@@ -141,6 +142,7 @@ static inline int s2a_spv_cap_req(uint32_t cap) {
     case SpvCapabilityFragmentShadingRateKHR: return SPV_REQ_SHADING_RATE;
     case SpvCapabilityStencilExportEXT: return SPV_REQ_STENCIL_EXPORT;
     case SpvCapabilityTransformFeedback: return SPV_REQ_TRANSFORM_FEEDBACK;
+    case SpvCapabilityMeshShadingEXT: return SPV_REQ_MESH_SHADER;
     // NonUniform 所需的基础能力也受设备描述符索引开关约束。只登记具体数组能力会导致
     // 同一段 SPIR-V 在现编时告警、从预编库加载时却被当成未知声明拒绝。
     case SpvCapabilityShaderNonUniform:
@@ -171,6 +173,7 @@ static inline int s2a_spv_ext_req(const char *name) {
     if (!strcmp(name, "SPV_KHR_float_controls")) return SPV_REQ_FLOAT_CONTROLS;
     if (!strcmp(name, "SPV_KHR_variable_pointers")) return SPV_REQ_VARIABLE_POINTERS;
     if (!strcmp(name, "SPV_KHR_buffer_device_address")) return SPV_REQ_BUFFER_DEVICE_ADDRESS;
+    if (!strcmp(name, "SPV_EXT_mesh_shader")) return SPV_REQ_MESH_SHADER;
     if (!strcmp(name, "SPV_KHR_device_group") || !strcmp(name, "SPV_KHR_shader_ballot") ||
         !strcmp(name, "SPV_KHR_subgroup_vote") || !strcmp(name, "SPV_KHR_vulkan_memory_model"))
         return SPV_REQ_API_1_1;   // 这些 SPIR-V 扩展是 Vulkan 1.1+ 核心语义

@@ -5,6 +5,7 @@
 #include "nvn_backend.h"
 
 enum { RP_PROG_STAGES = 5, RP_PROG_INLINE_STAGES = 3, RP_PROG_ENT_MAX = 128, RP_BIND_MAX = 512 };   // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
+enum { RP_MESH_TASK = 1, RP_MESH_MESH = 2, RP_MESH_EMU = 4 };
 // 句柄放在游戏用户常量缓冲里的绑定（NVN_RB_TEXU / NVN_RB_TBUFU，语义照 iOS nvn_refl.h / nvn_mtl.m ubo_packed）的来源。
 //   一个字：用户常量槽 reg 的字节 off 处的 32 位字；sid = 它是采样器号（读出后左移 20）；pair = 同一 Ryujinx 句柄的另一半
 //   （pair_reg / pair_off 处的字，pair_sid 时左移 20），两半相或 = 打包句柄：低 20 位纹理号、高 12 位采样器号。
@@ -38,6 +39,7 @@ struct rp_draw_plan {
     struct rp_draw_slots sb, ub, indirect, texture, temporary;
     uint8_t has_img_write, complex_texture;
 };
+struct rp_mesh_emu;
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
     nvn_gpu_layout_ent ent[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];  // 与交给后端装载的布局同一份：核心按 src_kind / src_reg 逐项绑定
@@ -51,6 +53,7 @@ struct rp_prog {
                                                               //   2 = 取纹素 / 查尺寸都经过 Ryujinx 的倍率辅助函数，倍率槽见 rs_si。只在内部分辨率开着时给片元阶段填；0 = 没证明，被它读就退回原尺寸
     uint8_t rs_si[RP_PROG_ENT_MAX];           // rs_norm == 2 时：支持缓冲 render_scale / render_scale_y 的下标（1..72），回放按所绑贴图的存储比例写
     uint32_t nent[RP_PROG_STAGES];
+    uint8_t mesh;                                             // NVN2 任务 / 网格程序：位 0 = 任务阶段（3 槽），位 1 = 网格阶段（4 槽）
     uint32_t support_bytes;                                   // NVN_RB_SUPPORT 那一项的缓冲长度
     uint32_t attr_mask;                                       // 顶点着色器实际读的属性位
     uint32_t color_out_mask;                                  // 片元着色器写了哪些输出分量：每个颜色目标 4 位（RGBA）。没有片元阶段 / 不知道 = 全 1
@@ -80,12 +83,22 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    struct rp_mesh_emu *mesh_emu;                             // 任务 / 网格计算仿真（设备没有 VK_EXT_mesh_shader）：任务 / 网格计算版与交换缓冲参数；来源持有，随程序释放
     struct rp_draw_plan draw;
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
     uint8_t read_mask_ready;                                  // 1 = 绘制分组、读位图与存储访问事实已按最终布局算好
     uint16_t sbo_ssbo_mask[RP_PROG_STAGES], sbo_ssbo_prew[RP_PROG_STAGES];
     uint8_t sbo_ssbo_stages, sbo_wany, shader_writes;
     uint8_t sbo_ordered;                                      // 每阶段的有效 SSBO 槽严格升序，可按位图保留登记顺序
+};
+// 任务 / 网格计算仿真：任务 / 网格阶段各是一份计算程序（sh[0] 为 GLCompute SPIR-V、ent[0] 为计算布局）；
+//   交换缓冲尺寸由这些事实算：每任务组 payload_words 字载荷，每网格组 max_v / max_p 个顶点 / 图元，
+//   顶点记录每条 record_words 字；prim_attrs 时每三角形展开成 3 条记录。
+struct rp_mesh_emu {
+    uint8_t present, has_task, prim_attrs;
+    uint32_t payload_words, max_v, max_p, record_words;
+    struct rp_prog task;   // has_task 时有效
+    struct rp_prog mesh;
 };
 // 按最终布局算 read_mask（程序发布后布局不再变；注册 / 编译完成时调一次）。
 void rp_prog_read_mask_update(struct rp_prog *p) __attribute__((weak));   // 宿主链接替身可不链 rp_draw.c

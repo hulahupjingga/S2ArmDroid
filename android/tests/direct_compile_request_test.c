@@ -341,6 +341,50 @@ int main(int argc, char **argv) {
         free(tj);
     }
 
+    // NVN2 任务 / 网格阶段（ts / ms 占 3 / 4 槽）：v2 请求按槽位排 null；阶段名与 stageTextureBufferLengths 用 ts / ms；
+    //   没有曲面阶段仍写固定 tess 三项，不记 tess 缺口。
+    {
+        struct s2a_compile_request_input u = in;
+        u.requires_linked_varying_interface = 0;
+        u.stages[0] = in.stages[1];   // fs（槽 1）
+        u.stages[1] = in.stages[0]; u.stages[1].stage = "ts";
+        u.stages[2] = in.stages[0]; u.stages[2].stage = "ms";
+        u.stage_count = 3;
+        u.gfx.has_tess_mode = 0;
+        u.gfx.tess_mode = 0;
+        memset(u.ubo_bytes, 0, sizeof u.ubo_bytes);
+        u.ubo_bytes[1][3] = 1024;
+        u.ubo_bytes[3][0] = 16;
+        u.ubo_bytes[4][1] = 64;
+        char *mj = NULL; size_t ml = 0; char mg[2048] = {0};
+        int mrc = s2a_compile_request_build(&u, &mj, &ml, mg, sizeof mg);
+        CHECK(mrc == 0 && mj, "mesh request builds");
+        CHECK(mj && contains(mj, "\"schema\":\"s2a-direct-compile-v2\""), "mesh request uses v2 schema");
+        CHECK(mj && contains(mj, "\"stages\":[null,{\"stage\":\"fs\""), "mesh request leaves slot 0 null");
+        CHECK(mj && contains(mj, "{\"stage\":\"ts\"") && contains(mj, "{\"stage\":\"ms\""), "mesh request carries ts / ms stage names");
+        CHECK(mj && contains(mj, "\"stageTextureBufferLengths\":{\"fs\":{\"6\":128},\"ts\":{\"3\":2},\"ms\":{\"4\":8}}"),
+              "mesh stage handle lengths keyed by ts / ms");
+        CHECK(mj && contains(mj, "\"tessCw\":false,\"tessPatchType\":\"Triangles\",\"tessSpacing\":\"EqualSpacing\""),
+              "mesh program without tessellation writes the fixed tess triple");
+        CHECK(!contains(mg, "tessCw"), "mesh program reports no tess gap");
+        free(mj);
+
+        // 只有网格阶段（无任务、无片元）：0x10 也要被阶段跨度接受
+        memset(&u, 0, sizeof u);
+        u.session = in.session; u.generation = in.generation; u.request_id = in.request_id;
+        u.profile_json = in.profile_json; u.profile_bytes = in.profile_bytes;
+        u.direct_abi = in.direct_abi; u.translator_closure = in.translator_closure;
+        u.stages[0] = in.stages[0]; u.stages[0].stage = "ms"; u.stage_count = 1;
+        u.gfx = in.gfx; u.gfx.has_tess_mode = 0; u.gfx.tess_mode = 0; u.gfx.rt_count = 1;
+        for (int i = 0; i < 32; i++) u.gfx.attribute_types[i] = "Float";
+        for (int i = 0; i < 8; i++) u.gfx.fragment_output_types[i] = "Float";
+        mj = NULL; ml = 0; memset(mg, 0, sizeof mg);
+        mrc = s2a_compile_request_build(&u, &mj, &ml, mg, sizeof mg);
+        CHECK(mrc == 0 && mj && contains(mj, "\"stages\":[null,null,null,null,{\"stage\":\"ms\""),
+              "mesh-only request places ms in slot 4");
+        free(mj);
+    }
+
     // 池容量未知：字段必须整项省略，不能留下 ",," 之类的非法 JSON。
     {
         struct s2a_compile_request_input unknown = in;

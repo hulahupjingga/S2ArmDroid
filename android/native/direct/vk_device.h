@@ -179,6 +179,13 @@ struct s2a_vk_device {
     // VK_KHR_external_semaphore_fd：GL 侧交来的同步 fd（EGL_ANDROID_native_fence_sync）导入成上屏合成要等的信号量，
     //   合成完再导出一个给 GL 侧等（不交同步不许交图：没有这条扩展时 GL 侧交图前 glFinish 兜底）。
     int external_semaphore_fd_enabled;
+    // VK_EXT_mesh_shader（taskShader + meshShader）与 VK_KHR_spirv_1_4 已启用：NVN2 任务 / 网格阶段。
+    // 设备不支持时保持 0（回放能力位 NVN_GPU_CAP_MESH_TASKS 不置位，网格绘制具名跳过）。
+    int mesh_shader_enabled;
+    int spirv_1_4_enabled;
+    VkPhysicalDeviceMeshShaderPropertiesEXT mesh_props;
+    PFN_vkCmdDrawMeshTasksEXT cmd_draw_mesh_tasks;
+    PFN_vkCmdDrawMeshTasksIndirectEXT cmd_draw_mesh_tasks_indirect;
     // B2：VK_GOOGLE_display_timing——present 带 presentID、回读每帧实际上屏时刻。
     int has_display_timing;
 };

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+// 任务 / 网格计算仿真：每笔开始写交换缓冲头（偏移 / 容量 / 直接或间接参数）。第 0 号工作组单线程。
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Xo { uint w[]; } xo;
+layout(set = 0, binding = 1, std430) readonly buffer Params { uint w[8]; } params;
+layout(push_constant) uniform Cfg {
+    uint count_off, payload_off, group_off, max_tasks, max_meshes, payload_words, max_prims, vertex_off, index_off, mode;
+} cfg;
+void main() {
+    uint count = params.w[0];
+    uint first = params.w[4];
+    xo.w[0] = cfg.count_off;
+    xo.w[1] = cfg.payload_off;
+    xo.w[2] = cfg.group_off;
+    xo.w[3] = cfg.max_tasks;
+    xo.w[4] = cfg.max_meshes;
+    xo.w[5] = cfg.payload_words;
+    xo.w[6] = 0u;
+    xo.w[7] = cfg.max_prims;
+    xo.w[11] = cfg.vertex_off;
+    xo.w[12] = cfg.index_off;
+    xo.w[13] = 0u; xo.w[14] = 1u; xo.w[15] = 0u; xo.w[16] = 0u; xo.w[17] = 0u;
+    xo.w[18] = 0u;
+    xo.w[19] = count;
+    xo.w[30] = first;
+    if (cfg.mode == 0u) {
+        uint t = min(count, cfg.max_tasks);
+        xo.w[6] = t;
+        xo.w[20] = t; xo.w[21] = 1u; xo.w[22] = 1u;
+        xo.w[8] = 0u; xo.w[9] = 1u; xo.w[10] = 1u;
+    } else {
+        uint m = min(count, cfg.max_meshes);
+        xo.w[8] = m; xo.w[9] = 1u; xo.w[10] = 1u;
+        uint ic = m * cfg.max_prims * 3u;
+        xo.w[13] = ic; xo.w[14] = 1u; xo.w[15] = 0u; xo.w[16] = 0u; xo.w[17] = 0u;
+        xo.w[18] = m;
+        xo.w[20] = 0u; xo.w[21] = 1u; xo.w[22] = 1u;
+    }
+}

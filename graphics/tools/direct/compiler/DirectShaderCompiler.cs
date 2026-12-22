@@ -52,6 +52,16 @@ namespace S2A.DirectCompiler
             return Translator.CreateContext(0, accessor, new TranslationOptions(language, TargetApi.Vulkan, flags));
         }
 
+        // 任务 / 网格阶段：按计算着色器翻（NVN2 Ampere 前端 + 阶段内存查询 + 线程组 / 共享内存来自控制段）。
+        private static TranslatorContext DecodeMeshStage(DirectStage stage, DirectGpuAccessor accessor)
+        {
+            if (!stage.Ampere) throw new DirectCompileException("UNSUPPORTED_PROGRAM", stage.Stage + ": task/mesh stages require NVN2 Ampere code");
+            TargetLanguage language = GraphicsConfig.EnableSpirvCompilationOnVulkan ? TargetLanguage.Spirv : TargetLanguage.Glsl;
+            var flags = (ShaderCache.DefaultFlags & ~TranslationFlags.DebugMode) | TranslationFlags.Compute | TranslationFlags.Ampere;
+            if (language == TargetLanguage.Spirv) flags |= TranslationFlags.OrderedHmma;
+            return Translator.CreateContext(0, accessor, new TranslationOptions(language, TargetApi.Vulkan, flags));
+        }
+
         // 顶点存储拆分的计算版：SPIR-V、它自己的绑定表（客体绑定在转计算保留位之后）、保留位（顶点信息常量缓冲 / 顶点输出存储缓冲 / 索引缓冲纹理）与每顶点输出字节数
         public sealed class VertexComputePart
         {
@@ -59,6 +69,14 @@ namespace S2A.DirectCompiler
             public DirectAllocator Allocator;
             public int VertexInfoBinding, VertexOutputBinding, IndexBufferTextureBinding, OutputBytesPerVertex;
             public int VertexBufferTextureBinding;   // 属性位置 0 的缓冲纹理号（set 2）；位置 i 在 + i（ResourceReservations.GetVertexBufferTextureBinding）
+        }
+
+        // 任务 / 网格计算仿真（设备没有 VK_EXT_mesh_shader 时回放用）：同一份计算核的 GLCompute 包装（任务 / 网格）与读记录缓冲的生成顶点着色器。
+        public sealed class MeshEmuPart
+        {
+            public byte[] Vs, Task, Mesh;
+            public int PayloadWords, MaxVertices, MaxPrimitives, RecordWords, SharedBytes;
+            public bool HasTask, PrimitiveAttributes;
         }
 
         // 要不要拆：宿主没有 vertexPipelineStoresAndAtomics、没有几何段、顶点段有可写存储缓冲（翻译结果的描述符带 Write）
@@ -192,6 +210,7 @@ namespace S2A.DirectCompiler
             var allocator = new DirectAllocator(profile) { RequestKey = requestId };
             // 顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics、顶点段写存储）：计算版及其绑定 / 保留位；null = 不拆
             VertexComputePart vertexCompute = null;
+            MeshEmuPart meshEmu = null;
             var translated = new List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)>();
             IReadOnlyDictionary<int, int> linkMapVs = null, linkMapFs = null;
             using var context = new GpuContext(new ProfileOnlyRenderer(profile.TranslationCaps), new DirtyHacks(Array.Empty<ulong>()))
@@ -233,7 +252,7 @@ namespace S2A.DirectCompiler
                 else
                 {
                     // NVN 槽序与执行序不同；解码后按实际管线顺序串联。
-                    var ordered = new[] { (name: "vs", index: 1), (name: "tcs", index: 2), (name: "tes", index: 3), (name: "gs", index: 4), (name: "fs", index: 5) };
+                    var ordered = new[] { (name: "vs", index: 1), (name: "tcs", index: 2), (name: "tes", index: 3), (name: "gs", index: 4), (name: "ts", index: 3), (name: "ms", index: 4), (name: "fs", index: 5) };
                     var contexts = new List<(DirectStage stage, DirectGpuAccessor accessor, TranslatorContext context)>();
                     if (foldGs)
                     {
@@ -260,13 +279,18 @@ namespace S2A.DirectCompiler
                             DirectStage stage = program.StageOf(item.name);
                             if (stage == null || (layerSelect != null && item.name == "gs")) continue;
                             var accessor = new DirectGpuAccessor(profile, program, stage, item.index, allocator, queries, linked);
-                            contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
+                            contexts.Add((stage, accessor, stage.IsTask || stage.IsMesh
+                                ? DecodeMeshStage(stage, accessor)
+                                : ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
                         }
                         if (layerSelect is (int loc, int comp) &&
                             !contexts.First(c => c.stage.Stage == "fs").context.S2ASetLayerSelect(loc, comp, out string selWhy))
                             throw new DirectCompileException("UNSUPPORTED_PROGRAM", "geometryShader is not enabled in the profile and the geometry stage cannot be folded: " + selWhy);
                         for (int i = contexts.Count - 2; i >= 0; i--)
                         {
+                            if (contexts[i].stage.IsTask || contexts[i].stage.IsMesh ||
+                                contexts[i + 1].stage.IsTask || contexts[i + 1].stage.IsMesh)
+                                continue;
                             // 直接接片元的细分求值阶段使用实际的片元输入位置。
                             // 其余细分接口沿用 Ryujinx 的阶段链接（含逐控制点与逐补丁属性）。
                             if (contexts[i].stage.Stage == "gs" ||
@@ -275,10 +299,61 @@ namespace S2A.DirectCompiler
                                 contexts[i].context.S2ASetNextStageActual(contexts[i + 1].context);
                             else contexts[i].context.SetNextStage(contexts[i + 1].context);
                         }
-                        if (pass == 1) contexts.First(c => c.stage.Stage == "vs").context.S2ADropStorageStores = true;
+                        if (pass == 1) contexts.First(c => c.stage.Stage == "vs").context.S2ADropStorageStores = true;   // 网格程序没有 vs（NeedsVertexStoreSplit 也只认 vs）
                         foreach (var item in contexts) translated.Add((item.stage, item.context.Translate(), item.accessor));
                         if (pass == 1 || !NeedsVertexStoreSplit(profile, program, translated)) break;
                         vertexCompute = TranslateVertexCompute(profile, program, requestId, kindCheck);
+                    }
+                    // 任务 / 网格阶段：把翻译器出的计算 SPIR-V 包成 TaskEXT / MeshEXT，并给本阶段补一个逐笔参数缓冲绑定。
+                    //   片元读逐图元属性时，对应输入变量加 PerPrimitiveEXT 并升 SPIR-V 1.4。
+                    DirectStage meshStage = program.StageOf("ms");
+                    if (meshStage != null)
+                    {
+                        byte[] emuTask = null, emuMesh = null;
+                        for (int t = 0; t < translated.Count; t++)
+                        {
+                            var (stage, shader, accessor) = translated[t];
+                            if (!(stage.IsTask || stage.IsMesh)) continue;
+                            if (stage.Mesh.Size > profile.Caps.MaximumComputeSharedMemorySize)
+                                throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                                    stage.Stage + ": stage memory " + stage.Mesh.Size + " exceeds device compute shared memory limit " + profile.Caps.MaximumComputeSharedMemorySize);
+                            if (profile.Caps.S2AMaximumComputeWorkGroupInvocations > 0 && stage.Mesh.Threads > profile.Caps.S2AMaximumComputeWorkGroupInvocations)
+                                throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                                    stage.Stage + ": thread count " + stage.Mesh.Threads + " exceeds device compute workgroup invocations " + profile.Caps.S2AMaximumComputeWorkGroupInvocations);
+                            bool depthMode = program.Graphics?.State.DepthMode == true;
+                            SetBindingPair ex = allocator.MeshExchange(stage.Stage);
+                            byte[] emu = DirectMeshStage.WrapEmu(shader.BinaryCode, stage, ex.SetIndex, ex.Binding, depthMode);
+                            if (stage.IsTask) emuTask = emu; else emuMesh = emu;
+                            SetBindingPair mp = allocator.MeshParams(stage.Stage);
+                            byte[] wrapped = DirectMeshStage.Wrap(shader.BinaryCode, stage, mp.SetIndex, mp.Binding, depthMode);
+                            translated[t] = (stage, new ShaderProgram(shader.Info, shader.Language, wrapped), accessor);
+                        }
+                        SetBindingPair vsEx = allocator.MeshExchange("vs");
+                        byte[] emuVs = DirectMeshStage.BuildVertex(meshStage.Mesh, vsEx.SetIndex, vsEx.Binding);
+                        DirectStage taskStage = program.StageOf("ts");
+                        if (taskStage != null && emuTask == null) throw new DirectCompileException("SPIRV_INVALID", "task stage was not translated for compute emulation");
+                        meshEmu = new MeshEmuPart
+                        {
+                            Vs = emuVs, Task = emuTask, Mesh = emuMesh,
+                            PayloadWords = (meshStage.Mesh.Payload + 3) / 4,
+                            MaxVertices = meshStage.Mesh.MaxV,
+                            MaxPrimitives = meshStage.Mesh.MaxP,
+                            RecordWords = DirectMeshStage.RecordWords(meshStage.Mesh),
+                            SharedBytes = Math.Max(meshStage.Mesh.Size, taskStage?.Mesh.Size ?? 0),
+                            HasTask = taskStage != null && meshStage.Mesh.Task,
+                            PrimitiveAttributes = meshStage.Mesh.Primitive.Count > 0,
+                        };
+                        if (meshStage.Mesh.Primitive.Count > 0)
+                        {
+                            int[] locs = meshStage.Mesh.Primitive.Select(c => c.N.Value).Distinct().ToArray();
+                            for (int t = 0; t < translated.Count; t++)
+                            {
+                                var (stage, shader, accessor) = translated[t];
+                                if (stage.Stage != "fs") continue;
+                                byte[] patched = DirectMeshStage.DecoratePerPrimitive(shader.BinaryCode, locs);
+                                translated[t] = (stage, new ShaderProgram(shader.Info, shader.Language, patched), accessor);
+                            }
+                        }
                     }
                     if (linkMapDiag)
                     {
@@ -338,8 +413,9 @@ namespace S2A.DirectCompiler
             ResolvePoolSlots(translated, allocator);
             ResolveStorageSlots(translated, allocator);
 
-            bool v2 = allocator.Bindings.Any(b => b.SamplerSlot >= 0 || b.ConstSampler >= 0 || b.Pool != null);   // 新字段（samp_slot / constSampler / pool）都按 v2 写：v1 宿主不认就整份拒
-            byte[] content = WriteContent(program, profile, translated, allocator, queries, v2, layerSelect, vertexCompute);
+            bool v2 = allocator.Bindings.Any(b => b.SamplerSlot >= 0 || b.ConstSampler >= 0 || b.Pool != null) ||
+                      program.Stages.Any(s => s.IsTask || s.IsMesh);   // 任务 / 网格的阶段名 ts / ms 只有 v2 宿主认识
+            byte[] content = WriteContent(program, profile, translated, allocator, queries, v2, layerSelect, vertexCompute, meshEmu);
             string contentHash = "sha256-" + Convert.ToHexStringLower(Sha256.HashData(content));
             return WriteEnvelope(session, generation, requestId, content, contentHash, v2, linkMapVs, linkMapFs);
         }
@@ -384,7 +460,8 @@ namespace S2A.DirectCompiler
             Buffer.BlockCopy(spv, 0, words, 0, spv.Length);
             if (words[0] != 0x07230203)
                 throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": bad magic");
-            if (words[1] != 0x00010300)
+            if (words[1] != 0x00010300 &&
+                !(words[1] == 0x00010400 && HasCapability(words, 5283)))
                 throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": target is not SPIR-V 1.3");
             ValidateDescriptorIndexing(stage.Stage, words, profile);
             bool entry = false;
@@ -497,6 +574,18 @@ namespace S2A.DirectCompiler
                 throw new DirectCompileException("SPIRV_INVALID",
                     stage + ": descriptor indexing declaration is incomplete (ext=" + ext +
                     " shaderNonUniform=" + shaderNonUniform + " sampled=" + sampled + " storage=" + storage + ")");
+        }
+
+        private static bool HasCapability(uint[] words, uint cap)
+        {
+            for (int i = 5; i < words.Length;)
+            {
+                int count = (int)(words[i] >> 16);
+                if (count == 0 || i + count > words.Length) return false;
+                if ((words[i] & 0xFFFF) == 17 && count >= 2 && words[i + 1] == cap) return true;
+                i += count;
+            }
+            return false;
         }
 
         private static bool SpirvLiteralIs(uint[] words, int start, int count, string want)
@@ -796,6 +885,8 @@ namespace S2A.DirectCompiler
                 "gs" => 0x410,
                 "tcs" => 0x210,
                 "tes" => 0x310,
+                "ts" => 0x670,   // NVN2 任务 / 网格驱动的存储缓冲表（nvn_mtl.m c0_ssbo_base: C0_SSBO_TS / C0_SSBO_MS）
+                "ms" => 0x770,
                 "cs" => 0x310,
                 _ => -1
             };
@@ -944,7 +1035,7 @@ namespace S2A.DirectCompiler
         private static byte[] WriteContent(DirectProgram program, DirectProfile profile,
             List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> translated,
             DirectAllocator allocator, List<DirectQuery> queries, bool v2,
-            (int location, int component)? layerSelect = null, VertexComputePart vertexCompute = null)
+            (int location, int component)? layerSelect = null, VertexComputePart vertexCompute = null, MeshEmuPart meshEmu = null)
         {
             using var stream = new MemoryStream();
             using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = false }))
@@ -1057,6 +1148,22 @@ namespace S2A.DirectCompiler
                 }
                 writer.WriteEndArray();
                 WriteBindings(writer, "bindings", allocator.Bindings);
+                if (meshEmu != null)
+                {
+                    writer.WriteStartObject("meshEmu");
+                    writer.WriteBase64String("vs", meshEmu.Vs);
+                    if (meshEmu.Task != null) writer.WriteBase64String("task", meshEmu.Task);
+                    writer.WriteBase64String("mesh", meshEmu.Mesh);
+                    writer.WriteNumber("payloadWords", meshEmu.PayloadWords);
+                    writer.WriteNumber("maxVertices", meshEmu.MaxVertices);
+                    writer.WriteNumber("maxPrimitives", meshEmu.MaxPrimitives);
+                    writer.WriteNumber("recordWords", meshEmu.RecordWords);
+                    writer.WriteNumber("sharedBytes", meshEmu.SharedBytes);
+                    writer.WriteBoolean("hasTask", meshEmu.HasTask);
+                    writer.WriteBoolean("primitiveAttributes", meshEmu.PrimitiveAttributes);
+                    WriteBindings(writer, "bindings", allocator.EmuBindings);
+                    writer.WriteEndObject();
+                }
                 if (vertexCompute != null)
                 {
                     // 顶点存储拆分：回放在这笔绘制之前按顶点范围派发这一份计算版（写存储的那部分），再用去写版顶点（stages 里的 vs）照常画。

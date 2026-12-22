@@ -506,6 +506,16 @@ int s2a_source_identity(const uint8_t key[8], uint8_t sha[32], uint32_t *code_by
     return rc;
 }
 
+int s2a_source_ctl_stage(const uint8_t key[8]) {
+    if (!key) return -1;
+    int stage = -1;
+    pthread_mutex_lock(&g_mu);
+    const struct entry *e = find_key_locked(key);
+    if (e && e->control && e->control_bytes >= 0x57 && nvn2_ctl(e->control)) stage = e->control[0x56];
+    pthread_mutex_unlock(&g_mu);
+    return stage;
+}
+
 int s2a_source_stamp_read(const uint8_t keys[][8], unsigned count, struct s2a_source_stamp *out, uint64_t *epoch) {
     if (!keys || !out || !epoch || !count || count > 6) return -1;
     unsigned i = 0;

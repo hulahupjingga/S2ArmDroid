@@ -96,6 +96,14 @@ static __attribute__((noinline)) void state_bind_program(struct rp_state *S, int
     if (bp->stages & 0x20) { if (S->cser != ser) ARGS_ALL(); S->cser = ser; }
     if (bp->stages & 0x1f) {
         int ch = 0;
+        // NVN2 任务 / 网格程序没有顶点阶段（网格阶段在 3 / 4 槽、无顶点）：不能沿用上一份程序的 VS / FS，
+        //   否则阶段掩码会混进顶点 / 旧片元，网格程序编译被拒或配上旧片元（同 iOS mesh_tasks_draw 只用本程序的 pr->sh[1] / [3] / [4]）。
+        if (prog_known && (prog_st & 0x18u) && !(prog_st & 1u)) {
+            for (int st = 0; st < 2; st++) if (!(prog_st >> st & 1)) {
+                if (S->bser[st]) ch = 1;
+                S->bser[st] = 0; S->skey_ok &= (uint8_t)~(1u << st);
+            }
+        }
         for (int st = 0; st < 5; st++) {
             if (!(bp->stages >> st & 1)) continue;   // 本次掩码没覆盖的阶段：保留原绑定（NVN 按阶段绑定）
             if (prog_known && !(prog_st >> st & 1)) {
