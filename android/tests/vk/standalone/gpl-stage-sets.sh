@@ -129,6 +129,14 @@ for d in android/tests/vkhost graphics/nvn/third_party/vulkan-headers/include gr
          graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do
     inc+=(-I "$repo/$d")
 done
+# 同一 shader 在独立组与原布局间切换：驱动桩直接核对链接用的模块、布局与回放描述符表。
+cc -D_DEFAULT_SOURCE -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_NVK_BACKEND_HOST_TEST=1 \
+    "${inc[@]}" "$repo/android/tests/vk_gpl_pair_test.c" "$repo/runtime/src/s2a_sha256.c" \
+    "$repo/android/native/nvn/nvn_vk_format.c" "$repo/android/native/nvn/nvn_vk_driver_cache.c" \
+    -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/pair"
+"$out/pair"
+
 src=("$repo/android/tests/vk/t_gpl_stage_sets.c")
 for f in android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c \
          android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c \

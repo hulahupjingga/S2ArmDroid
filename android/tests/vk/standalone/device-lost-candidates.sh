@@ -20,6 +20,12 @@ for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay gr
     inc+=(-I "$repo/$d")
 done
 backend="$repo/android/native/nvn"
+# 固定提交与入队的三种先后顺序，核对异步提交失败时被驱动接收的候选段。
+cc -D_DEFAULT_SOURCE -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_NVK_BACKEND_HOST_TEST=1 \
+    "${inc[@]}" "$repo/android/tests/vk_device_lost_async_test.c" "$repo/runtime/src/s2a_sha256.c" \
+    -Wl,--gc-sections -lpthread -lm -o "$out/async-candidates"
+"$out/async-candidates"
 src=()
 for f in android/tests/vk/t_device_lost_candidates.c graphics/nvn/replay/nvn_unimpl.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do
     src+=("$repo/$f")

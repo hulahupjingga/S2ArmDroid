@@ -57,7 +57,8 @@ static unsigned loss_rows(const struct nvn_gpu_cmd_s *c, uint64_t signal, struct
             row->stage = (uint8_t)st;
             row->lib = !!(p->lib_stages & (1u << st));   // 库件键 = 库阶段键；现编键 = 装载时调用方给的阶段键，摘要只在库件上算
             memcpy(row->key, row->lib ? sh->stage_key : sh->src_key, sizeof row->key);
-            memcpy(row->digest, sh->spirv_digest, sizeof row->digest);
+            const struct shader_modules *m = !p->gpl_stage_sets && sh->plain ? &sh->plain->modules : &sh->modules;
+            memcpy(row->digest, m->spirv_digest, sizeof row->digest);
         }
     }
     return n;
@@ -146,6 +147,15 @@ static void loss_driver_info(const struct s2a_vk_device *dev) {
     }
 }
 
+// 异步提交入队时 submitted 已置 1。前驱提交失败后，后继可能仍在录制队列中，也可能已被拒交。
+// 只把驱动已经接收的段列为 inflight，正在调用和返回 LOST 的段单列。这里持有 g_mu，不能等提交。
+static void loss_capture_queued(struct loss_snapshot *snap, const struct vk_segment *s) {
+    const int st = atomic_load_explicit(&s->asub, memory_order_acquire);
+    if (st == ASUB_NONE || st == ASUB_OK) loss_capture(snap, s, LOSS_INFLIGHT);
+    else if (st == ASUB_CALLING || (st == ASUB_FAIL && s->asub_vr == VK_ERROR_DEVICE_LOST))
+        loss_capture(snap, s, LOSS_SUBMIT_UNCERTAIN);
+}
+
 // 提交线程在调用 Vulkan 之前发布 submitting，与入队在 g_mu 下交接。读到该指针时，
 // 提交可能还没返回，也可能未入队：票据状态报未定。等待栅栏的线程不需要等待队列调用返回。
 // 栅栏等待失败时把该段标出。提交回 LOST 时该次尝试可能已在途，单独列出。
@@ -163,10 +173,10 @@ static void device_loss_report(struct nvn_gpu_vk *vk, const struct vk_segment *t
     loss_capture(&snap, trigger, role);
     const struct vk_segment *submitting = atomic_load(&vk->submitting);
     if (submitting && submitting != trigger) loss_capture(&snap, submitting, LOSS_SUBMIT_UNCERTAIN);
-    if (vk->active_segment && vk->active_segment != trigger)
-        loss_capture(&snap, vk->active_segment, LOSS_INFLIGHT);
+    if (vk->active_segment && vk->active_segment != trigger && vk->active_segment != submitting)
+        loss_capture_queued(&snap, vk->active_segment);
     for (const struct vk_segment *s = vk->qhead; s; s = s->next)
-        if (s->submitted) loss_capture(&snap, s, LOSS_INFLIGHT);
+        if (s->submitted && s != submitting && s != trigger) loss_capture_queued(&snap, s);
     for (unsigned k = 1; k <= LOSS_RECENT_SEGMENTS; k++) {   // 最近退役的几段，新的在前
         const struct loss_recent *r = &vk->loss_recent[(vk->loss_recent_next - k) % LOSS_RECENT_SEGMENTS];
         if (k > vk->loss_recent_next || !r->n) continue;
