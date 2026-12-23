@@ -385,7 +385,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, Vk
     VkResult r;
     if (!extra) {
         r = plc_real_get(device, cache, size, data);
-        if (data && r == VK_SUCCESS) __atomic_store_n(&g_plc_rec.last_data, *size, __ATOMIC_RELAXED);   // C89：局中补写在建管线的线程里取数据，两个线程同时建管线时这里会并发
+        if (data && r == VK_SUCCESS) __atomic_store_n(&g_plc_rec.last_data, *size, __ATOMIC_RELAXED);
         return r;
     }
     size_t rs = 0;   // 真数据大小
@@ -10282,11 +10282,11 @@ static void c88_pipe_cache(const char *sdir) {
 
 // ---- C89：驱动管线缓存的局中补写（#868）----
 // 契约（backend_vulkan.c「局中补写」一节）：给了缓存目录，建管线累计「新增 ≥ N 条」，且头一次距会话开始 ≥ F、之后距上一次保存 ≥ E 时，
-// 后端取一份驱动缓存数据交给后台线程落盘（沿用 nvk_driver_cache_write：临时文件 + fsync + 原子替换），被系统杀掉的局也给下一局留下缓存。
+// 后端派后台线程取一份驱动缓存数据并落盘（沿用 nvk_driver_cache_write：临时文件 + fsync + 原子替换），被系统杀掉的局也给下一局留下缓存。
 // 缺省 N=64 条 / F=10 秒 / E=30 秒；宿主用例用调试开关 nvk_plc_new / nvk_plc_first_ms / nvk_plc_every_ms 改成 3 条 / 0 / 0。
 // 驱动缓存数据的大小由用例定（见 g_plc_extra 一段）：lavapipe 的数据恒为文件头，不随管线变，看不出「变没变」。下面「数据 X 字节」= lavapipe 真数据 + 用例补的填充。
 // 期望（手算，不取自被测实现；C88 那组 3 条管线 = 2 图形 + 1 计算，阈值 3 条时第 3 条建完的那一刻触发）：
-//  ① 空目录、数据 S1：建完 3 条（不 close）→ 交给后台写 1 次（统计 pipe_cache_saves +1，建完即可见）；后台写成功 1 次后，目录里恰好 1 个合规文件、
+//  ① 空目录、数据 S1：建完 3 条（不 close）→ 派发后台写者 1 次（取数后决定写时 pipe_cache_saves +1）；后台写成功 1 次后，目录里恰好 1 个合规文件、
 //     没有临时文件，大小 = 文件头 48 字节 + S1；close 不重写（inode、修改时间都不变：数据大小与上次保存一致就不写）；下一局读回 S1 字节、rejected = 0；
 //  ② 负对照（各只改一处、其余同①）：条数没到（阈值 4）/ 头一次的等待没到（1000000 ms）/ 开关 nvk_pipe_cache=0 / 不给目录 → 不触发，close 前目录里没有文件；
 //     头一次的等待 1500 ms 的对照：开会话后立刻建够 3 条 → 不触发；光是时间到了也不触发；到点之后再建管线 → 触发、写成；
@@ -10343,6 +10343,17 @@ static int c89_open(const char *dir, int nnew, int first_ms, int every_ms) {
     g_desc.cache_dir = NULL;
     g_plc_thr_new = g_plc_thr_first_ms = g_plc_thr_every_ms = -1;
     return ok;
+}
+
+// 建完只保证已派发。先等写者空闲再读结果，覆盖还没开始取数和按大小跳过（不计 saves）的窗口。
+static struct c89_st c89_idle_stats(void) {
+    struct nvk_driver_cache_status st;
+    for (int i = 0; i < 2500; i++) {
+        if (!nvn_gpu_vk_pipe_cache_status(&st, 0) || !st.saving) return c89_stats();
+        c89_sleep_ms(2);
+    }
+    CHECK(0, "C89 后台取数 / 写盘未收尾");
+    return c89_stats();
 }
 
 // 等后台写收尾（成功或失败都算）：比基线多 want 次，最多等 timeout_ms。
@@ -10790,7 +10801,7 @@ static void cache_partial_midrun_skip(const char *sdir) {
     atomic_store(&g_plc_size_queries, 0);
     atomic_store(&g_plc_data_gets, 0);
     c89_more_pipes(sdir, 4);
-    c89_sleep_ms(50);
+    (void)c89_idle_stats();
     unsigned queries = atomic_load(&g_plc_size_queries), gets = atomic_load(&g_plc_data_gets);
     CHECK(queries >= 1, "partial skip: midrun must still be triggered (size queries %u)", queries);
     CHECK(gets == 0, "partial skip: unchanged required size must not fetch data (data gets %u)", gets);
@@ -11080,10 +11091,12 @@ static void c89_midrun_save(const char *sdir) {
     CHECK(c89_open(d1, 3, 0, 0), "C89 ① open");
     struct c89_st b1 = c89_stats();
     c88_make_pipes(sdir);
-    struct c89_st s1 = c89_stats();
-    size_t mid1 = g_plc_rec.last_data;
-    CHECK(s1.saves == b1.saves + 1, "C89 ① 建完 3 条应触发 1 次局中保存 → 触发 %llu 次", (unsigned long long)(s1.saves - b1.saves));
-    struct c89_st w1 = c89_wait_done(&b1, 1, 5000);
+    struct nvk_driver_cache_status dispatched;
+    CHECK(nvn_gpu_vk_pipe_cache_status(&dispatched, 0) && (dispatched.saving || dispatched.committed == 3),
+          "C89 ① 建完 3 条时应已派发或已保存");
+    struct c89_st w1 = c89_idle_stats();
+    size_t mid1 = __atomic_load_n(&g_plc_rec.last_data, __ATOMIC_RELAXED);
+    CHECK(w1.saves == b1.saves + 1, "C89 ① 建完 3 条应触发 1 次局中保存 → 触发 %llu 次", (unsigned long long)(w1.saves - b1.saves));
     CHECK(w1.ok == b1.ok + 1 && w1.failed == b1.failed, "C89 ① 后台写应成功 1 次 → 成功 +%llu、失败 +%llu", (unsigned long long)(w1.ok - b1.ok), (unsigned long long)(w1.failed - b1.failed));
     struct c89_dir a1 = c89_scan(d1);
     CHECK(a1.nreg == 1 && c88_name_ok(a1.name) && a1.nother == 0, "C89 ① 局中写完（还没 close）目录里应恰好 1 个合规文件、没有临时文件 → 文件 %d、其它 %d、名字 %s", a1.nreg, a1.nother, a1.name);
@@ -11110,7 +11123,7 @@ static void c89_midrun_save(const char *sdir) {
         if (!op) continue;
         struct c89_st nb = c89_stats();
         c88_make_pipes(sdir);
-        struct c89_st ns = c89_stats();
+        struct c89_st ns = c89_idle_stats();
         CHECK(ns.saves == nb.saves && ns.same == nb.same, "C89 ② %s：不应触发 → 触发 %llu 次、「没变」%llu 次", neg[k].what, (unsigned long long)(ns.saves - nb.saves), (unsigned long long)(ns.same - nb.same));
         struct c89_dir an = c89_scan(dn);
         CHECK(an.nreg == 0 && an.nother == 0, "C89 ② %s：close 前目录里不应有文件 → 文件 %d、其它 %d", neg[k].what, an.nreg, an.nother);
@@ -11129,7 +11142,7 @@ static void c89_midrun_save(const char *sdir) {
             struct c89_st bt = c89_stats();
             c88_make_pipes(sdir);
             double tc = c89_now_ms();
-            struct c89_st st = c89_stats();
+            struct c89_st st = c89_idle_stats();
             if (tc - ta < 1400) CHECK(st.saves == bt.saves && st.same == bt.same, "C89 ②t 开会话 %.0f ms 时已建够 3 条、等待 1500 ms 还没到：不应触发 → 触发 %llu 次、「没变」%llu 次", tc - ta, (unsigned long long)(st.saves - bt.saves), (unsigned long long)(st.same - bt.same));
             else printf("C89 ②t 本机太慢（开会话到建完 3 条用了 %.0f ms），「没到点不触发」这半条跳过\n", tc - ta);
             while (c89_now_ms() - tb < 1600) c89_sleep_ms(20);   // 从 open 返回算起也已过 1.5 s：后端那边一定到点了
@@ -11147,10 +11160,10 @@ static void c89_midrun_save(const char *sdir) {
     CHECK(c89_open(d1, 3, 0, 0), "C89 ③ open");
     struct c89_st b3 = c89_stats();
     c88_make_pipes(sdir);
-    struct c89_st s3 = c89_stats();
+    struct c89_st s3 = c89_idle_stats();
     CHECK(s3.saves == b3.saves && s3.same == b3.same + 1, "C89 ③ 数据与上次一致：应触发检查 1 次但不写 → 写 +%llu 次、「没变」+%llu 次（期望 0 / 1）", (unsigned long long)(s3.saves - b3.saves), (unsigned long long)(s3.same - b3.same));
     c89_more_pipes(sdir, 3);   // 检查过一次（没变）之后基线就推进了：要再多 3 条才再查一次，不是每建一条就查（每次查都是一回取数据的调用）
-    struct c89_st s3c = c89_stats();
+    struct c89_st s3c = c89_idle_stats();
     CHECK(s3c.saves == b3.saves && s3c.same == b3.same + 2, "C89 ③ 检查过之后再建 3 条：应再检查 1 次（共 2 次）而不是每条都查 → 写 +%llu 次、「没变」+%llu 次（期望 0 / 2）", (unsigned long long)(s3c.saves - b3.saves), (unsigned long long)(s3c.same - b3.same));
     CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C89 ③ close：%d %s", e.rc.code, e.why);
     struct c89_dir a3 = c89_scan(d1);
@@ -11177,20 +11190,20 @@ static void c89_midrun_save(const char *sdir) {
     CHECK(w4.saves == b4.saves + 1 && w4.ok == b4.ok + 1, "C89 ④ 头一次应写成 1 次 → 触发 +%llu、成功 +%llu", (unsigned long long)(w4.saves - b4.saves), (unsigned long long)(w4.ok - b4.ok));
     g_plc_extra = C89_X2;   // 驱动数据变大了：只剩「间隔没到」一个理由不写
     c89_more_pipes(sdir, 3);
-    struct c89_st s4 = c89_stats();
+    struct c89_st s4 = c89_idle_stats();
     CHECK(s4.saves == w4.saves && s4.same == w4.same, "C89 ④ 再建 3 条新管线、数据也变大了，但距上次保存的间隔没到 → 不应再触发（多触发 %llu 次、「没变」+%llu）", (unsigned long long)(s4.saves - w4.saves), (unsigned long long)(s4.same - w4.same));
     CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C89 ④ 间隔没到 close：%d %s", e.rc.code, e.why);
     g_plc_extra = C89_X1;
     CHECK(c89_open(d4b, 3, 0, 0), "C89 ④ 间隔 0 open");
     struct c89_st b4b = c89_stats();
     c88_make_pipes(sdir);
-    struct c89_st w4b = c89_wait_done(&b4b, 1, 5000);
+    struct c89_st w4b = c89_idle_stats();
+    CHECK(w4b.ok == b4b.ok + 1, "C89 ④ 间隔 0：第一次保存应成功");
     struct c89_dir a4 = c89_scan(d4b);
     g_plc_extra = C89_X2;
     c89_more_pipes(sdir, 3);
-    struct c89_st s4b = c89_stats();
-    CHECK(s4b.saves == w4b.saves + 1, "C89 ④ 间隔 0：再建 3 条新管线应再触发 1 次 → +%llu 次", (unsigned long long)(s4b.saves - w4b.saves));
-    struct c89_st x4b = c89_wait_done(&w4b, 1, 5000);
+    struct c89_st x4b = c89_idle_stats();
+    CHECK(x4b.saves == w4b.saves + 1, "C89 ④ 间隔 0：再建 3 条新管线应再触发 1 次 → +%llu 次", (unsigned long long)(x4b.saves - w4b.saves));
     struct c89_dir a4b = c89_scan(d4b);
     CHECK(x4b.ok == w4b.ok + 1 && a4b.nreg == 1 && a4b.size > a4.size, "C89 ④ 第二次保存应成功且文件变大 → 成功 +%llu、%ld → %ld 字节", (unsigned long long)(x4b.ok - w4b.ok), a4.size, a4b.size);
     CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "C89 ④ 间隔 0 close：%d %s", e.rc.code, e.why);
@@ -11256,6 +11269,7 @@ static void c89_midrun_save(const char *sdir) {
     CHECK(b6.loaded == (uint64_t)(a6.size - C89_HDR) && b6.rejected == 0, "C89 ⑥ 开局应读到旧文件 %ld 字节、rejected=0 → %llu / %llu", a6.size - C89_HDR, (unsigned long long)b6.loaded, (unsigned long long)b6.rejected);
     c88_make_pipes(sdir);   // blue + compute 是新的：数据变大，第 3 条建完触发，后台写卡在管道上
     struct c89_st s6 = c89_stats();
+    for (int i = 0; i < 2500 && s6.saves == b6.saves; i++) { c89_sleep_ms(2); s6 = c89_stats(); }
     CHECK(s6.saves == b6.saves + 1, "C89 ⑥ 新管线让数据变大：应触发 1 次后台写 → +%llu", (unsigned long long)(s6.saves - b6.saves));
     c89_sleep_ms(100);
     struct c89_st m6 = c89_stats();
@@ -11375,12 +11389,7 @@ static void c89_midrun_save(const char *sdir) {
         int cr = pthread_create(&th[0], NULL, c89_thr_main, &ta) == 0 && pthread_create(&th[1], NULL, c89_thr_main, &tb) == 0;
         CHECK(cr, "C89 ⑩ 起不了线程");
         if (cr) { pthread_join(th[0], NULL); pthread_join(th[1], NULL); }
-        struct c89_st e10 = c89_wait_done(&b10, 1, 5000);
-        for (int i = 0; i < 2500; i++) {   // 等在飞的写收尾：成功 + 失败 = 触发
-            struct c89_st z = c89_stats();
-            if (z.ok + z.failed - (b10.ok + b10.failed) >= z.saves - b10.saves) { e10 = z; break; }
-            c89_sleep_ms(2);
-        }
+        struct c89_st e10 = c89_idle_stats();
         CHECK(e10.made - b10.made == 84, "C89 ⑩ 两个线程应经缓存建出 84 条管线 → %llu 条", (unsigned long long)(e10.made - b10.made));
         // 触发次数只断言 ≥ 1：后台写在飞时新的触发直接跳过、不排队（plc_save_midrun_impl），次数取决于写盘耗时与两线程建管线的快慢，
         //   慢的 CI 机上只有 1–2 次（main 与 #1561 / #1559 都偶发红过 ≥ 3）。≥ 1 是确定的：阈值每 2 条、首次不等时间，第 2 条建好就开写，

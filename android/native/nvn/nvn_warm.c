@@ -281,7 +281,7 @@ int nvn_gpu_vk_pipe_cache_kick(void) __attribute__((weak));
 //   不数预热线程建的：冷局图形预热整局一直在建（vivo pb_C2：640 条贯穿 180 秒），数总数就永远等不到「安静」——第一版这样写，真机一次没叫过。
 //   不要求「这批安静」：首遇一批前后拖十几秒、后面还零星跟着（vivo pb_C4：计算 2→32 条 18:56:45→59，图形绘制路径 64 条到 59.9，
 //   08.4 被强杀），等安静就落空——第二版这样写，那一批一份没写进去。所以只按 5 秒节流：一批进行中每 5 秒写一份，最后一份距批尾不超过 5 秒。
-//   写出取数据走驱动自带同步（后端局中补写本来就在游戏线程上取），不怕和提交线程建管线并发；绘制路径新建一局约百条，写出次数有界。
+//   取数据与写盘都在后台写盘线程上，不怕和提交线程建管线并发；绘制路径新建一局约百条，写出次数有界。
 //   叫的时候后端把本局所有没写出的（含预热建的）一并写出。基线跟本协调线程叫过的那次走。
 #define WARM_PLC_DRAW_MIN 4
 #ifndef WARM_PLC_QUIET_MS
@@ -301,7 +301,7 @@ static void warm_tick_plc(int64_t now, struct warm_save_clock *sv) {
     sv->plc_kick = now;
     const int kicked = nvn_gpu_vk_pipe_cache_kick();
     if (kicked)
-        warm_log("nvk warm 驱动管线缓存成批提前写出：绘制路径新建 %llu 条（上次叫时 %llu 条），本局经缓存建出 %llu 条（上次写出时 %llu 条），不等下一条新管线",
+        warm_log("nvk warm 驱动管线缓存已派发成批提前写出：绘制路径新建 %llu 条（上次叫时 %llu 条），本局经缓存建出 %llu 条（上次写出时 %llu 条），不等下一条新管线",
                  (unsigned long long)draws, (unsigned long long)sv->plc.saved,
                  (unsigned long long)st.created, (unsigned long long)st.committed);
     if (kicked || st.committed >= st.created) warm_burst_saved(&sv->plc, draws);   // 后端已全写出也算：不每 5 秒空叫

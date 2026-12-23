@@ -1397,7 +1397,7 @@ static uint64_t g_plc_rejected;              // 本会话里旧文件读不出 /
 static uint64_t g_plc_made;                  // 本会话经缓存建出的管线条数（含后端辅助管线）
 // ---- 局中补写的状态。触发：g_plc_made 比上次保存时多 ≥ N 条（nvk_plc_new，缺省 64），且头一次距开会话 ≥ F 毫秒（nvk_plc_first_ms，10000）、
 // 之后距上次保存 ≥ E 毫秒（nvk_plc_every_ms，30000）；取到的数据大小与上次保存（或开局读入）的一致就不写。
-// 局中仍由触发者取第一份数据。写盘中新增的代际由同一个后台线程补写，直到确认最新快照。
+// 局中只派发写者，取数时才记节流起点。取数 / 写盘期间新增的代际只在 Stop 请求时追写。
 static uint64_t g_plc_t_open;                // 开会话的时刻（单调时钟 ns）
 static uint64_t g_plc_t_saved;               // 上一次局中保存（含「取了数据发现没变」）的时刻；0 = 本局还没有过。原子读写
 static uint64_t g_plc_made_saved;            // 那一次的 g_plc_made。原子读写
@@ -1442,7 +1442,7 @@ static uint64_t g_plcw_ok, g_plcw_fail, g_plcw_same;   // （与 g_plcw_started 
 //     两处都没走到就留到下一次；段号全被占满时本局新管线不落盘，合并照样做、腾出段号。
 //   · 缓存身份（预热完成标记认的摘要，status.saved_digest）：只有基础文件时 = 基础文件负载的摘要，与改前同一口径（升级后旧标记照认）；
 //     有段时 = 基础 + 各段（段号、字节数、是否部分、负载摘要）按段号串起来的摘要。字节数 = 各文件负载之和。
-// 设备没有缓存控制扩展、或开关关掉：走改前的整份路径（下面 plcw_* 那一套），一行不变。
+// 设备没有缓存控制扩展、或开关关掉：走整份路径（下面 plcw_* 那一套）。
 #define PLC_SEG_MAX 64u
 #define PLC_SEG_ROTATE (8u << 20)
 #define PLC_COMPACT_MIN (16u << 20)
@@ -4482,7 +4482,7 @@ struct plcw_job {
     uint64_t epoch, made;
     void *data;
     size_t size, required;
-    int partial;
+    int partial, midrun;
     char dir[sizeof g_plc_dir];
     uint8_t uuid[VK_UUID_SIZE];
     double get_ms;
@@ -4509,7 +4509,7 @@ static int plc_capture_locked(struct plcw_job *job, int midrun) {
     }
     if (midrun && size == g_plc_size_saved && !g_plc_partial_saved && !g_plcw_failed) return 0;
     // 已存的是部分快照：驱动报的完整大小没变 = 没有新数据，同样跳过。不跳的话，超过上限的缓存在热局（管线多数命中缓存、
-    //   大小不涨）里每次局中触发都要在建管线的线程上拷满上限字节、再在后台整份算摘要，才发现和盘上一样
+    //   大小不涨）里每次局中触发都要拷满上限字节、再整份算摘要，才发现和盘上一样
     if (midrun && g_plc_partial_saved && g_plc_required_saved && size == g_plc_required_saved && !g_plcw_failed) return 0;
     size_t cap = NVK_DRIVER_CACHE_LIMIT();   // 本机上限（按内存，见 nvn_vk_driver_cache.h）
     if (size < cap) {
@@ -4570,29 +4570,37 @@ void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
                                    const uint8_t previous[32], const uint8_t digest[32], int continued)
                                    __attribute__((weak));
 
+// 持 g_plc_mu。没有 Stop 就交还写权，局中不追写。先与到期 Stop 的无锁置位交接，再读它要刷的代际。
+static int plcw_more_locked(const struct plcw_job *job) {
+    int expected = PLCW_BUSY;
+    if (__atomic_compare_exchange_n(&g_plcw_busy, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    if (plcw_live_locked(job) && !g_plcw_failed &&
+        g_plc_committed < __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE)) return 1;
+    __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static void *plcw_main(void *arg) {
     struct plcw_job *job = arg;
-    int counted = job->data != NULL;   // 局中已取的数据在派发时计入 saves
-    for (;;) {
-        pthread_mutex_lock(&g_plc_mu);
-        if (!job->data) __atomic_fetch_and(&g_plcw_busy, ~PLCW_FLUSH, __ATOMIC_ACQ_REL);
-        if (!job->data && (!plcw_live_locked(job) || plc_capture_locked(job, 0) != 1)) {
-            if (plcw_live_locked(job)) g_plcw_failed = 1;
-            __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&g_plc_mu);
-            break;
+    pthread_mutex_lock(&g_plc_mu);
+    do {
+        if (!plcw_live_locked(job)) continue;
+        // Stop 可能早于第一次取数，也可能在查大小或锁外写盘时到达。升格后每轮都要核实内容。
+        if (__atomic_fetch_and(&g_plcw_busy, ~PLCW_FLUSH, __ATOMIC_ACQ_REL) & PLCW_FLUSH) job->midrun = 0;
+        const uint64_t start = now_ns();
+        const int captured = plc_capture_locked(job, job->midrun);
+        __atomic_fetch_add(&g_plcw_get_ns, now_ns() - start, __ATOMIC_RELAXED);
+        if (captured != 1) {
+            if (captured == 0) __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
+            else if (plcw_live_locked(job)) g_plcw_failed = 1;
+            continue;
         }
-        uint8_t previous[32] = {0};
-        size_t previous_size = 0;
-        uint64_t previous_generation = 0;
-        int previous_partial = 0, compare = 0;
-        if (plcw_live_locked(job)) {
-            memcpy(previous, g_plc_digest_saved, sizeof previous);
-            previous_size = g_plc_size_saved;
-            previous_partial = g_plc_partial_saved;
-            previous_generation = g_plc_committed;
-            compare = !g_plcw_failed;
-        }
+        uint8_t previous[32];
+        memcpy(previous, g_plc_digest_saved, sizeof previous);
+        const size_t previous_size = g_plc_size_saved;
+        const int previous_partial = g_plc_partial_saved;
+        const uint64_t previous_generation = g_plc_committed;
+        const int compare = !g_plcw_failed;
         pthread_mutex_unlock(&g_plc_mu);
 
         uint8_t digest[32];
@@ -4604,7 +4612,7 @@ static void *plcw_main(void *arg) {
         if (same) {
             __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
         } else {
-            if (!counted) __atomic_fetch_add(&g_plcw_started, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_plcw_started, 1, __ATOMIC_RELAXED);
             char why[96] = "";
             uint64_t started = now_ns();
             if (nvk_shader_driver_cache_saved && previous_complete && !job->partial &&
@@ -4628,7 +4636,6 @@ static void *plcw_main(void *arg) {
         }
         free(job->data);
         job->data = NULL;
-        counted = 0;
 
         pthread_mutex_lock(&g_plc_mu);
         const int live = plcw_live_locked(job);
@@ -4650,57 +4657,37 @@ static void *plcw_main(void *arg) {
             pthread_mutex_lock(&g_plc_mu);
         }
         if (!same) __atomic_fetch_add(written ? &g_plcw_ok : &g_plcw_fail, 1, __ATOMIC_RELAXED);
-        // 追写仅在 Stop 刷盘（PLCW_FLUSH）期间生效；局中沿用 nvk_plc_every_ms 节流，避免连续编译期写放大。
-        int more = 0;
-        if (!plcw_live_locked(job) || g_plcw_failed ||
-            g_plc_committed >= __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
-        } else {
-            int expected = PLCW_BUSY;
-            more = !__atomic_compare_exchange_n(&g_plcw_busy, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        }
-        pthread_mutex_unlock(&g_plc_mu);
-        if (!more) break;
-    }
+    } while (plcw_more_locked(job));
+    pthread_mutex_unlock(&g_plc_mu);
     free(job);
     return NULL;
 }
 
-// 调用方持 g_plc_mu，且当前没有写者。midrun 沿用原取数时机，Stop 只派发工作并等回执。
+// 持 g_plc_mu，且当前没有写者。先占写权再起线程，取数前再次触发也不会派出第二个写者。
 static int plcw_start_locked(int midrun) {
     struct plcw_job *job = calloc(1, sizeof *job);
     if (!job) return 0;
     job->epoch = g_plc_epoch;
+    job->midrun = midrun;
     memcpy(job->dir, g_plc_dir, sizeof job->dir);
     memcpy(job->uuid, g_plc_uuid, sizeof job->uuid);
     __atomic_store_n(&g_plcw_busy, PLCW_BUSY, __ATOMIC_RELEASE);
-    if (midrun) {
-        uint64_t started = now_ns();
-        int captured = plc_capture_locked(job, 1);
-        __atomic_fetch_add(&g_plcw_get_ns, now_ns() - started, __ATOMIC_RELAXED);
-        if (captured != 1) {
-            if (captured == 0) __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
-            free(job);
-            return 0;
-        }
-    }
     pthread_attr_t attr;
     int started = 0;
     if (pthread_attr_init(&attr) == 0) {
         pthread_t thread;
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&attr, 256 * 1024);
-        if (midrun) __atomic_fetch_add(&g_plcw_started, 1, __ATOMIC_RELAXED);
         started = pthread_create(&thread, &attr, plcw_main, job) == 0;
-        if (!started) {
-            if (midrun) __atomic_fetch_sub(&g_plcw_started, 1, __ATOMIC_RELAXED);
-        }
         pthread_attr_destroy(&attr);
     }
     if (!started) {
+        if (midrun) {
+            __atomic_store_n(&g_plc_made_saved, __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+            __atomic_store_n(&g_plc_t_saved, now_ns(), __ATOMIC_RELAXED);
+            plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：后台写盘线程启动失败，本轮暂跳过");
+        }
         __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
-        free(job->data);
         free(job);
     }
     return started;
@@ -5045,7 +5032,11 @@ static void plc_flush_until(uint64_t deadline, int retained) {
             pthread_mutex_unlock(&g_plc_mu);
         }
         if (now_ns() >= deadline) {
-            if (!dispatched && plcw_request_flush()) dispatched = 1;
+            if (!dispatched && !plcw_request_flush()) {
+                plc_pause();
+                continue;
+            }
+            if (!dispatched) dispatched = 1;
             break;
         }
         plc_pause();
@@ -18615,8 +18606,9 @@ void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     fn(user, "dset_idle", ds_idle);     // 空闲串里现有的组
     fn(user, "dset_sigmiss", ds_sigmiss);   // 这一笔的写法和表项里定下的不同、退回老路径的次数（稳态应为 0 或很少）
     fn(user, "dset_capped", ds_capped);     // 向驱动要组时已到总量上限、退回老路径的次数（稳态应为 0）
-    // 会话级读数（开会话起累计，不随 take 清零）：驱动管线缓存（#822）
+    // 进程累计，和慢帧行同口径：写者查大小、取数据的墙钟，不代表触发线程阻塞时间。
     fn(user, "pipe_cache_save_trigger_ns", __atomic_load_n(&g_plcw_get_ns, __ATOMIC_RELAXED));
+    // 会话级读数（开会话起累计，不随 take 清零）
     fn(user, "pipe_warm_created", __atomic_load_n(&g_warm_created, __ATOMIC_RELAXED));   // 预建出来的管线对象数
     fn(user, "pipe_warm_hits", __atomic_load_n(&g_warm_hits, __ATOMIC_RELAXED));         // 真实 draw 第一次拿到预建对象的次数
     fn(user, "pipe_cache_probe_hit", __atomic_load_n(&g_pipe_cache_probe_hit, __ATOMIC_RELAXED));
@@ -18639,10 +18631,10 @@ void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) {
     fn(user, "pipe_cache_rejected", g_plc_rejected);                                // 旧文件读不出 / 驱动不收、被丢掉的次数
     fn(user, "pipes_created", __atomic_load_n(&g_plc_made, __ATOMIC_RELAXED));      // 经缓存建出的管线条数（含后端辅助管线）
     // 局中补写（#868）；进程累计，不随会话清零（后台写可能跨过 close 才收尾）
-    fn(user, "pipe_cache_saves", __atomic_load_n(&g_plcw_started, __ATOMIC_RELAXED));         // 交给后台写盘的次数
+    fn(user, "pipe_cache_saves", __atomic_load_n(&g_plcw_started, __ATOMIC_RELAXED));         // 后台实际起写次数（不含大小捷径和摘要相同）
     fn(user, "pipe_cache_saves_ok", __atomic_load_n(&g_plcw_ok, __ATOMIC_RELAXED));           // 其中写成功的
     fn(user, "pipe_cache_saves_failed", __atomic_load_n(&g_plcw_fail, __ATOMIC_RELAXED));     // 其中写失败的（只记日志；收尾时会再试）
-    fn(user, "pipe_cache_saves_same", __atomic_load_n(&g_plcw_same, __ATOMIC_RELAXED));       // 触发了但数据大小与上次保存一致、没写的次数
+    fn(user, "pipe_cache_saves_same", __atomic_load_n(&g_plcw_same, __ATOMIC_RELAXED));       // 大小或摘要相同、无需再写的次数
     fn(user, "pipe_cache_delta", (uint64_t)plc_delta_on());                                   // 本会话走增量段（见「驱动管线缓存的增量段」）
     fn(user, "pipe_cache_seg_cur", g_seg_cur);                                                // 本局新管线写进的段号（0 = 不落盘）
     fn(user, "pipe_cache_seg_rotated", __atomic_load_n(&g_seg_rotated, __ATOMIC_RELAXED));    // 段满换新段的次数（进程累计）
