@@ -1,0 +1,153 @@
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+index 16f71b1c8000159d22ef3315b1fed613ef3e0b7e..9f269c072191f795a8b0a8666d2c05e1cbe27bc2 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -42,6 +42,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             Add(Instruction.AtomicOr,                 GenerateAtomicOr);
+             Add(Instruction.AtomicSwap,               GenerateAtomicSwap);
+             Add(Instruction.AtomicXor,                GenerateAtomicXor);
++            Add(Instruction.SubgroupReduce,           GenerateSubgroupReduce);
+             Add(Instruction.Ballot,                   GenerateBallot);
+             Add(Instruction.Barrier,                  GenerateBarrier);
+             Add(Instruction.SubgroupBarrier,          GenerateSubgroupBarrier);
+@@ -246,6 +247,28 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+             return GenerateAtomicMemoryBinary(context, operation, context.Delegates.AtomicXor);
+         }
+
++        private static OperationResult GenerateSubgroupReduce(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction u32 = context.TypeU32();
++            SpvInstruction scope = context.Constant(u32, Scope.Subgroup);
++            SpvInstruction value = context.Get(AggregateType.U32, operation.GetSource(0));
++            const GroupOperation reduce = GroupOperation.Reduce;
++
++            SpvInstruction result = (Instruction)operation.Index switch
++            {
++                Instruction.BitwiseAnd => context.GroupNonUniformBitwiseAnd(u32, scope, reduce, value),
++                Instruction.BitwiseOr => context.GroupNonUniformBitwiseOr(u32, scope, reduce, value),
++                Instruction.BitwiseExclusiveOr => context.GroupNonUniformBitwiseXor(u32, scope, reduce, value),
++                Instruction.Add => context.GroupNonUniformIAdd(u32, scope, reduce, value),
++                Instruction.Minimum => context.GroupNonUniformSMin(u32, scope, reduce, value),
++                Instruction.MinimumU32 => context.GroupNonUniformUMin(u32, scope, reduce, value),
++                Instruction.Maximum => context.GroupNonUniformSMax(u32, scope, reduce, value),
++                Instruction.MaximumU32 => context.GroupNonUniformUMax(u32, scope, reduce, value),
++                _ => throw new InvalidOperationException($"Invalid subgroup reduction {operation.Index}"),
++            };
++            return new OperationResult(AggregateType.U32, result);
++        }
++
+         private static OperationResult GenerateBallot(CodeGenContext context, AstOperation operation)
+         {
+             IAstNode source = operation.GetSource(0);
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
+index be986ef5f358dca5b4cce36616771bf8323ee09a..2b0b514eb33600a7a411fd7c9bfea3f47d7545be 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereTensor.cs
+@@ -39,7 +39,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             }
+
+             Operand src = AGpr(x.Ra);
+-            Operand active = AWarpActive(context);
++            int warps = AHostWarps(context);
++            if (warps > 1 && context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Spirv)
++            {
++                if (x.Rd != RegisterConsts.UniformZeroIndex)
++                {
++                    context.Copy(Register(x.Rd, RegisterType.Uniform), AWideRedux(context, src, op, signed, warps));
++                }
++
++                return;
++            }
++
++            Operand active = AWarpActive(context, warps);
+             Operand acc = null;
+
+             for (int lane = 0; lane < 32; lane++)
+@@ -74,7 +85,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             AmpereOp x = new(context.CurrOp);
+             bool u64 = x.Bit(73), any = x.Bit(79);
+             Operand lo = AGpr(x.Ra), hi = u64 ? AGpr(x.Ra + 1) : null;
+-            Operand active = AWarpActive(context);
++            Operand active = AWarpActive(context, AHostWarps(context));
+             Operand same = Const(0);
+
+             for (int lane = 0; lane < 32; lane++)
+@@ -158,9 +169,39 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             return context.Shuffle(value, context.BitwiseOr(warpBase, lane));
+         }
+
+-        private static Operand AWarpActive(EmitterContext context)
++        // Both wide paths assume a fixed runtime width of QueryHostSubgroupSize() with SPIR-V 1.3;
++        // pin it with requiredSubgroupSize for SPIR-V 1.6 or variable subgroup sizes.
++        // Reduce each guest warp independently without an indexed shuffle per lane. All invocations
++        // participate in each subgroup reduction. Lanes from other warps contribute the identity.
++        private static Operand AWideRedux(EmitterContext context, Operand src, int op, bool signed, int warps)
++        {
++            (Instruction operation, int identity) = op switch
++            {
++                0 => (Instruction.BitwiseAnd, -1),
++                1 => (Instruction.BitwiseOr, 0),
++                2 => (Instruction.BitwiseExclusiveOr, 0),
++                3 => (Instruction.Add, 0),
++                4 => signed ? (Instruction.Minimum, int.MaxValue) : (Instruction.MinimumU32, -1),
++                _ => signed ? (Instruction.Maximum, int.MinValue) : (Instruction.MaximumU32, 0),
++            };
++
++            Operand warp = context.ShiftRightU32(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(5));
++            Operand result = null;
++            for (int w = 0; w < warps; w++)
++            {
++                Operand here = context.ICompareEqual(warp, Const(w));
++                Operand value = context.ConditionalSelect(here, src, Const(identity));
++                Operand reduced = Local();
++                context.Add(new Operation(Instruction.SubgroupReduce, (int)operation, reduced, value));
++                result = result == null ? reduced : context.ConditionalSelect(here, reduced, result);
++            }
++
++            return result;
++        }
++
++        // Reuse the effective width from the opcode. The direct compiler records every width query.
++        private static Operand AWarpActive(EmitterContext context, int warps)
+         {
+-            int warps = AHostWarps(context);
+             Operand active = context.Ballot(Const(IrConsts.True), 0);
+
+             if (warps == 1)
+diff --git a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
+index cd47ad5c9e10a55f8e8f3b2c053d3ba1c9e22fd6..72887d93aa933db88da3406b68fa267ffcaa5d93 100644
+--- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
++++ b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/Instruction.cs
+@@ -133,6 +133,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+         ArrayLength,
+
+         AtomicAddF32,   // S2Arm: native float add on a 32-bit word (RED / ATOM .F32.ADD, IGpuAccessor.QueryHostSupportsFloatAtomicAdd)
++        SubgroupReduce,
+
+         Count,
+
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
+index 2819aeaa80419d73139b8a9477275c4af3f04008..57645a2dd389beedb707dfb284b81c8a090a35c9 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/AstOptimizer.cs
+@@ -108,7 +108,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+                 effects |= MutableRead;
+             }
+
+-            if (inst is Instruction.Ballot or Instruction.VoteAll or Instruction.VoteAllEqual or Instruction.VoteAny or
++            if (inst is Instruction.SubgroupReduce or Instruction.Ballot or Instruction.VoteAll or Instruction.VoteAllEqual or Instruction.VoteAny or
+                 Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor)
+             {
+                 effects |= LaneDependent;
+diff --git a/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs b/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
+index f4782b55f2d63e4baf395cfe48b0b4f28ca6e19b..bc50f64ef376464b20ca0a09d6545e84cd55389d 100644
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/InstructionInfo.cs
+@@ -40,6 +40,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
+             Add(Instruction.AtomicXor,                AggregateType.U32,    AggregateType.S32,     AggregateType.S32,     AggregateType.U32);
+             Add(Instruction.Absolute,                 AggregateType.Scalar, AggregateType.Scalar);
+             Add(Instruction.Add,                      AggregateType.Scalar, AggregateType.Scalar,  AggregateType.Scalar);
++            Add(Instruction.SubgroupReduce,           AggregateType.U32,    AggregateType.U32);
+             Add(Instruction.Ballot,                   AggregateType.U32,    AggregateType.Bool);
+             Add(Instruction.BitCount,                 AggregateType.S32,    AggregateType.S32);
+             Add(Instruction.BitfieldExtractS32,       AggregateType.S32,    AggregateType.S32,     AggregateType.S32,     AggregateType.S32);

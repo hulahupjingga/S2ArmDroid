@@ -4911,6 +4911,8 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
     }
     e->prog.support_bytes = cp.support_bytes; e->prog.spill_bytes = cp.spill_bytes;
     const uint32_t host_lanes = nvn_vk_subgroup_size ? nvn_vk_subgroup_size() : 0;
+    if (lib && nvn_vk_cs_lib_warp_scan(cp.stage.spirv, cp.stage.spirv_bytes, host_lanes))
+        e->failed = 1;   // 便携库的逐道交换序列要按本机宽度重新编译，预热和首用共用这条判定。
     if (host_lanes && host_lanes < 32 && nvn_vk_spirv_native_lanes(cp.stage.spirv, cp.stage.spirv_bytes)) {
         if (lib) e->failed = 1;   // 便携库件按 32 道编、在窄子组上算错：不用，改由本机翻译器按本机宽度编（那边会模拟 32 道）
         else warp_narrow_note(bytes, len, identity, "计算");

@@ -49,3 +49,44 @@ static inline int nvn_vk_spirv_native_lanes(const uint8_t *spirv, size_t length)
     }
     return 0;
 }
+// A 32-lane portable CS can expand a warp reduction into a ballot followed by indexed reads
+// of all 32 lanes. Re-basing those indices for a wider host leaves the full shuffle sequence
+// in divergent control flow. Ask the native compiler to lower these modules for the actual
+// subgroup width instead. The warm path only has the SPIR-V, not the original instructions.
+static inline int nvn_vk_cs_lib_warp_scan(const uint8_t *spirv, size_t length, uint32_t width) {
+    if (width <= 32) return 0;
+    if (!spirv || length < 20 || length % 4) return 1;
+    uint32_t bound;
+    memcpy(&bound, spirv + 12, 4);
+    if (!bound || bound > (1u << 22)) return 1;
+    uint8_t *lane = calloc(bound, 1);   // id -> constant lane + 1, zero for other ids
+    if (!lane) return 1;
+    int vote = 0, retry = 0;
+    uint32_t seen = 0;
+    for (size_t p = 20; p < length;) {
+        uint32_t head;
+        memcpy(&head, spirv + p, 4);
+        const size_t step = (head >> 16) * 4;
+        const uint32_t op = head & 0xffff;
+        if (!step || step > length - p) { retry = 1; break; }
+        if (op == 43 && step == 16) {  // OpConstant
+            uint32_t id, value;
+            memcpy(&id, spirv + p + 8, 4);
+            memcpy(&value, spirv + p + 12, 4);
+            if (id < bound && value < 32) lane[id] = (uint8_t)(value + 1);
+        } else if (op == 248) {        // OpLabel
+            vote = 0;
+            seen = 0;
+        } else if (op == 339 && step == 20) { // OpGroupNonUniformBallot
+            vote = 1;
+        } else if (vote && op == 345 && step == 24) { // OpGroupNonUniformShuffle
+            uint32_t index;
+            memcpy(&index, spirv + p + 20, 4);
+            if (index < bound && lane[index]) seen |= 1u << (lane[index] - 1);
+            if (seen == UINT32_MAX) { retry = 1; break; }
+        }
+        p += step;
+    }
+    free(lane);
+    return retry;
+}

@@ -42,6 +42,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.AtomicOr,                 GenerateAtomicOr);
             Add(Instruction.AtomicSwap,               GenerateAtomicSwap);
             Add(Instruction.AtomicXor,                GenerateAtomicXor);
+            Add(Instruction.SubgroupReduce,           GenerateSubgroupReduce);
             Add(Instruction.Ballot,                   GenerateBallot);
             Add(Instruction.Barrier,                  GenerateBarrier);
             Add(Instruction.SubgroupBarrier,          GenerateSubgroupBarrier);
@@ -244,6 +245,28 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static OperationResult GenerateAtomicXor(CodeGenContext context, AstOperation operation)
         {
             return GenerateAtomicMemoryBinary(context, operation, context.Delegates.AtomicXor);
+        }
+
+        private static OperationResult GenerateSubgroupReduce(CodeGenContext context, AstOperation operation)
+        {
+            SpvInstruction u32 = context.TypeU32();
+            SpvInstruction scope = context.Constant(u32, Scope.Subgroup);
+            SpvInstruction value = context.Get(AggregateType.U32, operation.GetSource(0));
+            const GroupOperation reduce = GroupOperation.Reduce;
+
+            SpvInstruction result = (Instruction)operation.Index switch
+            {
+                Instruction.BitwiseAnd => context.GroupNonUniformBitwiseAnd(u32, scope, reduce, value),
+                Instruction.BitwiseOr => context.GroupNonUniformBitwiseOr(u32, scope, reduce, value),
+                Instruction.BitwiseExclusiveOr => context.GroupNonUniformBitwiseXor(u32, scope, reduce, value),
+                Instruction.Add => context.GroupNonUniformIAdd(u32, scope, reduce, value),
+                Instruction.Minimum => context.GroupNonUniformSMin(u32, scope, reduce, value),
+                Instruction.MinimumU32 => context.GroupNonUniformUMin(u32, scope, reduce, value),
+                Instruction.Maximum => context.GroupNonUniformSMax(u32, scope, reduce, value),
+                Instruction.MaximumU32 => context.GroupNonUniformUMax(u32, scope, reduce, value),
+                _ => throw new InvalidOperationException($"Invalid subgroup reduction {operation.Index}"),
+            };
+            return new OperationResult(AggregateType.U32, result);
         }
 
         private static OperationResult GenerateBallot(CodeGenContext context, AstOperation operation)

@@ -39,7 +39,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             Operand src = AGpr(x.Ra);
-            Operand active = AWarpActive(context);
+            int warps = AHostWarps(context);
+            if (warps > 1 && context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Spirv)
+            {
+                if (x.Rd != RegisterConsts.UniformZeroIndex)
+                {
+                    context.Copy(Register(x.Rd, RegisterType.Uniform), AWideRedux(context, src, op, signed, warps));
+                }
+
+                return;
+            }
+
+            Operand active = AWarpActive(context, warps);
             Operand acc = null;
 
             for (int lane = 0; lane < 32; lane++)
@@ -74,7 +85,21 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
             bool u64 = x.Bit(73), any = x.Bit(79);
             Operand lo = AGpr(x.Ra), hi = u64 ? AGpr(x.Ra + 1) : null;
-            Operand active = AWarpActive(context);
+            int warps = AHostWarps(context);
+            if (!any && warps > 1 && context.TranslatorContext.Options.TargetLanguage == TargetLanguage.Spirv)
+            {
+                Operand unanimous = AWideMatchAll(context, lo, hi, warps);
+                if (x.Rd < RegisterConsts.RegisterZeroIndex)
+                {
+                    Operand mask = context.ConditionalSelect(unanimous, AWarpActive(context, warps), Const(0));
+                    context.Copy(Register(x.Rd, RegisterType.Gpr), mask);
+                }
+
+                ASetPred(context, x.Bits(81, 84), unanimous);
+                return;
+            }
+
+            Operand active = AWarpActive(context, warps);
             Operand same = Const(0);
 
             for (int lane = 0; lane < 32; lane++)
@@ -158,9 +183,74 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return context.Shuffle(value, context.BitwiseOr(warpBase, lane));
         }
 
-        private static Operand AWarpActive(EmitterContext context)
+        // Both wide paths assume a fixed runtime width of QueryHostSubgroupSize() with SPIR-V 1.3;
+        // pin it with requiredSubgroupSize for SPIR-V 1.6 or variable subgroup sizes.
+        // Reduce each guest warp independently without an indexed shuffle per lane. All invocations
+        // participate in each subgroup reduction. Lanes from other warps contribute the identity.
+        private static Operand AWideRedux(EmitterContext context, Operand src, int op, bool signed, int warps)
         {
-            int warps = AHostWarps(context);
+            (Instruction operation, int identity) = op switch
+            {
+                0 => (Instruction.BitwiseAnd, -1),
+                1 => (Instruction.BitwiseOr, 0),
+                2 => (Instruction.BitwiseExclusiveOr, 0),
+                3 => (Instruction.Add, 0),
+                4 => signed ? (Instruction.Minimum, int.MaxValue) : (Instruction.MinimumU32, -1),
+                _ => signed ? (Instruction.Maximum, int.MinValue) : (Instruction.MaximumU32, 0),
+            };
+
+            Operand warp = context.ShiftRightU32(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(5));
+            Operand result = null;
+            for (int w = 0; w < warps; w++)
+            {
+                Operand here = context.ICompareEqual(warp, Const(w));
+                Operand reduced = AWarpReduce(context, here, src, operation, identity);
+                result = result == null ? reduced : context.ConditionalSelect(here, reduced, result);
+            }
+
+            return result;
+        }
+
+        private static Operand AWarpReduce(EmitterContext context, Operand here, Operand src, Instruction operation, int identity)
+        {
+            Operand value = context.ConditionalSelect(here, src, Const(identity));
+            Operand reduced = Local();
+            context.Add(new Operation(Instruction.SubgroupReduce, (int)operation, reduced, value));
+            return reduced;
+        }
+
+        // Only active lanes participate, so a lane's own warp is nonempty. Other warps supply
+        // the unsigned identities. Min == max then means every active lane agrees, even at
+        // 0 and UINT_MAX. For U64 both halves must agree independently.
+        private static Operand AWideMatchAll(EmitterContext context, Operand lo, Operand hi, int warps)
+        {
+            Operand warp = context.ShiftRightU32(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(5));
+            Operand result = null;
+            for (int w = 0; w < warps; w++)
+            {
+                Operand here = context.ICompareEqual(warp, Const(w));
+                Operand Equal(Operand src)
+                {
+                    Operand min = AWarpReduce(context, here, src, Instruction.MinimumU32, -1);
+                    Operand max = AWarpReduce(context, here, src, Instruction.MaximumU32, 0);
+                    return context.ICompareEqual(min, max);
+                }
+
+                Operand equal = Equal(lo);
+                if (hi != null)
+                {
+                    equal = context.BitwiseAnd(equal, Equal(hi));
+                }
+
+                result = result == null ? equal : context.ConditionalSelect(here, equal, result);
+            }
+
+            return result;
+        }
+
+        // Reuse the effective width from the opcode. The direct compiler records every width query.
+        private static Operand AWarpActive(EmitterContext context, int warps)
+        {
             Operand active = context.Ballot(Const(IrConsts.True), 0);
 
             if (warps == 1)

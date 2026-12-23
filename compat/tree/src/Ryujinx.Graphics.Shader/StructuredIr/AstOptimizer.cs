@@ -108,7 +108,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 effects |= MutableRead;
             }
 
-            if (inst is Instruction.Ballot or Instruction.VoteAll or Instruction.VoteAllEqual or Instruction.VoteAny or
+            if (inst is Instruction.SubgroupReduce or Instruction.Ballot or Instruction.VoteAll or Instruction.VoteAllEqual or Instruction.VoteAny or
                 Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor)
             {
                 effects |= LaneDependent;

@@ -1102,6 +1102,21 @@ internal static unsafe class Program
             "unmanaged provider returns both reference results across 16 parallel rounds " + string.Join(" ", failures));
     }
 
+    private static bool SpirvVal(byte[] spv, string name)
+    {
+        string path = Path.Combine(Path.GetTempPath(), "s2a-direct-" + name + "-" + Environment.ProcessId + ".spv");
+        File.WriteAllBytes(path, spv);
+        try
+        {
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("SPIRV_VAL") ?? "spirv-val",
+                "--target-env vulkan1.1 \"" + path + "\"") { RedirectStandardError = true, RedirectStandardOutput = true });
+            string msg = proc.StandardError.ReadToEnd() + proc.StandardOutput.ReadToEnd(); proc.WaitForExit();
+            if (proc.ExitCode != 0) Console.WriteLine("spirv-val " + name + ": " + msg.Trim());
+            return proc.ExitCode == 0;
+        }
+        finally { File.Delete(path); }
+    }
+
     private static void Main(string[] args)
     {
         string sampledSpvDir = args.Length == 2 && args[0] == "--emit-sampled" ? Path.GetFullPath(args[1]) : null;
@@ -1328,10 +1343,9 @@ internal static unsafe class Program
             }
 
             // Ampere 的 REDUX / MATCH 在宽于 32 的宿主子组上（Adreno 是 64）：一个子组装两个 warp，第 w 个 warp 在 32w .. 32w + 31 道。
-            //   每道读「本 warp 的第 k 道」（读源 = (道号 & 0x60) | k）、活跃掩码取本 warp 那个字，同 SHFL / VOTE 的宽度处理。
+            //   MATCH.ANY 每道读「本 warp 的第 k 道」（读源 = (道号 & 0x60) | k）、活跃掩码取本 warp 那个字，同 SHFL / VOTE 的宽度处理。
             //   修前读物理道 0..31、ballot 只取第 0 字：64 宽机器上每个子组后半个 warp 规约的是前半个 warp 的值（一款大型 3D 游戏测光整片发白）。
-            //   期望不跑被测实现就能写出：两条指令各对 32 道逐道交换，共 64 次 → 宿主 32 宽：64 个常量读源、只取 ballot 第 0 字（行为不变）；
-            //   宿主 64 / 128 宽：常量读源 0、64 个读源都是 (道号 & ~31) | k，ballot 取到第 0..1 / 0..3 字；宿主 16 宽：具名编译失败。负对照：修前 64 宽 64 个常量读源、只取第 0 字。
+            //   32 宽保留两条指令的 64 次交换。宽宿主的 MATCH.ANY 仍按本 warp 寻址，REDUX 直接规约，合计只留 MATCH.ANY 的 32 次交换。
             {
                 var warpCode = new List<UInt128> { MovC(0, 0, 4), MovC(3, 0, 5) };
                 warpCode.Add(Ins(0x3a1, (16, 1), (24, 3), (79, 1)));                         // MATCH.ANY R1, R3
@@ -1383,9 +1397,109 @@ internal static unsafe class Program
                     int warps = lanes / 32;
                     bool ok = warps == 1
                         ? r.constIdx == 64 && r.total == 64 && r.based == 0 && r.wordsTaken.SetEquals(new uint[] { 0 })
-                        : r.constIdx == 0 && r.total == 64 && r.based == 64 && r.wordsTaken.SetEquals(Enumerable.Range(0, warps).Select(w => (uint)w));
-                    Check(ok, $"REDUX / MATCH on a {lanes}-lane host: " + (warps == 1 ? "64 shuffles from constant lanes, ballot word 0 only (as before)" : $"every shuffle reads lane (host lane & ~31) | k, active mask from words 0..{warps - 1}")
+                        : r.constIdx == 0 && r.total == 32 && r.based == 32 && r.wordsTaken.SetEquals(Enumerable.Range(0, warps).Select(w => (uint)w));
+                    Check(ok, $"REDUX / MATCH on a {lanes}-lane host: " + (warps == 1 ? "64 shuffles from constant lanes, ballot word 0 only (as before)" : $"only MATCH reads lane (host lane & ~31) | k, ballot words 0..{warps - 1}")
                         + $" (constant sources {r.constIdx}, total {r.total}, warp-based {r.based}, ballot words {string.Join(",", r.wordsTaken)})");
+                }
+                static byte[] CompileWarp(byte[] request, string name, int width, int inputWords)
+                {
+                    byte[] result = DirectShaderCompiler.Compile(request);
+                    using JsonDocument module = ParseResult(result);
+                    byte[] spv = module.RootElement.GetProperty("content").GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64();
+                    Check(SpirvVal(spv, name), $"{name} SPIR-V validation");
+                    if (width <= 32)
+                    {
+                        // One width query for the active mask, one per shuffle, one for S2ANarrowWarp.
+                        int queries = WidthQueries(result);
+                        Check(queries == 2 + 32 * inputWords, $"{name} width queries={queries}, expected {2 + 32 * inputWords}");
+                    }
+                    if (width == 16)
+                    {
+                        var f = WarpFacts(result);
+                        Check(f.native == 0 && f.scopes.SetEquals(new uint[] { 2 }),
+                            $"{name} expected workgroup emulation, native={f.native}, barrier scopes={string.Join(",", f.scopes)}");
+                    }
+                    return spv;
+                }
+                // One observable reduction. Different input words per lane are supplied by the host test.
+                foreach (int width in new[] { 16, 32, 64, 128 })
+                foreach (var (op, signed) in new (int, bool)[] { (0, false), (1, false), (2, false), (3, false),
+                    (4, false), (4, true), (5, false), (5, true) })
+                {
+                    var reduction = Nvn2(null, A(MovC(0, 0, 4),
+                        Ins(0x3c4, (16, 4), (24, 0), (78, (ulong)op), (73, signed ? 1ul : 0ul)),  // REDUX UR4, R0
+                        Ins(0x002 | 6u << 9, (16, 2), (24, 255), (32, 4), (72, 0xf)),         // MOV R2, UR4
+                        Ins(0xb82, (16, 12), (24, 255), (38, 0x10), (73, 5)),                 // load storage address
+                        Ins(0x386, (24, 12), (32, 2), (40, 4), (73, 4), (76, 1)), exit), 5, csFacts);
+                    byte[] req = Patch(RequestJson(ProfileJson(subgroupSize: width), "compute", 2, 1, $"redux-{width}-{op}-{signed}",
+                        cs: cs, localSize: 64, sharedBytes: 0x100), (0, reduction.code, reduction.ctl, reduction.c1));
+                    byte[] spv = CompileWarp(req, $"redux-{width}-{op}-{signed}", width, 1);
+                    if (width == 16) continue;
+                    uint[] words = MemoryMarshal.Cast<byte, uint>(spv).ToArray();
+                    int shuffles = 0;
+                    for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+                        if ((words[i] & 0xffff) == 345) shuffles++;
+                    Check(shuffles == (width == 32 ? 32 : 0), $"REDUX {op} signed={signed} width={width} shuffles={shuffles}");
+                    if (width > 32 && shuffles == 0) WideRedux.Verify(words, width, op, signed);
+                }
+                // MATCH.ALL writes the active mask to Rd on success, and P2 even if Rd is RZ.
+                // Store both results independently so a correct mask cannot hide a wrong predicate.
+                foreach (int width in new[] { 16, 32, 64, 128 })
+                foreach (bool u64 in new[] { false, true })
+                foreach (var (any, rz) in new[] { (false, false), (false, true), (true, false) })
+                {
+                    string name = $"match-{(any ? "any" : "all")}-u{(u64 ? 64 : 32)}-{(rz ? "rz" : "r0")}-{width}";
+                    var ins = new List<UInt128> { MovC(2, 0, 4), MovC(3, 0, 5),
+                        Ins(0x3a1, (16, rz ? 255ul : 0ul), (24, 2), (73, u64 ? 1ul : 0ul), (79, any ? 1ul : 0ul), (81, 2)),
+                        Ins(0xb82, (16, 12), (24, 255), (38, 0x10), (73, 5)) };
+                    if (!rz) ins.Add(Ins(0x386, (24, 12), (32, 0), (73, 4), (76, 1))); // STG [R12], R0
+                    if (!any)
+                    {
+                        ins.Add(Ins(0x807, (16, 1), (24, 255), (32, 1), (87, 2), (90, 1))); // SEL R1, RZ, 1, !P2
+                        ins.Add(Ins(0x386, (24, 12), (32, 1), (40, 4), (73, 4), (76, 1)));
+                    }
+                    ins.Add(exit);
+                    uint threads = (uint)Math.Max(32, width); // S2ANarrowWarp needs a full guest warp.
+                    var match = Nvn2(null, A(ins.ToArray()), 5, c =>
+                    {
+                        csFacts(c);
+                        BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x58), threads);
+                    });
+                    byte[] req = Patch(RequestJson(ProfileJson(subgroupSize: width), "compute", 2, 1, name,
+                        cs: cs, localSize: threads, sharedBytes: 0x100), (0, match.code, match.ctl, match.c1));
+                    byte[] spv = CompileWarp(req, name, width, u64 ? 2 : 1);
+                    if (width == 16) continue;
+                    uint[] words = MemoryMarshal.Cast<byte, uint>(spv).ToArray();
+                    int shuffles = 0, mins = 0, maxes = 0, ballots = 0;
+                    for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+                    {
+                        switch (words[i] & 0xffff)
+                        {
+                            case 345: shuffles++; break;
+                            case 354: mins++; break;
+                            case 357: maxes++; break;
+                            case 339: ballots++; break;
+                        }
+                    }
+                    int halves = u64 ? 2 : 1;
+                    bool reduce = !any && width > 32;
+                    int pairs = reduce ? width / 32 * halves : 0;
+                    Check(shuffles == (reduce ? 0 : 32 * halves) && mins == pairs && maxes == pairs,
+                        $"{name} shuffle={shuffles} UMin={mins} UMax={maxes}, expected {pairs} pairs");
+                    Check(ballots == (reduce && rz ? 0 : width / 32), $"{name} ballot={ballots}");
+                    if (width == 32 && !any)
+                    {
+                        // SHA-256 of the complete portable modules emitted at adde60375.
+                        string expected = (u64, rz) switch
+                        {
+                            (false, false) => "953b96a2f54c1d29b76e2ce9b7682d90c43525d1d969c927a3f48a273658bbf1",
+                            (false, true) => "7bf17e2cf6620a40290a936dff0e6fd2d7df47c3cb10a89945133bc3f53859a2",
+                            (true, false) => "cdbc8640eac7aa9a19b02255960719141c6d4737407d84946bdd66cd5c4c3075",
+                            (true, true) => "6d33f94b4951a09253df85c7d8f42f0193dca68c79a679c6cdd7f2537ad574cf",
+                        };
+                        Check(Convert.ToHexStringLower(SHA256.HashData(spv)) == expected, $"{name} portable SPIR-V bytes changed");
+                    }
+                    WideRedux.VerifyMatch(words, width, u64, any, rz);
                 }
                 // #2918：宿主 16 宽（天玑 Mali）。计算着色器按 32 道形态出码、由 S2ANarrowWarp 按工作组序号 + 共享内存 + 工作组屏障模拟（它的逐线程语义对照在
                 //   tests/narrow_warp）：编译成功，SPIR-V 里不剩原生子组运算（OpGroupNonUniform* 333–366）和车道号 / 车道掩码输入（BuiltIn 41、4416–4420），有工作组屏障。
@@ -4819,20 +4933,6 @@ internal static unsafe class Program
                 foreach (uint t in storeTargets) if (chains.TryGetValue(t, out uint b) && ssboVars.Contains(b)) stores++;
                 bool allNw = ssbo.All(v => nonWritable.Contains(v.var) || nonWritable.Contains(ptrClass[v.ptr].target) || memberNw.Contains(ptrClass[v.ptr].target));
                 return (vertex, compute, stores, allNw);
-            }
-            static bool SpirvVal(byte[] spv, string name)
-            {
-                string path = Path.Combine(Path.GetTempPath(), "s2a-split-" + name + "-" + Environment.ProcessId + ".spv");
-                File.WriteAllBytes(path, spv);
-                try
-                {
-                    using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("SPIRV_VAL") ?? "spirv-val",
-                        "--target-env vulkan1.1 \"" + path + "\"") { RedirectStandardError = true, RedirectStandardOutput = true });
-                    string msg = proc.StandardError.ReadToEnd() + proc.StandardOutput.ReadToEnd(); proc.WaitForExit();
-                    if (proc.ExitCode != 0) Console.WriteLine("spirv-val " + name + ": " + msg.Trim());
-                    return proc.ExitCode == 0;
-                }
-                finally { File.Delete(path); }
             }
             DirectProfile splitProfile;
             using (JsonDocument pd = JsonDocument.Parse(profile)) splitProfile = DirectProfile.Parse(pd.RootElement, "profile");

@@ -741,6 +741,32 @@ int main(void) {
         static const uint32_t mask[] = {0x07230203, 0x10300, 0, 9, 0, W(4, 71), 3, 11, 4416};
         static const uint32_t gid[] = {0x07230203, 0x10300, 0, 9, 0, W(4, 71), 3, 11, 28};
         static const uint32_t cut[] = {0x07230203, 0x10300, 0, 9, 0, W(6, 1), 1};
+        // A portable reduction votes once, then gathers every logical lane in the same block.
+        uint32_t sweep[400] = {0x07230203, 0x10300, 0, 128, 0};
+        size_t n = 5;
+        for (unsigned i = 0; i < 32; ++i) {
+            uint32_t c[] = { W(4, 43), 1, 10 + i, i };
+            memcpy(sweep + n, c, sizeof c); n += 4;
+        }
+        const size_t vote = n;
+        memcpy(sweep + n, ballot + 7, 5 * sizeof *sweep); n += 5;
+        for (unsigned i = 0; i < 32; ++i) {
+            uint32_t sh[] = { W(6, 345), 1, 50 + i, 3, 4, 10 + i };
+            memcpy(sweep + n, sh, sizeof sh); n += 6;
+        }
+        const uint8_t *ptr = (const uint8_t *)sweep;
+        size_t bytes = n * sizeof *sweep;
+        CHECK(nvn_vk_cs_lib_warp_scan(ptr, bytes, 64), "64 道：便携库逐道交换交本机编译");
+        CHECK(nvn_vk_cs_lib_warp_scan(ptr, bytes, 128), "128 道：便携库逐道交换交本机编译");
+        CHECK(!nvn_vk_cs_lib_warp_scan(ptr, bytes, 32), "32 道保留便携库");
+        CHECK(!nvn_vk_cs_lib_warp_scan(ptr, bytes - 24, 64), "只有 31 个源道不触发");
+        sweep[n - 1] = 10;
+        CHECK(!nvn_vk_cs_lib_warp_scan(ptr, bytes, 64), "重复读道号不算完整遍历");
+        sweep[n - 1] = 41; sweep[vote] = W(5, 128);
+        CHECK(!nvn_vk_cs_lib_warp_scan(ptr, bytes, 64), "没有活跃投票不触发");
+        sweep[vote] = W(5, 339); sweep[n - 12] = W(6, 248);
+        CHECK(!nvn_vk_cs_lib_warp_scan(ptr, bytes, 64), "不跨基本块凑道号");
+        CHECK(nvn_vk_cs_lib_warp_scan((const uint8_t *)cut, sizeof cut, 64), "截断模块不复用");
         #undef W
         CHECK(!nvn_vk_spirv_native_lanes((const uint8_t *)none, sizeof none), "只声明能力 → 没有跨车道运算");
         CHECK(nvn_vk_spirv_native_lanes((const uint8_t *)ballot, sizeof ballot), "ballot → 有");

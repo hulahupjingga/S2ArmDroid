@@ -35562,3 +35562,4 @@ key	e3755ca325400dc5	742e8b2475248d06	mac
 key	e3755ca325400dc5	77c4bfc0d562c310	mac
 key	e3755ca325400dc5	8cd9b76471805ba2	mac
 step	e3755ca325400dc5	30cd89c1da537aff	0	Ampere warp 协作指令在窄子组（安卓 Mali 16 道）计算着色器里按 32 道形态出码、交给 S2ANarrowWarp 模拟，HMMA 有序辅助函数随之用工作组屏障（#2918）。苹果端子组宽度固定 32（IGpuAccessor 缺省）、诊断开关 S2A_WARP32_EMULATE 缺省关：AHostWarps 走原 32 宽分支、S2ANarrowWarp 第一行返回、HMMA 辅助函数不标，译文不变，所以不扫；安卓直连按设备现编，不走这份清单
+step	30cd89c1da537aff	73451d551ca5061d	0	有效子组宽于 32 道的 SPIR-V 宿主按客体 warp 原生规约 Ampere REDUX 和 MATCH.ALL。与 df5a22b0c2 对照，16、32 道现编合成模块各 16 支，S2A_WARP32_EMULATE=1 时四种宽度共 64 支，SPIR-V 与查询依赖逐字节相同。苹果端默认 32 道，未扫游戏。

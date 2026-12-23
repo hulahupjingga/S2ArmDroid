@@ -133,6 +133,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         ArrayLength,
 
         AtomicAddF32,   // S2Arm: native float add on a 32-bit word (RED / ATOM .F32.ADD, IGpuAccessor.QueryHostSupportsFloatAtomicAdd)
+        SubgroupReduce,
 
         Count,
 
