@@ -7641,18 +7641,20 @@ static void shader_content_key(const nvn_gpu_shader_src *s, const uint8_t blob_s
     s2a_sha256 h;
     s2a_sha256_init(&h);
     s2a_sha256_update(&h, blob_sha, 32);   // s->blob 的 s->bytes 字节
-    const uint64_t head[5] = {(uint64_t)s->stage, (uint64_t)s->kind, (uint64_t)s->bytes, s->precompiled, s->layout != NULL};
+    const uint64_t head[5] = {(uint64_t)s->stage, (uint64_t)s->kind, (uint64_t)s->bytes,
+                              s->precompiled | ((uint64_t)s->no_gpl_stage_sets << 8), s->layout != NULL};
     s2a_sha256_update(&h, head, sizeof head);
     if (shader_uses_subgroup64(s))
         key_str(&h, NVK_SG64_CACHE_VERSION);
+    const int sets = g.gpl_stage_sets && !s->no_gpl_stage_sets;
     if (g.dynrender || g.gpl_eds) {
         const char *tag = (g.dynrender && g.gpl_eds)
-                              ? (g.gpl_stage_sets ? "gpl-dr-eds-v3" : "gpl-dr-eds-s0-v3")
+                              ? (sets ? "gpl-dr-eds-v3" : "gpl-dr-eds-s0-v3")
                           : g.dynrender
-                              ? (g.gpl_stage_sets ? "gpl-dr-v1" : "gpl-dr-s0-v1")
-                              : (g.gpl_stage_sets ? "gpl-eds-v3" : "gpl-eds-s0-v3");
+                              ? (sets ? "gpl-dr-v1" : "gpl-dr-s0-v1")
+                              : (sets ? "gpl-eds-v3" : "gpl-eds-s0-v3");
         key_str(&h, tag);
-    } else if (g.gpl_stage_sets && (s->stage == NVN_GPU_SH_VS || s->stage == NVN_GPU_SH_FS))
+    } else if (sets && (s->stage == NVN_GPU_SH_VS || s->stage == NVN_GPU_SH_FS))
         key_str(&h, "gpl-sets-v2");
     s2a_sha256_update(&h, s->key, sizeof s->key);
     key_str(&h, s->entry && s->entry[0] ? s->entry : "main");
@@ -8309,8 +8311,9 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
         // CANON_UBO8: GPL 阶段独立 set + 稠密 UBO binding 重映射（仅 VS 与 FS）：
         //   VS -> set 0 (非 UBO) / set 1 (单 UBO 稠密 0..n-1)
         //   FS -> set 2 (非 UBO) / set 3 (单 UBO 稠密 0..n-1)
-        //   TCS/TES/GS 保持 set 0 原 binding，含多 PRE 阶段的管线自然回退 use_gpl_sets=0 且无稠密 binding 冲突。
-        if (g.gpl_stage_sets && (s->stage == NVN_GPU_SH_VS || s->stage == NVN_GPU_SH_FS) && ci.codeSize / 4 <= UINT32_MAX) {
+        //   有其它阶段或布局不兼容时，程序装载方统一保留原编号。
+        if (g.gpl_stage_sets && !s->no_gpl_stage_sets &&
+            (s->stage == NVN_GPU_SH_VS || s->stage == NVN_GPU_SH_FS) && ci.codeSize / 4 <= UINT32_MAX) {
             uint32_t *gs_code = NULL;
             int gs_changed = 0;
             const int gs_rc = nvn_vk_gpl_sets_remap(s->stage == NVN_GPU_SH_FS, ci.pCode, ci.codeSize / 4,
@@ -8476,6 +8479,8 @@ void nvn_gpu_vk_shader_retain(nvn_gpu_shader sh) {
     }
     pthread_mutex_unlock(&g_mu);
 }
+
+int nvn_gpu_vk_shader_gpl_sets_ok(nvn_gpu_shader sh) { return sh && sh->gpl_sets_ok; }
 
 int nvn_gpu_vk_shader_content(nvn_gpu_shader sh, uint8_t out[32]) {
     struct nvn_gpu_shader_s *s = sh;
@@ -9660,9 +9665,14 @@ struct pipe_gpl_state_ctx {
 static nvn_gpu_rc pipe_gpl_prepare_layouts(const nvn_gpu_pipe_desc *d, int record_stats,
                                            struct pipe_gpl_lay_ctx *out, nvn_gpu_err *err) {
     memset(out, 0, sizeof *out);
+    // 低层调用者也必须整组同号。两种编号即使类型相同也可能把不同资源静默合并。
+    int split = -1;
     for (int st = 0; st < 5; st++) {
         struct nvn_gpu_shader_s *sh = d->st[st].sh;
         if (!sh) continue;
+        if (split >= 0 && split != sh->gpl_sets_ok)
+            return fail(err, NVN_GPU_E_LAYOUT, "GPL 阶段描述符组编号不一致（stage %d）", st);
+        split = sh->gpl_sets_ok;
         for (uint32_t i = 0; i < sh->nent; i++) {
             const nvn_gpu_layout_ent *e = &sh->ents[i];
             if (e->cls == NVN_GPU_RES_VA)
@@ -9694,13 +9704,7 @@ static nvn_gpu_rc pipe_gpl_prepare_layouts(const nvn_gpu_pipe_desc *d, int recor
 
     // 阶段独立描述符集模式（仅 g.gpl_stage_sets 开且全部在场阶段已完成 {0,1}/{2,3} 重映射）。
     // 没有任何描述符项的管线保持 nset = 0：给它四组会让上一条管线留下的绑定被当成「没有布局项却给了绑定」拒掉整笔。
-    int use_gpl_sets = g.gpl_stage_sets && out->nm > 0;
-    if (use_gpl_sets) {
-        for (int st = 0; st < 5; st++) {
-            struct nvn_gpu_shader_s *sh = d->st[st].sh;
-            if (sh && !sh->gpl_sets_ok) { use_gpl_sets = 0; break; }
-        }
-    }
+    const int use_gpl_sets = g.gpl_stage_sets && out->nm > 0 && split == 1;
     out->use_gpl_sets = use_gpl_sets;
     out->nset = use_gpl_sets ? 4u : (out->nm ? out->maxset + 1 : 0);
 

@@ -334,6 +334,7 @@ typedef struct {
     const char *entry;               // 入口名（main0 / main0_z / entry_layer …，核心按变体选）
     const nvn_gpu_layout *layout;    // 已核对的中间布局；后端装载时与 blob 自带反射逐项核对（set / binding / 类别 / 数量 / 阶段 / 身份）
     uint8_t precompiled;             // 1 = 出包预编库件（LibPack，带现编回退链）：SPIR-V 合规核对对「表外声明」按拒收处理；0 = 现编 / 缓存 / 离线件：表外声明只警告计数
+    uint8_t no_gpl_stage_sets;       // Vulkan：整份程序沿用编译器的描述符组号和绑定号，不做 GPL 分阶段重映射
 } nvn_gpu_shader_src;
 // 装载一个阶段的代码与布局（布局被后端拷走）。线程：[任意]（含 [后台] 预取）。生命周期：到 release；管线持有它用到的着色器。
 // 出错：NVN_GPU_E_COMPILE（why 带编译器原文）、NVN_GPU_E_LAYOUT（布局与 blob 不符，why 写第一处不符的项）、NVN_GPU_E_UNSUPPORTED（不收这种 blob）。

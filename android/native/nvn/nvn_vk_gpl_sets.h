@@ -50,6 +50,25 @@ struct nvk_gpl_set_patch {
     uint32_t new_val;
 };
 
+enum { NVK_GPL_MAX_ENTS = 64 };
+
+static inline int nvn_vk_gpl_single_ubo(const nvn_gpu_layout_ent *e) {
+    return e->cls == NVN_GPU_RES_UBO && e->count <= 1u;
+}
+
+// 整份程序装载前与单阶段实际改写共用这道检查。单 UBO 与其它资源的目标组不同。
+static inline int nvn_vk_gpl_sets_layout_ok(const nvn_gpu_layout_ent *ents, uint32_t nent) {
+    if (nent > NVK_GPL_MAX_ENTS || (nent && !ents)) return 0;
+    for (uint32_t i = 0; i < nent; i++) {
+        const nvn_gpu_layout_ent *e = &ents[i];
+        if (e->set || e->src_kind == NVN_RB_TEXP || e->src_kind == NVN_RB_SAMPP) return 0;
+        for (uint32_t j = 0; j < i; j++)
+            if (ents[j].binding == e->binding && nvn_vk_gpl_single_ubo(&ents[j]) == nvn_vk_gpl_single_ubo(e))
+                return 0;
+    }
+    return 1;
+}
+
 static inline int nvn_vk_gpl_sets_remap(int is_fs, const uint32_t *src_words, size_t nwords,
                                         nvn_gpu_layout_ent *ents, uint32_t nent,
                                         uint32_t **out_words, int *out_changed) {
@@ -70,7 +89,6 @@ static inline int nvn_vk_gpl_sets_remap(int is_fs, const uint32_t *src_words, si
         SPV_DEC_BUFFER_BLOCK = 3u,
         SPV_DEC_BINDING = 33u,
         SPV_DEC_DESCRIPTOR_SET = 34u,
-        MAX_ENTS = 64u,
         MAX_PATCHES = 256u,
         MAX_ALLOC_BYTES = 16u * 1024u * 1024u,
     };
@@ -81,33 +99,20 @@ static inline int nvn_vk_gpl_sets_remap(int is_fs, const uint32_t *src_words, si
     if (src_words[0] != SPV_MAGIC) return NVK_GPL_SETS_SKIP;
     const uint32_t bound = src_words[3];
     if (bound == 0u || bound > (1u << 20)) return NVK_GPL_SETS_SKIP;
-    if (nent > MAX_ENTS || (nent && !ents)) return NVK_GPL_SETS_SKIP;
+    if (!nvn_vk_gpl_sets_layout_ok(ents, nent)) return NVK_GPL_SETS_SKIP;
 
     const uint32_t set_nonubo = is_fs ? 2u : 0u;
     const uint32_t set_ubo    = is_fs ? 3u : 1u;
 
-    uint8_t new_set[MAX_ENTS];
-    uint16_t new_bind[MAX_ENTS];
-    uint32_t ubo_orig[MAX_ENTS];
+    uint8_t new_set[NVK_GPL_MAX_ENTS];
+    uint16_t new_bind[NVK_GPL_MAX_ENTS];
+    uint32_t ubo_orig[NVK_GPL_MAX_ENTS];
     uint32_t n_ubo = 0;
     for (uint32_t i = 0; i < nent; i++) {
-        if (ents[i].set != 0u) return NVK_GPL_SETS_SKIP;
-        if (ents[i].src_kind == NVN_RB_TEXP || ents[i].src_kind == NVN_RB_SAMPP) return NVK_GPL_SETS_SKIP;
-        const int is_single_ubo = (ents[i].cls == NVN_GPU_RES_UBO && ents[i].count <= 1u);
+        const int is_single_ubo = nvn_vk_gpl_single_ubo(&ents[i]);
         new_set[i] = (uint8_t)(is_single_ubo ? set_ubo : set_nonubo);
         new_bind[i] = ents[i].binding;
-        for (uint32_t j = 0; j < i; j++) {
-            if (new_set[j] == new_set[i] && ents[j].binding == ents[i].binding)
-                return NVK_GPL_SETS_SKIP;
-        }
-        if (is_single_ubo) {
-            uint32_t k = 0;
-            for (; k < n_ubo; k++) if (ubo_orig[k] == ents[i].binding) break;
-            if (k == n_ubo) {
-                if (n_ubo >= MAX_ENTS) return NVK_GPL_SETS_SKIP;
-                ubo_orig[n_ubo++] = ents[i].binding;
-            }
-        }
+        if (is_single_ubo) ubo_orig[n_ubo++] = ents[i].binding;
     }
 
     const size_t tbl_bytes = (size_t)bound * sizeof(struct nvk_gpl_set_id);
@@ -208,7 +213,7 @@ static inline int nvn_vk_gpl_sets_remap(int is_fs, const uint32_t *src_words, si
             uint32_t k = 0;
             for (; k < n_ubo; k++) if (ubo_orig[k] == x->bind_val) break;
             if (k == n_ubo) {
-                if (n_ubo >= MAX_ENTS) { ok = 0; break; }
+                if (n_ubo >= NVK_GPL_MAX_ENTS) { ok = 0; break; }
                 ubo_orig[n_ubo++] = x->bind_val;
             }
         }

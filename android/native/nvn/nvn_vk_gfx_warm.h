@@ -25,6 +25,7 @@ enum {
     NVN_GPU_GPL_WARM_FS  = 1u << 2, // 与 GPL_FS 一致
 };
 void nvn_gpu_vk_shader_retain(nvn_gpu_shader sh);
+int nvn_gpu_vk_shader_gpl_sets_ok(nvn_gpu_shader sh);
 int nvn_gpu_vk_shader_content(nvn_gpu_shader sh, uint8_t out[32]);
 int nvn_gpu_vk_gpl_warm_supported(void);
 int nvn_gpu_vk_gpl_pre_seen(int *out_clip_neg1);

@@ -44,6 +44,7 @@
 #include "nvn/nvn_vk_warm_options.h"
 #include "nvn/nvn_vk_pipe_warm.h"   // 管线建累计（rp_shader_tally_window）
 #include "nvn/nvn_vk_gfx_warm.h"
+#include "nvn/nvn_vk_gpl_sets.h"
 #include "nvn/nvn_vk_driver_cache.h"
 #include "direct/installed_seed.h"
 #include "nvk_gfx_canon_io.h"
@@ -1769,6 +1770,11 @@ int s2a_android_read_native_asset(const char *, size_t, void **, size_t *) __att
 int nvn_vk_cold_guard_mode(void) __attribute__((weak));
 int nvn_vk_cold_shader_digest(nvn_gpu_shader, uint8_t[32]) __attribute__((weak));
 
+// 隔离宿主测试不链 backend_vulkan.c（实机 APK 与 backend_vulkan.c 同链强定义）。
+void nvn_gpu_vk_shader_retain(nvn_gpu_shader sh) __attribute__((weak));
+int nvn_gpu_vk_shader_content(nvn_gpu_shader sh, uint8_t out[32]) __attribute__((weak));
+int nvn_gpu_vk_shader_gpl_sets_ok(nvn_gpu_shader sh) __attribute__((weak));
+
 static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *source) {
     if (!s2a_android_read_native_asset || !nvn_vk_cold_guard_mode || !nvn_vk_cold_shader_digest) return;
     const int mode = nvn_vk_cold_guard_mode();
@@ -1799,6 +1805,8 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
     nvn_gpu_err err = {0};
     uint8_t variant_sha[32];
     if (nvn_gpu_ok(nvn_gpu_shader_load(&variant, &cold->fragment, &err)) &&
+        (!nvn_gpu_vk_shader_gpl_sets_ok ||
+         nvn_gpu_vk_shader_gpl_sets_ok(cold->fragment) == nvn_gpu_vk_shader_gpl_sets_ok(p->sh[NVN_GPU_SH_VS])) &&
         nvn_vk_cold_shader_digest(cold->fragment, variant_sha) &&
         !memcmp(variant_sha, expected_sha, sizeof variant_sha)) {
         memcpy(cold->variant_sha, variant_sha, sizeof variant_sha);
@@ -1912,9 +1920,6 @@ uint32_t nvn_vk_lp_dynset_limit(void) __attribute__((weak));
 int nvn_vk_gpl_stage_sets_on(void) __attribute__((weak));
 int nvn_vk_gpl_dynrender_on(void) __attribute__((weak));
 int nvn_vk_gpl_eds_on(void) __attribute__((weak));
-// 隔离宿主测试不链 backend_vulkan.c（实机 APK 与 backend_vulkan.c 同链强定义）。
-void nvn_gpu_vk_shader_retain(nvn_gpu_shader sh) __attribute__((weak));
-int nvn_gpu_vk_shader_content(nvn_gpu_shader sh, uint8_t out[32]) __attribute__((weak));
 static inline uint32_t nvk_lp_dynset_limit(void) {
     return nvn_vk_lp_dynset_limit ? nvn_vk_lp_dynset_limit() : 0u;
 }
@@ -1954,6 +1959,46 @@ struct lp_build_options {
 };
 
 enum lp_build_route { LP_BUILD_LOCAL, LP_BUILD_FG, LP_BUILD_WARM };
+
+static int load_graphics_stage(const nvn_gpu_shader_src *src, nvn_gpu_shader *sh, enum lp_build_route route) {
+    nvn_gpu_err err = {0};
+    if (route != LP_BUILD_LOCAL) lp_diag_add(route == LP_BUILD_FG ? LP_FG_LOAD : LP_WARM_LOAD);
+    nvn_gpu_rc lr = nvn_gpu_shader_load(src, sh, &err);
+    if (nvn_gpu_ok(lr)) return 1;
+    red_load(lr, src, "shader_load_failed", err.why);
+    return 0;
+}
+
+// 前台、清单和两条预热路径都先收齐布局。VS 的稠密 UBO (1,0) 不能和其它阶段的原始 (1,0) 合并。
+static int load_graphics_stages(nvn_gpu_shader_src src[RP_PROG_STAGES], uint32_t stages,
+                                nvn_gpu_shader sh[RP_PROG_STAGES], enum lp_build_route route) {
+    const int sets = nvk_gpl_stage_sets_on();
+    int keep = sets && (stages & ~3u);   // GS / TCS / TES 不参与分组
+    for (int st = 0; sets && !keep && st < RP_PROG_STAGES; st++) {
+        if (!(stages & (1u << st))) continue;
+        const nvn_gpu_layout *l = src[st].layout;
+        keep = !nvn_vk_gpl_sets_layout_ok(l->ent, l->nent);
+    }
+    for (int st = 0; st < RP_PROG_STAGES; st++) {
+        if (!(stages & (1u << st))) continue;
+        src[st].no_gpl_stage_sets = (uint8_t)keep;
+        if (!load_graphics_stage(&src[st], &sh[st], route)) return 0;
+    }
+    // 组装饰等只有解析 SPIR-V 后才知道。源字节（含调试替换）仍有效，只重装已改号的一段。
+    // 调用方统一释放失败前已装好的各段；不能改写其它程序共享的着色器。
+    if (sets && !keep && stages == 3u && nvn_gpu_vk_shader_gpl_sets_ok) {
+        const int vs = nvn_gpu_vk_shader_gpl_sets_ok(sh[NVN_GPU_SH_VS]);
+        const int fs = nvn_gpu_vk_shader_gpl_sets_ok(sh[NVN_GPU_SH_FS]);
+        if (vs != fs) {
+            const int st = vs ? NVN_GPU_SH_VS : NVN_GPU_SH_FS;
+            nvn_gpu_shader_release(sh[st]);
+            sh[st] = NULL;
+            src[st].no_gpl_stage_sets = 1;
+            return load_graphics_stage(&src[st], &sh[st], route);
+        }
+    }
+    return 1;
+}
 
 static struct entry *build_graphics(const uint8_t *bytes, size_t len,
                                     const struct s2a_source_entry_view views[RP_PROG_STAGES],
@@ -2078,6 +2123,8 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             }
         }
     }
+    nvn_gpu_layout layouts[RP_PROG_STAGES] = {0};
+    nvn_gpu_shader_src sources[RP_PROG_STAGES] = {0};
     int fs_done = 0, fs_exact = 0, fs_n = 0; s2a_fetch_scale fs_tab[32];   // 内部分辨率：片元程序的取纹素倍率表（见下）
     for (int st = 0; st < nst && !e->failed; st++) {
         if (!fp.stage[st].present) continue;
@@ -2154,19 +2201,19 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             if (need == 0) e->prog.fu_readonly_stages |= 1u << st;
             if (need > 0) e->prog.fu_storage_stages |= 1u << st;
         }
-        nvn_gpu_layout L = {0}; L.ent = ent; L.nent = e->prog.nent[st]; L.support_bytes = fp.support_bytes; L.id_src = "s2a-direct-program-v1";
+        layouts[st] = (nvn_gpu_layout){.ent = ent, .nent = e->prog.nent[st], .support_bytes = fp.support_bytes,
+                                         .id_src = "s2a-direct-program-v1"};
         nvn_gpu_shader_src src = {0}; src.stage = (nvn_gpu_stage)st; src.kind = NVN_GPU_BLOB_SPIRV;
-        src.blob = fp.stage[st].spirv; src.bytes = fp.stage[st].spirv_bytes; src.entry = "main"; src.layout = &L;
+        src.blob = fp.stage[st].spirv; src.bytes = fp.stage[st].spirv_bytes; src.entry = "main"; src.layout = &layouts[st];
         src.precompiled = (uint8_t)lib;
         if (views[st].key) memcpy(src.key, views[st].key, 8);
         if (views[st].key) spv_override(views[st].key, st, &src);
-        nvn_gpu_err err = {0};
-        if (lib) lp_diag_add(route == LP_BUILD_FG ? LP_FG_LOAD : LP_WARM_LOAD);
-        nvn_gpu_rc lr = nvn_gpu_shader_load(&src, &e->prog.sh[st], &err);
-        if (!nvn_gpu_ok(lr)) { red_load(lr, &src, "shader_load_failed", err.why); e->failed = 1; }
-        else if (st == NVN_GPU_SH_FS && nst == 2 && !(opt && (opt->canon || opt->gpl_warm))) load_cold_fragment(&e->prog, &src);
+        sources[st] = src;
         prog_c1_take(&e->prog, st, views[st].c1, views[st].c1_bytes);
     }
+    if (!e->failed && !load_graphics_stages(sources, stages, e->prog.sh, route)) e->failed = 1;
+    if (!e->failed && stages == 3u && !(opt && (opt->canon || opt->gpl_warm)))
+        load_cold_fragment(&e->prog, &sources[NVN_GPU_SH_FS]);
     // 顶点存储拆分：出包预编库件不接（库件的特化常量只按图形阶段给，计算版没有同一份证明），按失败退回现编；现编的建计算版
     if (!e->failed && fp.vc.present) {
         if (lib) { red1("vertex_compute_from_library", "vs"); e->failed = 1; }

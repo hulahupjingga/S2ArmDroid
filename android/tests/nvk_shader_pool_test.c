@@ -96,6 +96,9 @@ static int fake_gs_result_tag;        // 非 0：结果里多带一个无关字�
 static const char *fake_vc_section;   // 非 NULL：结果 content 里多带这一节 vertexCompute（顶点存储拆分）的正文
 static nvn_gpu_layout_ent vc_layout[16]; static uint32_t vc_layout_n;   // 计算阶段（CS）装载时收到的布局（顶点存储拆分的计算版）
 static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, shader_release_count;
+static int fixture_gpl_sets;
+static unsigned original_stage_mask;
+int nvn_vk_gpl_stage_sets_on(void) { return fixture_gpl_sets; }
 static int fixture_gate_probe;   // nvk_gate_probe：只读探测开关（缺省 0）
 static int fixture_spv_override;   // nvk_spv_override：调试换阶段 SPIR-V（缺省 0）
 static int fixture_fact_lib = -1;   // nvk_fact_lib：事实复用登记库程序（-1 = 取生产缺省，开）
@@ -517,6 +520,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
             fixture_fragment_outputs = out;
         }
 #endif
+        if (fixture_gpl_sets && s->no_gpl_stage_sets) original_stage_mask |= 1u << s->stage;
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
         if (s->stage == NVN_GPU_SH_CS && s->layout) { vc_layout_n = s->layout->nent < 16 ? s->layout->nent : 16; memcpy(vc_layout, s->layout->ent, vc_layout_n * sizeof *vc_layout); }
         *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : (int)s->stage + 1);
@@ -690,7 +694,11 @@ static void gs_request_test(void) {
     }
     CHECK(counts[0] == 32 && counts[1] == 32 && counts[2] == 32, "GS request texture facts are 32 per actual stage");
     rp_shader_reset(); fake_gs_success = 1; memset(gs_loads, 0, sizeof gs_loads); p = NULL;
+    fixture_gpl_sets = 1;
+    original_stage_mask = 0;
     rc = rp_shader_resolve(&q, &p);
+    fixture_gpl_sets = 0;
+    CHECK(original_stage_mask == 7u, "GS keeps the original layout for all three stages");
     CHECK(rc == 0 && p, "three-stage compiler result resolves into a replay program");
     CHECK(gs_loads[NVN_GPU_SH_VS] == 1 && gs_loads[NVN_GPU_SH_FS] == 1 && gs_loads[NVN_GPU_SH_GS] == 1,
           "result loads VS FS and GS with their actual stage IDs");
