@@ -14,6 +14,7 @@ struct gm_piece {
     struct rp_pool_range r;
     uint32_t offset;
     uint8_t unarmed;
+    uint8_t refresh;   // MS 预绑定借用的在途片，后继读必须重取，不影响 CPU 写保护判定
     uint8_t inherit;   // 内容已从上一槽按 GPU 拷来（gm_inherit），首次同步按页补脏，不整片重取
     uint64_t seen;
 };
@@ -230,7 +231,7 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
     gms[GMS_CALL]++; gms_flush();
     if (!first && !s->unarmed && dirty == s->dirty && mapping == s->mapping && gen == s->buf_gen &&
         cpu_gen == s->cpu_gen && !nvn_dirty_tracking_unreliable()) return NULL;
-    int unarmed = 0;
+    int unarmed = 0, deferred = 0;
     for (int j = 1; j <= s->count; j++) {
         struct gm_piece *v = &s->pieces[j];
         if (!v->offset) continue;
@@ -245,8 +246,11 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             nvn_gpu_buf buf; uint64_t off;
             rp_pass_flush(c);
             if (!rp_buf_resolve(c, a, size, &buf, &off) || (off & 3)) return "pool_map_gpu_unresolved";
-            nvn_gpu_copy_buf(c, buf, off, s->buf, v->offset, size);
-            v->unarmed = 0;   // 镜像的登记和回写会推进 rp_buf_epoch，落地后再从 CPU 取数。
+            // 预绑定时还没执行 TS，不能把登记时的代号当作已同步。下次使用（含撤销本笔后）重取这一片。
+            v->refresh = rp_mesh_defer_copy((nvn_gpu_buf_copy){buf, off, s->buf, v->offset, size});
+            if (v->refresh) deferred = 1;
+            else nvn_gpu_copy_buf(c, buf, off, s->buf, v->offset, size);
+            v->unarmed = 0;
         } else {
             // 游戏内存这一片只有三种来源会变：游戏写（写跟踪）、GPU 写落地（落地的 memcpy 同样触发写跟踪；未跟踪的池
             // 在下面 nvn_dirty_protect_armed 处判成未布防、每次整片取）、回放自己在 CPU 上写（rp_write_note 区间日志）。
@@ -259,7 +263,7 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             uint64_t rlo[GM_RUNS], rhi[GM_RUNS]; int nr = 0;
             // 继承来的片（gm_inherit）内容是上一槽最后一次同步时的样子、戳也随之继承：按非首次判，只补脏页
             const int pf = first && !v->inherit, unrel = nvn_dirty_tracking_unreliable();
-            int full = pf || v->unarmed || mapping != s->mapping || unrel;
+            int full = pf || v->refresh || v->unarmed || mapping != s->mapping || unrel;
             if (full) { gms[GMS_F_FIRST] += pf; gms[GMS_F_UNARMED] += v->unarmed != 0 && !pf; gms[GMS_F_MAP] += mapping != s->mapping && !pf; gms[GMS_F_UNREL] += unrel && !pf; }
             if (!full) {
                 const struct gm_dirty_ctx x = {s->dirty, s->wmark};
@@ -272,6 +276,7 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             }
             // 只有重新保护过的页才保证后续写入推进脏页代号。未跟踪、并发解保护或缺少钩子时，
             // 下一笔仍需取新快照，不能因为没有脏页就复用这一片。布防总按整片。
+            v->refresh = 0;
             v->unarmed = !nvn_dirty_protect_armed || !nvn_dirty_protect_armed(src, (size_t)size);
             unarmed |= v->unarmed;
             if (pf) {
@@ -289,7 +294,7 @@ static const char *gm_sync(nvn_gpu_cmd c, struct gm_slot *s, int first) {
             }
         }
     }
-    s->unarmed = unarmed; s->dirty = dirty; s->mapping = mapping; s->buf_gen = gen; s->cpu_gen = cpu_gen; s->wmark = wmark;
+    s->unarmed = unarmed; s->dirty = dirty; s->mapping = mapping; s->buf_gen = deferred ? 0 : gen; s->cpu_gen = cpu_gen; s->wmark = wmark;
     return NULL;
 }
 
@@ -308,7 +313,7 @@ static int gm_inherit(nvn_gpu_cmd c, struct gm_slot *s, struct gm_slot *prev) {
         while (k <= prev->count && prev->pieces[k].r.guest < v->r.guest) k++;
         if (k > prev->count) break;
         const struct gm_piece *pv = &prev->pieces[k];
-        if (!pv->offset || !gm_same(&pv->r, &v->r)) continue;
+        if (!pv->offset || pv->refresh || !gm_same(&pv->r, &v->r)) continue;
         v->inherit = 1; v->unarmed = pv->unarmed; n++;
         gms[GMS_INH]++; gms[GMS_INH_B] += v->r.bytes;
         if (rl && rs + rl == pv->offset && rd + rl == v->offset) { rl += v->r.bytes; continue; }

@@ -315,6 +315,11 @@ int rp_res_new_sizes_take(void);     // 诊断读数：上次调用以来新建�
 int rp_fence_done(uint64_t f);       // 栅栏值 f 及之前交出去的活显卡都做完了
 extern int rp_split_draws;       // 中途交段：每段的笔数（见 rp_exec.c）
 extern int rp_split_pass_draws, rp_split_pass_max;   // 超长通道中途先交：每段笔数、每次提交最多切几次（见 rp_exec.c pass_split）
+// 仅 MS 预绑定时暂存镜像间的有序拷贝，返回非零表示已接管（分配失败由 mesh_execute 统一拒绝）。
+int rp_mesh_defer_copy(nvn_gpu_buf_copy copy);
+enum rp_mesh_write_action { RP_MESH_WRITE_BEGIN, RP_MESH_WRITE_KEEP, RP_MESH_WRITE_CANCEL };
+void rp_mesh_writes(enum rp_mesh_write_action action);   // 撤销未派发的网格阶段登记的写回
+nvn_gpu_cmd rp_mesh_cut(nvn_gpu_cmd c);   // 交换缓冲到限：收通道并交主段，返回续录用的段
 uint64_t rp_seg_serial(void);   // 第几个后端段：段里的暂存内容（arena 切片）只在同一段里能复用
 uint64_t rp_present_draw_count(void);   // 进程累计绘制笔数（帧级账同源）：[上屏] 交给后端回写暂存自动选择（nvn_gpu_land_auto_present）
 void rp_exec_totals(uint64_t *exec_ns, uint64_t *subs);   // 进程累计：最外层回放用时 / 提交次数（与帧级账同源，只读）
@@ -371,6 +376,7 @@ int rp_buf_cpu_snapshot(uint64_t addr, uint64_t len, void *dst);
 uint64_t rp_buf_gpu_write_note(uint64_t addr, uint64_t len, uint64_t *pool_key); void rp_buf_gpu_write_land(uint64_t pool_key, uint64_t id, int ok);
 struct rp_gpu_write_ref { uint64_t pool_key, id; uint32_t index; };
 extern struct nvn_gpu_diag_hooks nvn_vk_diag_hooks __attribute__((weak));
+int rp_buf_gpu_write_keep(uint64_t key, uint64_t id);   // 已确认的网格写成功并入早先登记时返回 1
 uint64_t rp_buf_gpu_write_note_source(uint64_t addr, uint64_t len, uint64_t copy_len,
                                      uint64_t *pool_key, int *merged, unsigned source);
 void rp_buf_gpu_write_snapshot_diag(const struct rp_gpu_write_ref *refs, uint32_t count,

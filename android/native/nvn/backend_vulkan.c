@@ -798,6 +798,12 @@ struct nvn_gpu_cmd_s {
     uint64_t *refseen;               // 本段已引用句柄的备忘（#1194）：直接映射，槽里 = 句柄指针 | 类型；第一次引用时懒分配，随段释放
     uint64_t refseen_epoch;          // 备忘建表（或上次清空）时的 g_rel_epoch；与现在不一致就整表作废
     uint32_t refseen_hits;           // 本段备忘命中的次数（只给宿主用例读：nvn_gpu_vk_test_cmd_refseen_hits）
+    struct arena_observation {
+        const void *cpu;
+        uint32_t tag;
+        nvn_gpu_arena_observer fn;
+    } *observations;
+    size_t observation_count, observation_cap;
     struct vk_staging *staging;
     uint32_t nstaging, scap;
     uint64_t stg_bytes;              // 本段挂着的暂存块字节合计（段完成才还）：回放层按它把前置段攒到上限就先交（nvn_gpu_cmd_staging_bytes）
@@ -3599,6 +3605,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     // 放弃的段（abort / 带粘滞错误不提交）没走过 vkEndCommandBuffer 的清空：两级回放队列里可能还有它的记录（往上传片里填、引用它的暂存缓冲 / 管线），
     // 先整队清空再归还 / 销毁下面这些资源。执行过的段已经过了 GPU 完成，记录早就做完了
     if (!executed) vk_dq_drain();
+    free(c->observations);
     if (c->bc_first_time) bc_time_finish(c, 0);
     if (c->bc_batch) bc_batch_discard(c, executed);
     prs_release(c, executed);   // 回收的整池组：先把反馈补丁写回正典再放回（要在下面销毁快照视图、归还表引用之前：补丁的正典内容引用着表里的视图）
@@ -4129,6 +4136,12 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         terminal_notify_locked();
         pthread_mutex_unlock(&g_mu);
     } else {
+        // new_staging 是 HOST_COHERENT。只在栅栏成功后读，先于 done 和暂存块复用。
+        // 中途段独立退休，等整次提交才读会踩到下一段。
+        if (s->cmd && s->executed) for (size_t i = 0; i < s->cmd->observation_count; ++i) {
+            const struct arena_observation *o = &s->cmd->observations[i];
+            o->fn(o->cpu, o->tag);
+        }
         // 发布顺序：先 done（核心回写），done 返回后才推进已完成值。
         segment_done(s, NVN_GPU_DONE_OK, NVN_GPU_OK, NULL);
         pthread_mutex_lock(&g_mu);
@@ -6452,6 +6465,20 @@ nvn_gpu_rc nvn_gpu_arena_alloc(nvn_gpu_cmd ch, uint64_t bytes, uint32_t align, n
     out->va = 0;
     c->arena_used = off + bytes;
     return rc(NVN_GPU_OK);
+}
+
+int nvn_gpu_arena_observe(nvn_gpu_cmd c, const void *cpu, uint32_t tag, nvn_gpu_arena_observer fn) {
+    if (!c || !cpu || !fn) return 0;
+    if (c->observation_count == c->observation_cap) {
+        if (c->observation_cap > SIZE_MAX / 2 / sizeof *c->observations) return 0;
+        size_t n = c->observation_cap ? 2 * c->observation_cap : 16;
+        struct arena_observation *p = realloc(c->observations, n * sizeof *p);
+        if (!p) return 0;
+        c->observations = p;
+        c->observation_cap = n;
+    }
+    c->observations[c->observation_count++] = (struct arena_observation){cpu, tag, fn};
+    return 1;
 }
 
 // 暂存填充（契约见 nvn_backend.h）：两级回放开着时交录制线程按序拷（nvn_vk_dq.inc vk_dq_fill），关着就地拷。

@@ -576,7 +576,18 @@ void main() {{
     live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--peek-live',
                   '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-ubo-peek', '--mesh')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
-        result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
+        if sys.argv[1] == '--mesh':
+            # 只在声明索引的分配处注入一次失败，验证没有声明和 OOM 的负缓存行为不同。
+            parser = out / 'mesh-program-result.c'
+            code = (native / 'nvn/nvn_vk_program_result.c').read_text()
+            include = '#include "nvn_vk_image_index.inc"'
+            assert code.count(include) == 1
+            parser.write_text(code.replace(include, 'extern int mesh_index_oom;\n'
+                '#define calloc(n, s) (mesh_index_oom ? (mesh_index_oom = 0, (void *)0) : calloc(n, s))\n'
+                + include + '\n#undef calloc'))
+            result = run('mesh', original, [*libs, parser], args=('--mesh',), extra_flags=['-DS2A_TEST_MESH_INDEX_OOM'])
+        else:
+            result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
         sys.stdout.write(result.stdout)
         sys.stderr.write(result.stderr)
         return result.returncode

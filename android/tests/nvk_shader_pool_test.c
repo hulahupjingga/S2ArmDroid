@@ -3498,6 +3498,9 @@ static int mesh_source(unsigned slot, int task, int change, uint8_t key[8]) {
     return mesh_source_flip(slot, task, change, change == 0x68 ? 0x80 : 1, key);
 }
 
+#ifdef S2A_TEST_MESH_INDEX_OOM
+int mesh_index_oom;
+#endif
 static int mesh_pool_test(void) {
     fake_depth_clip = fake_gs_success = fixture_mesh = 1;
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
@@ -3695,6 +3698,52 @@ static int mesh_pool_test(void) {
               fs[2].src_kind == NVN_RB_IMG && !fs[2].set && fs[2].binding == 16 &&
               fs[3].src_kind == NVN_RB_SUPPORT && !fs[3].set && fs[3].binding == 28,
               "mesh FS preserves set 0 cbuf, texture, image and support");
+    }
+    separate_fixture = 0; rp_S.tex[1][0] = 0;
+    memcpy(rp_S.skey[1], k[0], 8);
+    // 反射声称使用贴图，模块没有对应声明。相同身份只走一次装载，不能逐笔重装。
+    bind_pools(100);
+    for (int pass = 0; pass < 3; ++pass) {
+        int slot = slots[pass], expected = slot == 1 ? 4 : slot - 2;
+        rp_shader_reset();
+        for (int i = 0; i < 3; i++) {
+            mesh_fixture_json(json[i], lp_key(k[i]), slots[i], 1);
+            if (slots[i] == slot) {
+                char *end = strchr(json[i], ']'), tail[512];
+                CHECK(end, "mesh JSON binding array");
+                if (!end) return 1;
+                snprintf(tail, sizeof tail, "%s", end);
+                snprintf(end, sizeof json[i] - (size_t)(end - json[i]),
+                         "%s{\"msl_name\":\"t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":1}%s", i ? "," : "", tail);
+            }
+            for (int j = 0; j < RECORDS; j += 2) if (data[j] == (uint8_t *)json[i]) lengths[j] = strlen(json[i]);
+        }
+        // 库句柄按资源根缓存，切换资源根才重读索引。
+        char next[320], sub[480];
+        snprintf(next, sizeof next, "%s/unproven-%d", root, slot); mkdir(next, 0700);
+        snprintf(sub, sizeof sub, "%s/shaders", next); mkdir(sub, 0700);
+        snprintf(sub, sizeof sub, "%s/shaders/direct", next); mkdir(sub, 0700);
+        snprintf(sub, sizeof sub, "%s/shaders/direct/b-%s-vk", next, DMSH_CHAIN); mkdir(sub, 0700);
+        CHECK(!lp_write(sub, keys, kind, data, lengths, RECORDS), "write unproven texture fixture");
+        CHECK(!setenv("S2A_SHADER_REVISION_ROOT", next, 1), "select fixture root");
+#ifdef S2A_TEST_MESH_INDEX_OOM
+        mesh_index_oom = 1;
+        CHECK(rp_shader_resolve(&q, &p) < 0 && !p && !mesh_index_oom, "declaration index OOM must retry");
+#endif
+        before = shader_load_count;
+        for (int i = 0; i < 8; i++) CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "unproven texture refused");
+        CHECK(shader_load_count - before == expected,
+              "cache unproven texture slot %d, loads=%d, red=%s", slot, shader_load_count - before, last_red);
+        // 登记贴图只改变该阶段的事实。模块仍缺声明，新身份须重新核对一次，再次拒收。
+        before = shader_load_count;
+        separate_fixture = 1; rp_S.tex[slot][0] = 78;
+        for (int i = 0; i < 2; i++) CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "missing declaration after registration");
+        CHECK(shader_load_count - before == expected, "new texture fact for slot %d must retry once, loads=%d",
+              slot, shader_load_count - before);
+        separate_fixture = 0; rp_S.tex[slot][0] = 0;
+        alias_rmdir(sub);
+        snprintf(sub, sizeof sub, "%s/shaders/direct", next); rmdir(sub);
+        snprintf(sub, sizeof sub, "%s/shaders", next); rmdir(sub); rmdir(next);
     }
     rp_shader_reset(); s2a_source_clear(); unsetenv("S2A_SHADER_REVISION_ROOT");
     CHECK(shader_release_count == shader_load_count, "mesh load/release balance");

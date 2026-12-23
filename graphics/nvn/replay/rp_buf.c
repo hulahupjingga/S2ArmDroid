@@ -656,6 +656,78 @@ static uint64_t sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, st
     return host_bytes;
 }
 
+// 普通写在登记前合并，网格写在两阶段都通过绑定检查后合并。只向更早的登记并，
+// 不吞掉还没确认的同笔其他区间。调用方持 g_bmu。
+static uint64_t gpu_write_merge(struct shadow *s, struct gpu_write w) {
+    const uint64_t off = w.off, len = w.len, copy_len = w.copy_len, sub = w.sub;
+    const uint64_t addr = (uintptr_t)s->mem + off;
+    const int mi = w.mi;
+    unsigned source = w.sources;
+    int merged_compute_only = w.compute_only;
+    uint64_t id = 0;
+    // 同一份镜像、同一次提交、没开始落地的登记之间两两互不相接（每次登记都经过这里合并），所以与这一段相接的记录只可能直接与这一段相接，单遍扫描即可。
+    // 那一份镜像还没建出来 = 不可能有记在它上面的登记，也就没有可并的：走下面的老路（mirror_pick 会建它）。
+    int hit = -1; uint64_t lo = off, hi = off + len, copy_hi = off + copy_len, old_sum = 0;   // 并集 [lo, hi)；old_sum = 被并掉的旧记录原长度之和
+    for (int k = 0; s->m[mi].buf && k < s->ngw; k++) {
+        struct gpu_write *g = &s->gw[k];
+        if (k == hit || (w.id && g->id >= w.id) || g->sub != sub || g->mi != mi || g->landing || g->off > hi || lo > g->off + g->len) continue;   // 相交或首尾相接才并
+        if (g->off < lo) lo = g->off;
+        if (g->off + g->len > hi) hi = g->off + g->len;
+        if (g->off + g->copy_len > copy_hi) copy_hi = g->off + g->copy_len;
+        if (source) source |= g->sources;
+        merged_compute_only &= g->compute_only;
+        old_sum += g->len;
+        if (hit < 0) { hit = k; id = g->id; }
+        else {   // 又一条与并集相接：吸进第一条，自己撤掉（它的登记号还在本次提交的落地表里，迟到的落地按「找不到」忽略）
+            { struct gpu_write *h = &s->gw[hit]; if (!g->st || !h->st) h->st = 0; else if (g->st < h->st) h->st = g->st; if (g->lg < h->lg) h->lg = g->lg; }   // 落地核对：取最早的代号
+            rp_perf_add(RP_PERF_GW_MERGED_N, 1);
+            s->gw[k] = s->gw[--s->ngw]; __atomic_sub_fetch(&g_gw_live, 1, __ATOMIC_RELEASE);
+            if (hit == s->ngw) hit = k;   // 被换走的是最后一条、恰好是 hit：它现在在 k
+            k--;                          // 换过来的那条还没看
+        }
+    }
+    if (hit >= 0) {
+        struct gpu_write *g = &s->gw[hit];
+        g->off = lo; g->len = hi - lo; g->copy_len = copy_hi - lo;
+        if (source) g->sources |= (uint8_t)source;
+        g->compute_only = merged_compute_only;
+        if (w.id) {   // 网格预绑定已做过保护，合并时同样取最早的代号
+            if (w.st < g->st) g->st = w.st;
+            if (w.lg < g->lg) g->lg = w.lg;
+        } else if (g_land_chk > 0 && g->st) {   // 落地核对：新并进来的这段也要加保护；代号保留最早那条的（宁可多报命中）。新段不在跟踪里就整条按不在跟踪里算
+            if (nvn_dirty_tracked((const void *)(uintptr_t)addr, (size_t)len)) nvn_dirty_protect((const void *)(uintptr_t)addr, (size_t)len); else g->st = 0;
+        }
+        mirror_touch(&s->m[mi], off, off + len);
+        const uint64_t grow = g->len > old_sum ? g->len - old_sum : 0;   // 这一段真正新增的字节；其余是和已登记的重叠（本来要多拷一遍的）
+        rp_perf_add(RP_PERF_GW_MERGED_N, 1);
+        rp_perf_add(RP_PERF_GW_MERGED_KB, (len > grow ? len - grow : 0) / 1024);
+    }
+    return id;
+}
+
+int rp_buf_gpu_write_keep(uint64_t key, uint64_t id) {
+    if (!g_gw_merge_on) return 0;
+    int merged = 0;
+    buf_lock();
+    struct shadow *s = shadow_lookup_locked((const uint8_t *)(uintptr_t)key);
+    if (s && s->ngw > 1) for (int i = s->ngw - 1; i >= 0; --i) {
+        const struct gpu_write w = s->gw[i];
+        if (w.id != id || w.landing) continue;
+        // 先拿出本项。合并会移动末项，未命中时原位放回。
+        s->gw[i] = s->gw[--s->ngw];
+        if (gpu_write_merge(s, w)) {
+            __atomic_sub_fetch(&g_gw_live, 1, __ATOMIC_RELEASE);
+            merged = 1;
+        } else {
+            s->gw[s->ngw++] = s->gw[i];
+            s->gw[i] = w;
+        }
+        break;
+    }
+    buf_unlock();
+    return merged;
+}
+
 // GPU 往池里写（计算着色器写存储缓冲）。提交线程登记这一段，返回登记号；段完成时 rp_buf_gpu_write_land 把结果拷回游戏内存、撤掉登记。
 // pool_key：这段所在池的起点（落地时凭它找镜像：池已经销毁就什么都不做）。0 = 地址不在登记过的池里。
 // 同段合并（开关 nvk_land_merge，缺省开）：本次提交里已经登记过、同一份镜像、还没开始落地、区间与这一段相交或首尾相接的那一条，
@@ -684,39 +756,9 @@ static uint64_t gpu_write_note(uint64_t addr, uint64_t len, uint64_t copy_len, u
         if (merged && merge_on) {
             const int mi = mirror_slot(s, off, len);
             int merged_compute_only = compute_only && mirror == s->m[mi].buf;
-            // 同一份镜像、同一次提交、没开始落地的登记之间两两互不相接（每次登记都经过这里合并），所以与这一段相接的记录只可能直接与这一段相接，单遍扫描即可。
-            // 那一份镜像还没建出来 = 不可能有记在它上面的登记，也就没有可并的：走下面的老路（mirror_pick 会建它）。
-            int hit = -1; uint64_t lo = off, hi = off + len, copy_hi = off + copy_len, old_sum = 0;   // 并集 [lo, hi)；old_sum = 被并掉的旧记录原长度之和
-            for (int k = 0; s->m[mi].buf && k < s->ngw; k++) {
-                struct gpu_write *g = &s->gw[k];
-                if (k == hit || g->sub != sub || g->mi != mi || g->landing || g->off > hi || lo > g->off + g->len) continue;   // 相交或首尾相接才并
-                if (g->off < lo) lo = g->off;
-                if (g->off + g->len > hi) hi = g->off + g->len;
-                if (g->off + g->copy_len > copy_hi) copy_hi = g->off + g->copy_len;
-                if (source) source |= g->sources;
-                merged_compute_only &= g->compute_only;
-                old_sum += g->len;
-                if (hit < 0) { hit = k; id = g->id; }
-                else {   // 又一条与并集相接：吸进第一条，自己撤掉（它的登记号还在本次提交的落地表里，迟到的落地按「找不到」忽略）
-                    { struct gpu_write *h = &s->gw[hit]; if (!g->st || !h->st) h->st = 0; else if (g->st < h->st) h->st = g->st; if (g->lg < h->lg) h->lg = g->lg; }   // 落地核对：取最早的代号
-                    rp_perf_add(RP_PERF_GW_MERGED_N, 1);
-                    s->gw[k] = s->gw[--s->ngw]; __atomic_sub_fetch(&g_gw_live, 1, __ATOMIC_RELEASE);
-                    if (hit == s->ngw) hit = k;   // 被换走的是最后一条、恰好是 hit：它现在在 k
-                    k--;                          // 换过来的那条还没看
-                }
-            }
-            if (hit >= 0) {
-                struct gpu_write *g = &s->gw[hit];
-                g->off = lo; g->len = hi - lo; g->copy_len = copy_hi - lo;
-                if (source) g->sources |= (uint8_t)source;
-                g->compute_only = merged_compute_only;
-                if (g_land_chk > 0 && g->st) {   // 落地核对：新并进来的这段也要加保护；代号保留最早那条的（宁可多报命中）。新段不在跟踪里就整条按不在跟踪里算
-                    if (nvn_dirty_tracked((const void *)(uintptr_t)addr, (size_t)len)) nvn_dirty_protect((const void *)(uintptr_t)addr, (size_t)len); else g->st = 0;
-                }
-                mirror_touch(&s->m[mi], off, off + len);
-                const uint64_t grow = g->len > old_sum ? g->len - old_sum : 0;   // 这一段真正新增的字节；其余是和已登记的重叠（本来要多拷一遍的）
-                rp_perf_add(RP_PERF_GW_MERGED_N, 1);
-                rp_perf_add(RP_PERF_GW_MERGED_KB, (len > grow ? len - grow : 0) / 1024);
+            id = gpu_write_merge(s, (struct gpu_write){.off = off, .len = len, .mi = mi, .sub = sub,
+                .copy_len = copy_len, .sources = source, .compute_only = merged_compute_only});
+            if (id) {
                 *pool_key = (uint64_t)(uintptr_t)mem; *merged = 1;
                 buf_unlock();
                 return id;
@@ -797,7 +839,8 @@ static int xo_pieces(uint64_t addr, uint64_t len, struct xo_piece *p) {
 }
 // 别的对象（不是 s）上没落地的 GPU 写里，落在 [addr, addr + len) 同一批字节上的段数；-1 = 说不清（调用方按有算）。
 //   m 非空（m 是 s 的镜像，addr 在 s 的池里）：每段按 GPU 顺序从写者镜像拷进 m。持 g_bmu。
-static int xo_scan(const struct shadow *s, struct mirror *m, uint64_t addr, uint64_t len) {
+#pragma weak rp_mesh_defer_copy
+static int xo_scan(const struct shadow *s, struct mirror *m, uint64_t addr, uint64_t len, int *deferred) {
     if (!alias_count || !g_gw_live) return 0;
     if (g_act_all) { xo_add(5, 1); return -1; }
     const int reader_aliased = !alias_outside(addr, len);
@@ -825,7 +868,9 @@ static int xo_scan(const struct shadow *s, struct mirror *m, uint64_t addr, uint
                 uint64_t last = rp_sub_serial();   // 排在本次提交已录的命令之后（写者的派发在前）
                 const nvn_gpu_cmd xc = sb && m->buf ? rp_xfer_cmd(&last) : NULL;
                 if (!xc) { xo_add(5, 1); continue; }
-                nvn_gpu_copy_buf(xc, sb, src, m->buf, dst, n);
+                if (rp_mesh_defer_copy && rp_mesh_defer_copy((nvn_gpu_buf_copy){sb, src, m->buf, dst, n}))
+                    *deferred = 1;
+                else nvn_gpu_copy_buf(xc, sb, src, m->buf, dst, n);
                 const size_t ps = nvn_dirty_page_size();
                 const uint64_t sub = rp_sub_serial(), p = ((uintptr_t)s->mem + dst - s->page0) / ps, q = ((uintptr_t)s->mem + dst + n - 1 - s->page0) / ps;
                 for (uint64_t k = p; k <= q && k < s->npages; k++) m->sub[k] = sub;   // 这几页本次提交 GPU 写过：之后的同步不能直写
@@ -846,12 +891,13 @@ static void xo_resolve(const struct shadow *s, struct mirror *m, uint64_t addr, 
     struct xo_memo *e = &g_xo_memo[(addr * 0x9E3779B97F4A7C15ull) >> 58];
     const uint64_t sub = rp_sub_serial();
     if (e->m == m && e->addr == addr && e->len == len && e->sub == sub && e->ep == g_gw_ep && e->ser == m->xs_ser) return;
-    if (xo_scan(s, m, addr, len) < 0) { e->m = NULL; return; }
+    int deferred = 0;   // MS 预绑定的拷贝尚未录制，后继派发仍需按写入代号重新同步
+    if (xo_scan(s, m, addr, len, &deferred) < 0 || deferred) { e->m = NULL; return; }
     *e = (struct xo_memo){m, addr, len, sub, g_gw_ep, m->xs_ser};
 }
 // 查询：别的对象上有没有没落地的写碰这批字节（说不清按有）。持 g_bmu。
 static int xo_pending(const struct shadow *s, uint64_t addr, uint64_t len) {
-    const int x = xo_scan(s, NULL, addr, len);
+    const int x = xo_scan(s, NULL, addr, len, NULL);
     if (x) xo_add(3, 1);
     return x != 0;
 }

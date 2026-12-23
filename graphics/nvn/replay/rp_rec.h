@@ -48,6 +48,8 @@ struct rp_rec {
     nvn_gpu_cmd pre;       // 前置段：本次提交里资源同步用的传输，先于 cmd 提交
     struct sub *sub;       // 当前段挂着的完成后副作用
     uint32_t mid;          // 这次提交已经用掉几个中间值
+    uint64_t mesh_seg, mesh_bytes;   // 当前主段内已分配的任务/网格交换缓冲
+    struct mesh_copies *mesh_copies;   // 只在 TS 后继的 MS 预绑定期间借用
     uint64_t split_base;   // 上次中途交段时的累计绘制笔数
     int ret_n;             // OP_CALL 嵌套深度
     int pass_cuts;         // 这次提交里已在通道中途切过几次

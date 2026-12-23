@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECT = ROOT / 'android/native/direct'
@@ -251,6 +252,56 @@ def test(tmp):
     print('Vulkan 1.1 mesh: 12 wrapped stages (including EXIT repair/skip), 2 pulls + 4 depth/link variants, 2 helpers passed')
 
 
+def gpu(tmp):
+    """Optional real, offscreen Vulkan draw on a Mac with MoltenVK and the Khronos validation layer."""
+    compile_shader(tmp, 'draw-ts.comp', """
+        layout(local_size_x=32) in;
+        shared uint shared_memory[12];
+        void main() {
+            if (gl_LocalInvocationIndex == 0) {
+                shared_memory[9] = 1;
+                shared_memory[10] = shared_memory[0];
+            }
+        }
+    """)
+    compile_shader(tmp, 'draw-ms.comp', """
+        layout(local_size_x=32) in;
+        shared uint shared_memory[138];
+        void main() {
+            uint i = gl_LocalInvocationIndex;
+            if (i < 3) {
+                shared_memory[8+i] = floatBitsToUint(i == 1 ? 0.765625 : -0.75);
+                shared_memory[40+i] = floatBitsToUint(i == 2 ? 0.765625 : -0.75);
+                shared_memory[72+i] = floatBitsToUint(0.5);
+                shared_memory[104+i] = floatBitsToUint(1.0);
+            }
+            if (i == 0 && (shared_memory[6] == 7 || shared_memory[0] == 7)) {
+                shared_memory[136] = 1u << 24;
+                shared_memory[137] = 0x00020100u;
+            }
+        }
+    """)
+    compile_shader(tmp, 'draw-fs.frag', """
+        layout(location=0) out vec4 color;
+        void main() { color = vec4(1,0,1,1); }
+    """)
+    prefix = Path(os.environ.get('HOMEBREW_PREFIX', '/opt/homebrew'))
+    env = os.environ.copy()
+    env.setdefault('VK_ICD_FILENAMES', str(prefix / 'opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json'))
+    env.setdefault('VK_LAYER_PATH', str(prefix / 'share/vulkan/explicit_layer.d'))
+    env.setdefault('VK_LAYER_VALIDATE_SYNC', '1')
+    src = ROOT / 'android/tests/spirv_mesh_draw.c'
+    exe = tmp / 'draw'
+    subprocess.run([tool('cc'), '-std=c11', '-Wall', '-Werror', '-I', DIRECT, '-I', prefix / 'include',
+                    '-L', prefix / 'lib', f'-Wl,-rpath,{prefix}/lib', src, '-lvulkan', '-o', exe], check=True)
+    r = subprocess.run([exe], cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(r.stdout, end='')
+    r.check_returncode()
+    assert not re.search(r'VUID-|SYNC-HAZARD|Validation Error', r.stdout)
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as temp:
         test(Path(temp))
+        if '--gpu' in sys.argv:
+            gpu(Path(temp))

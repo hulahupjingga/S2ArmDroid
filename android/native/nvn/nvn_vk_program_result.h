@@ -41,7 +41,7 @@ struct fd_stage {
     int binst_unread;               // 图形阶段：结果的 c0Reads 证明不读 c0 + 0x644（本笔 base instance）；0 = 读或未知
     int binst_unread_static;        // 不做动态下标定界的证明；缺字段 / null = 未知
     struct fd_image_index *images;   // 此次解析独占，随 stage 一起释放
-    uint8_t images_scanned;
+    uint8_t images_scanned, images_oom;   // 无图像声明与索引临时分配失败分开
     int binst_static_present;       // 新结果带静态读集（null 也算有字段）
 };
 const struct fd_image_declaration *nvn_vk_image_declaration(struct fd_stage *stage, uint32_t set, uint32_t binding);

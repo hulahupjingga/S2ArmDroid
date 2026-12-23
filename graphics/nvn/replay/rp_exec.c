@@ -57,6 +57,7 @@ struct occ_ev { uint32_t pos; uint32_t report; uint64_t addr; };   // 遮挡计�
 struct gw_ev { uint64_t pool_key, id, readback_plus_one; };   // 本段里 GPU 写进池的一段（rp_buf_gpu_write_note 的登记）
 struct sub { struct ts_segment *ts_head, *ts_current; uint32_t refs; /* 录制者/末段回调持一引用，每个 mid 回调另持一引用。 */
              struct post *p; int n, cap, nfx; /* nfx：p 里时间戳报告以外的条数 */ uint64_t t_commit, frame; struct occ_ev *oe; int noe, oecap; uint64_t fence; struct gw_ev *gw; int ngw, gwcap; uint64_t readback_bytes;
+    int mesh_gw_start;   // 预绑定中的网格写回起点 + 1。0 = 无
     unsigned idle_cuts;   // 本次客体提交已用的空闲早交次数，随 sub 分配清零
     uint64_t *oc; uint32_t noc, occ_base; int gw_incomplete;   // oc：中途交过段的提交，各段的遮挡槽结果按整次提交的槽号攒在这里（没拆过为 NULL）；occ_base：最后一段的第一个槽号
     struct sub_cb { void (*fn)(void *arg, int ok); void *arg; } *cb; int ncb, cbcap; int cb_ok, executed; };   // cb：整次提交做完后要跑的回调（rp_sub_defer）；cb_ok：提交成功（sub_done 记）
@@ -414,6 +415,7 @@ uint64_t nvn_gpu_cmd_dispatch_count(nvn_gpu_cmd c) __attribute__((weak));
 #pragma weak nvn_gpu_readback_dirty_put
 #pragma weak rp_buf_gpu_write_land_masked
 #pragma weak rp_buf_gpu_write_note_ssbo
+#pragma weak rp_buf_gpu_write_keep   // 只链提交模块的计时夹具不带池镜像
 unsigned nvn_gpu_cmd_pass_cut_why(nvn_gpu_cmd c) __attribute__((weak));
 
 static int compare_write_ref(const void *a, const void *b) {
@@ -835,10 +837,12 @@ static void sub_split(int dispatch) {
 // 只在绘制之间、没有攒着的多笔间接绘制组时调；做法同第一次遮挡复位的就地交段（occ_first_reset_cut）。
 // 后端要声明「通道中间交段不改变反馈采样语义」（nvn_gpu_cmd_pass_cut_ok）；安卓后端 12-11 起支持，缺省仍关，等真机 A/B。
 int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_idle_pass。整次提交只交一段（rp_split_draws / nvk_split 为 0）时也不在通道中间交
-static int pass_cut_blocked(nvn_gpu_cmd cmd) {
+static int pass_cut_blocked(nvn_gpu_cmd cmd, int allow_closed) {
     // 优先只调一次 nvn_gpu_cmd_pass_cut_why；弱符号缺席的后端退回 pass_cut_ok，阻断记入独立未知位 16u（「其他」桶）不污染「借快照」。
-    const unsigned w = nvn_gpu_cmd_pass_cut_why ? nvn_gpu_cmd_pass_cut_why(cmd)
-                                                : (nvn_gpu_cmd_pass_cut_ok(cmd) ? 0u : 16u);
+    // 交换缓冲到限时也可能在通道外，只有「不在通道内」(1) 本身不妨碍交段。
+    unsigned w = nvn_gpu_cmd_pass_cut_why ? nvn_gpu_cmd_pass_cut_why(cmd)
+        : ((allow_closed && !rp_pass_is_open()) || nvn_gpu_cmd_pass_cut_ok(cmd) ? 0u : 16u);
+    if (allow_closed) w &= ~1u;
     if (w) {
         pf_add(RP_PERF_SPLIT_PASS_FB, 1);
         if (w & 4u) pf_add(RP_PERF_SPLIT_PASS_BLK_FB, 1);
@@ -851,6 +855,17 @@ static int pass_cut_blocked(nvn_gpu_cmd cmd) {
 // 活动查询已占用最后一槽时，收掉当前通道后无法在下一段续计。
 static int occ_cannot_resume(void) {
     return g_occ_counting && g_occ_seg && g_occ_next >= OCC_SLOTS;
+}
+// 网格计算本就要收通道。只在两笔之间切，沿用中途段的遮挡、脏页、栅栏和完成回调。
+// 与前置段暂存上限一样，时间线中间值用尽或遮挡无法续计时保留原段，不能丢绘制。
+nvn_gpu_cmd rp_mesh_cut(nvn_gpu_cmd c) {
+    struct rp_rec *const R = rp_rec_cur;
+    if (!c || c != g_cmd || !g_sub || g_exec_skip_defer || !rp_rec_on_default()) return NULL;
+    if (split_reserved(R) || occ_cannot_resume() || pass_cut_blocked(c, 1)) return c;
+    rp_pass_flush(c);
+    if (rp_pass_is_open()) return NULL;
+    seg_cut(g_occ_seg);
+    return g_cmd;
 }
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
@@ -870,7 +885,7 @@ static void sub_split_pass(void) {
 #else
     if (g_mid >= SUB_STEP - 4) { pf_add(RP_PERF_SPLIT_PASS_BLK_MID, 1); return; }
 #endif
-    if (pass_cut_blocked(g_cmd)) return;
+    if (pass_cut_blocked(g_cmd, 0)) return;
     pf_add(RP_PERF_SPLIT_PASS, 1);
 #if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
     g_pass_cuts++;
@@ -901,7 +916,7 @@ static void pass_split(void) {
         if (nd - g_split_base < (uint64_t)g_split_seg_thr) return;
     }
     if (!rp_pass_split_ok() || split_reserved(R) || occ_cannot_resume()) return;
-    if ((g_split_pass_occ || draws < g_split_pass_thr) && pass_cut_blocked(g_cmd)) return;
+    if ((g_split_pass_occ || draws < g_split_pass_thr) && pass_cut_blocked(g_cmd, 0)) return;
     rp_pass_end(g_cmd);
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
     pf_add(RP_PERF_SEG_CUT_PASS, 1);
@@ -1495,7 +1510,7 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
     for (uint32_t z = 0; z < images; z++) for (uint32_t y = 0; y < rows; y++) {
         int merged = 0;
         uint64_t key = 0, at = addr + (uint64_t)z * image + (uint64_t)y * row;
-        int *merge = count == 1 ? &merged : NULL;
+        int *merge = count == 1 && !s->mesh_gw_start ? &merged : NULL;
         uint64_t id = mirror && rp_buf_gpu_write_note_ssbo
             ? rp_buf_gpu_write_note_ssbo(at, bytes, copy_bytes, &key, merge, mirror, mirror_off)
             : tag_source ? rp_buf_gpu_write_note_source(at, bytes, copy_bytes, &key, merge, source)
@@ -1511,6 +1526,28 @@ static int post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t copy_byte
 incomplete:
     s->gw_incomplete = 1;
     return 0;
+}
+// TS 的 SSBO 写必须在解析 MS 的 UBO 前可见。绑定失败时只撤销本笔，
+// 预绑定期间不把区间并进已有登记，否则撤不掉相邻或重叠的新增字节。
+void rp_mesh_writes(enum rp_mesh_write_action action) {
+    struct rp_rec *const R = rp_rec_cur;
+    struct sub *s = g_sub;
+    if (!s) return;
+    if (action == RP_MESH_WRITE_BEGIN) { s->mesh_gw_start = s->ngw + 1; return; }
+    if (action == RP_MESH_WRITE_KEEP && s->mesh_gw_start && rp_buf_gpu_write_keep) {
+        int dst = s->mesh_gw_start - 1;
+        for (int i = dst; i < s->ngw; ++i) {
+            const struct gw_ev w = s->gw[i];
+            if (!rp_buf_gpu_write_keep(w.pool_key, w.id)) s->gw[dst++] = w;
+        }
+        s->ngw = dst;
+    } else if (action == RP_MESH_WRITE_CANCEL && s->mesh_gw_start) {
+        while (s->ngw >= s->mesh_gw_start) {
+            const struct gw_ev w = s->gw[--s->ngw];
+            rp_buf_gpu_write_land(w.pool_key, w.id, 0);
+        }
+    }
+    s->mesh_gw_start = 0;
 }
 int rp_post_gpu_write_rows(uint64_t addr, uint64_t bytes, uint64_t row, uint64_t image, uint32_t rows, uint32_t images) {
     return post_gpu_write_rows(addr, bytes, bytes, row, image, rows, images, NVN_GPU_LAND_IMAGE, NULL, 0);
@@ -1857,7 +1894,7 @@ read_record:;
                 // 全部完成，再核同一段确已录入派发。计算写集合仍由下一次读或游戏屏障消费。
                 const int can_cut = g_split_dispatch && outer && !count_group.n && !g_exec_skip_defer &&
                     rp_rec_on_default() && g_cmd && g_sub && nvn_gpu_cmd_dispatch_count && rp_pass_is_open() &&
-                    !occ_cannot_resume() && !pass_cut_blocked(g_cmd);
+                    !occ_cannot_resume() && !pass_cut_blocked(g_cmd, 0);
                 const uint64_t serial = g_seg_serial;
                 const uint64_t before = can_cut ? nvn_gpu_cmd_dispatch_count(g_cmd) : 0;
                 rp_dispatch(g_cmd, dp, p);

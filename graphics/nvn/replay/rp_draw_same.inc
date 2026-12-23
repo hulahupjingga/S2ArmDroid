@@ -87,7 +87,7 @@ static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *
     struct sm_list *p = &g_sm_l[s];
     if (!g_sm_mode) { p->ok = 0; return sm_note(s, SMW_ENV); }
     const struct sm_env now = sm_env_now(c);
-    int w = pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
+    int w = pg->vac || pg->mesh || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
           : p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
           : s == SM_UB && !cbuf_alias_unchanged() ? SMW_MAP
           : nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : SMW_SAME;
@@ -108,7 +108,7 @@ static int same_tex(const struct rp_prog *pg, int logging, int lib_retry) {
     int st_now = 1;
     uint64_t ls_now = 0;
     if (g_sm_mode == 2 && g_sm.tex_ok && g_sm.track.cpu && nvn_dirty_log_serial) ls_now = nvn_dirty_log_serial(&st_now);
-    const int w = !g_sm_mode || logging || lib_retry || pg->vac || g_layer_iter || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.tex_ok ? SMW_FIRST : g_sm.tex_pg != pg ? SMW_PROG : g_sm.tex_all != rp_V.all ? SMW_CMD : memcmp(g_sm.tv, v, sizeof v) ? SMW_INPUT
+    const int w = !g_sm_mode || logging || lib_retry || pg->vac || pg->mesh || g_layer_iter || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.tex_ok ? SMW_FIRST : g_sm.tex_pg != pg ? SMW_PROG : g_sm.tex_all != rp_V.all ? SMW_CMD : memcmp(g_sm.tv, v, sizeof v) ? SMW_INPUT
           : g_sm.tex_base != rp_S.tex_base || g_sm.samp_base != rp_S.samp_base || g_sm.samp_pool_n != rp_S.samp_pool_n ? SMW_INPUT
           : !rp_view_track_reuse(&g_sm.track) ? SMW_STAMP : SMW_SAME;
     if (w == SMW_SAME) { g_sm_tex_ls_now = ls_now; g_sm_tex_ls_settled = st_now; }

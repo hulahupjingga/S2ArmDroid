@@ -2220,10 +2220,10 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         if (lib) { red1("vertex_compute_from_library", "vs"); e->failed = 1; }
         else if (!(e->prog.vac = build_vac(&fp.vc, fp.support_bytes, &views[0], identity))) e->failed = 1;
     }
-    // 图像索引建不出也可能是临时分配失败，不能把由此引出的布局拒收钉死。
-    if (e->failed && opt && opt->mesh_pull)
+    // 即使装载成功，稍后的贴图数值核对也可能因索引分配失败缺声明。只让这一种缺失重试。
+    if (opt && opt->mesh_pull)
         for (int st = 0; st < nst; ++st)
-            if (fp.stage[st].images_scanned && !fp.stage[st].images) e->transient_fail = 1;
+            if (fp.stage[st].images_oom) e->transient_fail = 1;
     nvn_vk_program_free(&fp);
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
     if (e->failed) { vac_free(e->prog.vac); e->prog.vac = NULL; }
@@ -5043,7 +5043,7 @@ static struct entry *build_compute_table(const uint8_t *bytes, size_t len, const
         }
         prog_c1_take(&e->prog, 0, src->c1, src->c1_bytes);
     }
-    if (table != NVK_TABLE_CS && cp.stage.images_scanned && !cp.stage.images) e->transient_fail = 1;
+    if (table != NVK_TABLE_CS && cp.stage.images_oom) e->transient_fail = 1;
     nvn_vk_program_free_compute(&cp);
     if (!e->failed && rp_prog_read_mask_update) rp_prog_read_mask_update(&e->prog);   // 布局定了：计算读扫描的位图在这里算一次
     return e;
@@ -5434,7 +5434,9 @@ static int mesh_compute(struct entry **out, const struct s2a_mesh_module *module
     if (e->failed) return e->transient_fail ? S2A_LIBPACK_RETRY : S2A_LIBPACK_REJECT;
     e->prog.lib_sourced = 1;
     int numeric = lib_sampled_numeric_stage(e, f->tex, f->ntex, slot);
-    return numeric == 1 ? 0 : numeric == 0 ? S2A_LIBPACK_REJECT : S2A_LIBPACK_RETRY;
+    if (numeric == 1) return 0;
+    if (numeric < 0) nvn_unimpl("shader", "lib_sampled_numeric_unproven", NULL);
+    return numeric < 0 && e->transient_fail ? S2A_LIBPACK_RETRY : S2A_LIBPACK_REJECT;
 }
 
 static struct entry *mesh_build(const struct s2a_source_entry_view *v, const struct s2a_direct_compile_context *pc,
@@ -5482,7 +5484,8 @@ static struct entry *mesh_build(const struct s2a_source_entry_view *v, const str
     int numeric = lib_sampled_numeric(e, f->tex, f->ntex);
     if (numeric != 1) {
         if (numeric < 0) nvn_unimpl("shader", "lib_sampled_numeric_unproven", NULL);
-        *permanent = numeric == 0;
+        // 贴图事实随 mesh_identity 进入键。新登记会换键，同一键证不出不必逐笔重装。
+        *permanent = numeric == 0 || !e->transient_fail;
         entry_free(e);
         return NULL;
     }

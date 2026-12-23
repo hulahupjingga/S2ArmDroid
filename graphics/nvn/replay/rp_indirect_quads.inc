@@ -82,6 +82,7 @@ static void iq_scan(const void *rec) {
             const int ix = h.op == OP_DRAW_IDX; uint64_t ind, skip_it; int32_t prim;
             if (ix) { p_draw_idx t; const p_draw_idx *d = draw_idx_rec(p + 8, h.size, &t); ind = d->ind; skip_it = d->mdi_cnt; prim = d->prim; }
             else { p_draw t; const p_draw *d = draw_rec(p + 8, h.size, &t); ind = d->ind; skip_it = d->mdi_cnt | d->tfc; prim = d->prim; }
+            if (prim == DM_PRIM_MESH_TASKS) break;   // 任务/网格核可能改写后面的间接记录
             const int kind = ind && !skip_it ? iq_kind((uint32_t)prim, ix, 0, 0) : IQ_NONE;
             if (kind) g_iq.e[g_iq.n++] = (struct iq_ent){.rec = p, .ind = ind, .kind = (uint8_t)kind, .words = ix ? 5 : 4};
         } else if (!hz_pass_op(h.op)) break;

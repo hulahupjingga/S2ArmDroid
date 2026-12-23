@@ -89,13 +89,13 @@ static void record_image_declaration(struct fd_image_declaration *d, const uint3
     d->format = q[8];
 }
 
-static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
+static struct fd_image_index *build_image_index(struct fd_stage *stage) {
     const uint32_t *w = (const uint32_t *)stage->spirv;
     size_t words = stage->spirv_bytes / 4;
     if (!w || words < 5 || stage->spirv_bytes % 4 || w[0] != SpvMagicNumber || !w[3] || w[3] > (1u << 20)) return NULL;
     uint32_t bound = w[3];
     struct image_id *ids = calloc(bound, sizeof *ids);
-    if (!ids) return NULL;
+    if (!ids) { stage->images_oom = 1; return NULL; }
     struct fd_image_index *index = NULL;
     size_t keys = 0;
     int strict_ok = 1;
@@ -137,7 +137,7 @@ static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
     size_t cap = 2;
     while (cap < 2 * keys) cap *= 2;
     index = calloc(1, sizeof *index + cap * sizeof *index->slots);
-    if (!index) goto done;
+    if (!index) { stage->images_oom = 1; goto done; }
     index->mask = cap - 1;
     for (uint32_t id = 1; id < bound; ++id) {
         if (ids[id].decorated != 3) continue;
@@ -163,6 +163,7 @@ done:
 static const struct image_slot *stage_image_slot(struct fd_stage *stage, uint32_t set, uint32_t binding) {
     if (!stage || !stage->present) return NULL;
     if (!stage->images_scanned) {
+        stage->images_oom = 0;
         stage->images = build_image_index(stage);
         stage->images_scanned = 1;
     }
