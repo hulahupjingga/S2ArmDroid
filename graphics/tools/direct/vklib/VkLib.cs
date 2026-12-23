@@ -85,10 +85,13 @@ namespace S2A.DshVkLib
             var tick = new VkProgress("直连库·翻译成 Vulkan", map.Count);   // 写端在 VkProgress.cs（不进 VkFp：只报进度、不改产物）
             try
             {
-                System.Threading.Tasks.Parallel.For(0, map.Count, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, jobs) }, n =>
-                {
-                    try { One(n); } finally { tick.Step(); }
-                });
+                // TS/MS 按 32 道模拟，开关是全局的。等普通阶段所有并行翻译退出后再逐支翻，
+                // 由 DshVk 同单支入口一样在 finally 恢复。两遍仍按原下标填 slots、每键只报一次进度。
+                bool IsMesh(int n) => map[n].Value.Pkg is ['t' or 'm', 's', ..];
+                void Run(int n) { try { One(n); } finally { tick.Step(); } }
+                System.Threading.Tasks.Parallel.For(0, map.Count, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, jobs) },
+                    n => { if (!IsMesh(n)) Run(n); });
+                for (int n = 0; n < map.Count; n++) if (IsMesh(n)) Run(n);
             }
             finally { DshCompiler.PackOut = pack0; }
             void One(int n)
@@ -140,6 +143,14 @@ namespace S2A.DshVkLib
             Directory.CreateDirectory(libDir);
             var vg = new System.Text.RegularExpressions.Regex(@"_vg\d\.(json|spv)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
             var names = Directory.EnumerateFiles(keysDir).Select(Path.GetFileName).Where(n => !n.StartsWith("._", StringComparison.Ordinal) && (n.EndsWith("_b.json", StringComparison.Ordinal) || n.EndsWith("_b.spv", StringComparison.Ordinal) || vg.IsMatch(n))).ToList();
+            // 重用 --out 时，不能把先前留下的同键文件当成本次因发散等原因拒绝的计算核。
+            string report = Path.Combine(keysDir, "vk_build.tsv");
+            if (File.Exists(report))
+            {
+                var rejected = File.ReadLines(report).Select(line => line.Split('\t', 4))
+                    .Where(row => row is [_, "ts" or "ms", "failed", ..]).Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
+                if (rejected.Count != 0) names.RemoveAll(n => n.Length > 16 && rejected.Contains(n[..16]));
+            }
             return LibPack.PackFiles(names, n => File.ReadAllBytes(Path.Combine(keysDir, n)), libDir, chain, Fp);
         }
 
@@ -183,7 +194,11 @@ namespace S2A.DshVkLib
             // 个别键翻不了不拒绝整库：失败的键记在 vk_build.tsv（出库脚本按它报 🟡 缺口、keys.tsv 不列它们），运行时对缺的键现编；成功的照常打库发布。
             // 原先只要有 1 键失败就整库不出，手机上上万支全部退回现编（010028600EBDA000 的 11194 键里 17 键失败就是这样）
             int failed = rows.Count(row => row.Status == "failed");
-            if (failed > 0) Console.Error.WriteLine($"[RED] Vulkan 翻译失败 {failed} 键（其余照常出库，这几键运行时现编）；详见 vk_build.tsv");
+            if (failed > 0)
+            {
+                string note = rows.Any(r => r.Status == "failed" && r.Stage is "ts" or "ms") ? "任务 / 网格阶段尚无设备现编" : "这几键运行时现编";
+                Console.Error.WriteLine($"[RED] Vulkan 翻译失败 {failed} 键（其余照常出库，{note}）；详见 vk_build.tsv");
+            }
             if (failed > 0 && !rows.Any(row => row.Status == "ok")) return 1;   // 一键都没成：没有可发布的库
             if (a.TryGetValue("--lib", out var lib))
             {

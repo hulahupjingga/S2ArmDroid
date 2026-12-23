@@ -24,6 +24,7 @@
 //   ⑭ 存储缓冲窗口读回夹具料（可选 --emit <目录>）：同一份 VS（读 [基址+0x20]、写 [基址+0x40] 与 [基址+0]，基址取自 c0+0x110，写入值取自 c3[0]）
 //      走 CompileWithSpv 出 _b.json / _b.spv 放进给定目录，android/tests/vk/standalone/libpack-ssbo-window.sh 在 lavapipe 上用它读回字节。
 // 用法：dsh_vk_test <spirv-cross> <spirv-val> <工作目录> --dsx <libdsx> [--emit <目录>]
+using Ryujinx.Graphics.Shader.Translation;
 using S2A.Dsh;
 using System;
 using System.Collections.Generic;
@@ -393,6 +394,148 @@ static class Program
         Check("HMMA: Vulkan 1.1 SPIR-V validation", process.ExitCode == 0, error.Trim());
     }
 
+    static (int Native, int Barriers) WarpFacts(byte[] spv, int size = 0, int threads = 0, int output = 0)
+    {
+        var w = MemoryMarshal.Cast<byte, uint>(spv.AsSpan());
+        var constants = new Dictionary<uint, uint>();
+        int native = 0, barriers = 0;
+        var arrays = new HashSet<uint>(); var pointers = new HashSet<uint>(); var stages = new HashSet<uint>();
+        var targets = new HashSet<uint>();
+        bool compute = false, local = false, stored = false;
+        for (int i = 5; i < w.Length; i += (int)(w[i] >> 16))
+        {
+            uint op = w[i] & 0xffff;
+            if (w[i] >> 16 == 0) throw new InvalidDataException("bad SPIR-V word count");
+            if (op == 15) compute = w[i + 1] == 5;
+            if (op == 16 && w[i + 2] == 17) local = w[i + 3] == threads && w[i + 4] == 1 && w[i + 5] == 1;
+            if (op == 43) constants[w[i + 2]] = w[i + 3];
+            if (op == 28 && constants.GetValueOrDefault(w[i + 3]) * 4 == size) arrays.Add(w[i + 1]);
+            if (op == 32 && w[i + 2] == 4 && arrays.Contains(w[i + 3])) pointers.Add(w[i + 1]);
+            if (op == 59 && pointers.Contains(w[i + 1])) stages.Add(w[i + 2]);
+            if (op == 65 && stages.Contains(w[i + 3]) && constants.GetValueOrDefault(w[i + 4]) * 4 == output + 16) targets.Add(w[i + 2]);
+            if (op == 62 && targets.Contains(w[i + 1])) stored = true;
+            if (op is >= 333 and <= 366 || op == 71 && w[i + 2] == 11 && w[i + 3] is 41 or >= 4416 and <= 4420) native++;
+            if (op == 224)
+            {
+                if (constants[w[i + 1]] == 2) barriers++;
+                else native++;
+            }
+        }
+        if (size > 0) Check($"mesh GLCompute {threads}×1×1，阶段数组 {size} 字节，写入输出区 +16", compute && local && stored);
+        return (native, barriers);
+    }
+
+    static void CheckMesh(string root, string tables, string val)
+    {
+        string dir = Path.Combine(root, "mesh");
+        bool original = TranslatorContext.S2AWarp32Emulate;
+        try
+        {
+            TranslatorContext.S2AWarp32Emulate = false;
+            foreach (var (stage, task, prim, own, layout, size) in new[]
+            {
+                ("ts", false, false, false, "[0,16,64,97]", 100),
+                ("ms", true, true, false, "[0,16,64,2112]", 2144),
+                ("ms", true, false, false, "[0,16,64,1600]", 1632),
+                ("ms", false, false, false, "[0,16,16,1552]", 1584),
+                ("ms", false, true, true, "[0,16,16,2064]", 2096),
+            })
+            {
+                bool textures = task && prim;
+                int threads = task ? 64 : 32, output = stage == "ts" || task ? 64 : 16;
+                var (code, ctl) = MeshFixture.Make(stage, task, prim, own, textures: textures);
+                string key = MeshFixture.Key(code, ctl);
+                if (!own)
+                {
+                    var full = new byte[0x880]; ctl.CopyTo(full, 0);
+                    var raw = DshCompiler.TranslateForVulkan(stage, code, full, root);
+                    Check($"{stage} 负对照：原始译文确有子组指令", WarpFacts(raw.Spv).Native > 0);
+                }
+                try { DshVk.CompileWithSpv(key, stage, code, ctl, dir, null, tables, false, root); }
+                catch (DshError ex) { Check($"{stage} 出库", false, ex.Message); continue; }
+                var json = JsonNode.Parse(File.ReadAllText(Path.Combine(dir, key + "_b.json")));
+                var mesh = json["mesh"];
+                var bindings = json["bindings"].AsArray();
+                string path = Path.Combine(dir, key + "_b.spv");
+                byte[] spv = File.ReadAllBytes(path);
+                var (native, barriers) = WarpFacts(spv, size, threads, output);
+                Check($"{stage} task={task} prim={prim} own_shared={own} 的全部阶段元数据",
+                    (string)json["stage"] == stage && (string)json["dm_ctl"] == key && (string)mesh?["kind"] == stage &&
+                    (int?)mesh["threads"] == threads && (int?)mesh["payload"] == (stage == "ts" || task ? 33 : 0) &&
+                    (bool?)mesh["has_task"] == task && (bool?)mesh["own_shared"] == own &&
+                    (int?)mesh["max_v"] == (stage == "ms" ? 33 : 0) && (int?)mesh["max_p"] == (stage == "ms" ? 9 : 0) &&
+                    mesh["stage_memory"]?.ToJsonString() == layout && (int?)mesh["stage_memory_size"] == size &&
+                    mesh["vertex"]?.ToJsonString() == (stage == "ms" ? "[[null,0],[null,1],[null,2],[null,3],[0,0],[1,2]]" : "[]") &&
+                    mesh["primitive"]?.ToJsonString() == (prim ? "[[2,1],[3,3]]" : "[]"), mesh?.ToJsonString() ?? "缺 mesh");
+                bool Has(string kind, int slot) => bindings.Any(b => (string)b["kind"] == kind && (int?)b["reg"] == slot);
+                Check($"{stage} c0+{(stage == "ts" ? "0x670" : "0x770")} → sbuf 0，set=0，binding=arg_id×6+5",
+                    Has("sbuf", 0) && Mismatch(Resources(spv), bindings, 5).Count == 0 && UsesStorageWindowMask(spv, (uint?)json["ssbo_window_mask"] ?? 0), bindings.ToJsonString());
+                if (textures) Check("ms c2 组合、分离、采样器、图像槽", Has("tex", 1) && Has("tex", 130) && Has("samp", 1) && Has("img", 2), bindings.ToJsonString());
+                Check($"{stage} 原生子组 {native}、工作组屏障 {barriers}、全局开关复原", native == 0 && barriers > 0 && !TranslatorContext.S2AWarp32Emulate);
+                Validate(path);
+                // XGS1 容器本身不能交给 spirv-val；按 8 字头、每描述符 8 字、c1 字节数取出计算模块。
+                byte[] xgs = DshVk.CompileMeshXgs(key, stage, code, ctl, root);
+                File.WriteAllBytes(Path.Combine(dir, key + ".xgs"), xgs);
+                int Field(int word) => BitConverter.ToInt32(xgs, word * 4);
+                bool Source(int source, int slot, int sampler = -1) => Enumerable.Range(1, Field(3)).Any(i =>
+                    Field(i * 8 + 4) == source && Field(i * 8 + 5) == slot && Field(i * 8 + 6) == sampler && Field(i * 8) % 6 == 5);
+                Check($"{stage} XGS1 计算头与 c0/c2 描述符", Field(0) == 0x31534758 && Field(1) == 1 && Field(2) == 5 &&
+                    Field(4) == 0 && Field(7) == 0 && Source(3, 0) && (!textures || Source(7, 1) && Source(7, 130, 1) && Source(8, 2)));
+                int start = 32 + 32 * Field(3) + Field(5);
+                byte[] kernel = xgs[start..];
+                Check($"{stage} XGS1 长度与独立子组模拟", kernel.Length == Field(6) && WarpFacts(kernel, size, threads, output) is (0, > 0));
+                string kernelPath = Path.Combine(dir, key + ".xgs.spv");
+                File.WriteAllBytes(kernelPath, kernel);
+                Validate(kernelPath);
+                if (!own)
+                {
+                    var full = new byte[0x880]; ctl.CopyTo(full, 0);
+                    Check($"{stage} 短控制段和 TranslateForVulkan 入口的 XGS1 逐字节一致",
+                        DshVk.CompileMeshXgs(key, stage, code, full, root).AsSpan().SequenceEqual(xgs));
+                }
+            }
+            void Validate(string path)
+            {
+                using var p = Process.Start(new ProcessStartInfo(val) { ArgumentList = { "--target-env", "vulkan1.1", path }, RedirectStandardError = true });
+                string err = p.StandardError.ReadToEnd(); p.WaitForExit();
+                Check(Path.GetFileName(path) + " spirv-val vulkan1.1", p.ExitCode == 0, err);
+            }
+            // 把 TS 的 c0 表换成 MS 的首项：两个入口都应报告槽解不出。
+            {
+                var (code, ctl) = MeshFixture.Make("ts");
+                BitConverter.TryWriteBytes(code.AsSpan(0xb0), 0xff087b82UL | (0x770UL << 38));
+                string key = MeshFixture.Key(code, ctl);
+                bool Reject(Action run)
+                {
+                    try { run(); return false; }
+                    catch (DshError e) { return e.Status == "export failed"; }
+                }
+                Check("TS 不接受 MS 的 c0 存储表", Reject(() => DshVk.CompileWithSpv(key, "ts", code, ctl, dir, null, tables, false, root))
+                    && Reject(() => DshVk.CompileMeshXgs(key, "ts", code, ctl, root)));
+            }
+            foreach (bool initial in new[] { false, true })
+            {
+                TranslatorContext.S2AWarp32Emulate = initial;
+                var (code, ctl) = MeshFixture.Make("ts", divergent: true);
+                var full = new byte[0x880]; ctl.CopyTo(full, 0);
+                if (initial)
+                {
+                    var raw = DshCompiler.TranslateForVulkan("ts", code, full, root);
+                    Check("发散 VOTE 开模拟仍翻译成功且保留原生子组操作", WarpFacts(raw.Spv).Native > 0);
+                }
+                string why = "";
+                try { DshVk.CompileWithSpv(MeshFixture.Key(code, ctl), "ts", code, ctl, dir, null, tables, false, root); }
+                catch (DshError ex) { why = ex.Message; }
+                Check($"发散 VOTE 具名拒绝并恢复开关 {initial}", why.Contains("subgroup") && TranslatorContext.S2AWarp32Emulate == initial, why);
+                why = "";
+                try { DshVk.CompileMeshXgs(MeshFixture.Key(code, ctl), "ts", code, full, root); }
+                catch (DshError ex) { why = ex.Message; }
+                Check($"XGS1 同样拒绝发散 VOTE 并恢复开关 {initial}", why.Contains("subgroup") && TranslatorContext.S2AWarp32Emulate == initial, why);
+            }
+        }
+        finally { TranslatorContext.S2AWarp32Emulate = original; }
+    }
+
     static int Main(string[] args)
     {
         if (!((args.Length == 5 || (args.Length == 7 && args[5] == "--emit")) && args[3] == "--dsx")) { Console.Error.WriteLine("用法：dsh_vk_test <spirv-cross> <spirv-val> <工作目录> --dsx <libdsx> [--emit <目录>]"); return 2; }
@@ -710,6 +853,7 @@ static class Program
                 pmnres.Count > 0 && !pmnres.Keys.Any(k => k.EndsWith("_s2a_pmark", StringComparison.Ordinal)) && pmnres.Keys.Any(k => k.Contains("40000000")),
                 string.Join(" ", pmnres.Keys));
         }
+        CheckMesh(root, tables, val);
         Console.WriteLine(bad == 0 ? "dsh_vk: 全过" : "dsh_vk: 有不通");
         return bad;
     }

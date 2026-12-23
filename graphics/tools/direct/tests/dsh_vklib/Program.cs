@@ -14,6 +14,7 @@
 //   ⑪ 跨次复用（--cas，11-24）：同输入二次全命中且产物逐字节同；只改一键记录只重翻那一键；配置档 / 原生工具身份 / 图像读档位 / DMSH_BF 任一变全部重翻。
 //   ⑫ 并行（jobs = 4，11-24）：不带仓与带仓命中两种，产物与 vk_build.tsv 都与单路逐字节相同。
 // 用法：dsh_vklib_test <spirv-cross> <spirv-val> <工作目录> --dsx <libdsx>
+using Ryujinx.Graphics.Shader.Translation;
 using S2A.Dsh;
 using S2A.DshVkLib;
 using System;
@@ -83,6 +84,70 @@ static class Program
     {
         Console.WriteLine((ok ? "✓ " : "✗ ") + what + (ok || detail.Length == 0 ? "" : "：" + detail));
         if (!ok) bad = 1;
+    }
+
+    // 同一份带 VOTE 的 CS 分别单独出和与 TS/MS 混合出，检查开关没有污染普通阶段。
+    static void CheckMeshBatch(string root, string pkg, string prof, string work, ISpvCross xc, string legacy)
+    {
+        string mix = Path.Combine(root, "mix"), output = Path.Combine(root, "mixed-out");
+        Directory.CreateDirectory(mix);
+        foreach (string f in Directory.GetFiles(prof)) File.Copy(f, Path.Combine(mix, Path.GetFileName(f)));
+        string Add(string stage, bool divergent = false)
+        {
+            var (code, ctl) = MeshFixture.Make(stage, divergent: divergent);
+            string k = MeshFixture.Key(code, ctl), name = stage + "_" + k + ".bin";
+            File.WriteAllBytes(Path.Combine(pkg, name), Record(code, ctl));
+            File.AppendAllText(Path.Combine(mix, "shader_map.tsv"), $"{name}\t0\t-\t{k}\t-\n");
+            return k;
+        }
+        string cs = Add("cs"), ts = Add("ts"), ms = Add("ms"), fail = Add("ts", true);
+        File.AppendAllText(Path.Combine(mix, "shader_map.tsv"), "hs_a.bin\t0\t-\t0123456789abcdef\t-\nds_a.bin\t0\t-\t123456789abcdef0\t-\n");
+        foreach (var st in new[] { "hs", "ds" }) File.Copy(Path.Combine(pkg, "vs_0.bin"), Path.Combine(pkg, st + "_a.bin"));
+        string single = Path.Combine(root, "mixed-single");
+        bool before = TranslatorContext.S2AWarp32Emulate;
+        try
+        {
+            TranslatorContext.S2AWarp32Emulate = false;
+            var (code, ctl) = MeshFixture.Make("cs");
+            DshVk.CompileWithSpv(cs, "cs", code, ctl, single, xc, mix, true, work);
+            var rows = VkLib.Build(pkg, mix, output, xc, work, true, jobs: 4);
+            var table = File.ReadAllLines(Path.Combine(output, "vk_build.tsv"));
+            Check("混合批保留键序和阶段，发散 VOTE 记 failed 和 subgroup 原因，其余正常",
+                rows.Count == 12 && rows.Count(r => r.Status == "ok") == 7 && rows.Count(r => r.Status == "skipped") == 3 &&
+                table.SequenceEqual(rows.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => $"{r.Key}\t{r.Stage}\t{r.Status}\t{r.Why}")) &&
+                table.Any(l => l.StartsWith($"{fail}\tts\tfailed\t") && l.Contains("subgroup")) &&
+                !Directory.GetFiles(output, fail + "*").Any(), string.Join(" | ", table));
+            bool Same(string f) => File.ReadAllBytes(f).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(output, Path.GetFileName(f))));
+            Check("原有四阶段全部产物与独立编译的 VOTE CS 逐字节相同，HS/DS 照旧跳过",
+                !TranslatorContext.S2AWarp32Emulate && Directory.GetFiles(single).All(Same) &&
+                Directory.GetFiles(legacy).Where(f => !f.EndsWith(".tsv")).All(Same) &&
+                new[] { "hs", "ds" }.All(st => rows.Any(r => r.Stage == st && r.Status == "skipped")));
+            // 模拟重用 --out 的旧文件。即使同键的两个文件都在，也不得把 failed 键打进 lib.pak。
+            foreach (string suffix in new[] { "_b.json", "_b.spv" })
+                File.Copy(Path.Combine(output, ts + suffix), Path.Combine(output, fail + suffix));
+            string lib = Path.Combine(root, "mixed-lib");
+            var (badRows, _) = VkLib.Pack(output, lib, "0123456789ab");
+            Check("混合库打包", badRows.Count == 0);
+            var idx = File.ReadAllBytes(Path.Combine(lib, "lib.idx")); var pak = File.ReadAllBytes(Path.Combine(lib, "lib.000.pak"));
+            Check("发散键旧件未进库，仅有原 12 段及 CS/TS/MS 各两段", BitConverter.ToUInt32(idx, 12) == 18 &&
+                Enumerable.Range(0, 18).All(i => BitConverter.ToUInt64(idx, 64 + 24 * i) != Convert.ToUInt64(fail, 16)));
+            foreach (var (stage, key) in new[] { ("ts", ts), ("ms", ms) })
+            {
+                byte[] Segment(int kind)
+                {
+                    for (int i = 64; i < idx.Length; i += 24)
+                        if (BitConverter.ToUInt64(idx, i) == Convert.ToUInt64(key, 16) && idx[i + 8] == kind)
+                            return pak.AsSpan((int)BitConverter.ToUInt64(idx, i + 16), BitConverter.ToInt32(idx, i + 12)).ToArray();
+                    return null;
+                }
+                var json = Segment(1); var spv = Segment(52);
+                Check($"{stage} 容器种类 1/52 原样保留 mesh 与 SPIR-V",
+                    json != null && spv != null && (string)JsonNode.Parse(json)["mesh"]?["kind"] == stage &&
+                    json.AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(output, key + "_b.json"))) &&
+                    spv.AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(output, key + "_b.spv"))));
+            }
+        }
+        finally { TranslatorContext.S2AWarp32Emulate = before; }
     }
 
     static int Main(string[] args)
@@ -242,6 +307,7 @@ static class Program
                       G(0) == 0x3f000000 && G(1) == 0x3e800000 && G(2) == 0u && G(3) == 0x3f800000);
             }
         }
+        CheckMeshBatch(root, pkg, prof, work, xc, outDir);
         Console.WriteLine(bad == 0 ? "dsh_vklib 逐键产物：全过" : "dsh_vklib 逐键产物：有不通");
         return bad;
     }

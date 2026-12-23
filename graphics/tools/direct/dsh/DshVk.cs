@@ -1,12 +1,9 @@
-// 通用 XGS1 打包（NVN 运行时补编 / 离线出库共用）：dmsh_xlate 的 .spv + .res.json → 引擎 .xgs。
-// 逻辑逐条对照 d2r-mobile 的 dm/gfx/tools/dmsh_vk.py（export/rewrite）与 pack_game_shaders.py（pack）；
-// 翻译段复用 DshCompiler.TranslateForVulkan（同一 JobFor / 翻译器，iOS 现编用的那条）。
-// 不改第三方的引擎，也不写逐款规则：任何 NVN 程序的 code/control 都走这里。
+// Android 离线 Vulkan 库：SPIR-V 与反射分段打入 LibPack。TS/MS 各为一支独立计算核，另可显式导出 XGS1。
+using Ryujinx.Graphics.Shader.Translation;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
 namespace S2A.Dsh
@@ -14,8 +11,7 @@ namespace S2A.Dsh
     public static class DshVk
     {
         public const uint Magic = 0x31534758;
-        const uint TexBase = 0x20, ImgBase = 0x120, SampBase = 0x568;
-        static readonly Dictionary<string, uint> StageNo = new() { ["vs"] = 0, ["hs"] = 1, ["ds"] = 2, ["gs"] = 3, ["ps"] = 4, ["cs"] = 5 };
+        static readonly Dictionary<string, uint> StageNo = new() { ["vs"] = 0, ["hs"] = 1, ["ds"] = 2, ["gs"] = 3, ["ps"] = 4, ["cs"] = 5, ["ts"] = 5, ["ms"] = 5 };
         [ThreadStatic] public static Dictionary<string, byte[]> PackSpv;   // 出包（DshCompiler.PackOut）：本线程这次 CompileWithSpv 的 _b.spv（名 → 字节），与 DshCompiler.PackFiles 并列，调用方取走
         static readonly Dictionary<string, uint> Types = new()
         {
@@ -25,7 +21,6 @@ namespace S2A.Dsh
         const uint SupportBytes = 2608;   // 本仓引擎的 support layout；d2r-mobile 的 1392 是另一份引擎的布局
 
 
-        /// <summary>code/control → .xgs。stage = vs/ps/cs/gs。失败抛 DshError。</summary>
         // ---------------- SPIR-V 读取 ----------------
         static IEnumerable<(int At, int Op, uint[] A)> Insts(uint[] w)
         {
@@ -112,29 +107,6 @@ namespace S2A.Dsh
             return new Img { Format = a[6], Dim = a[1], Depth = a[2] == 1, Arrayed = a[3] == 1, Ms = a[4] == 1, Float = sop == 22, Signed = sop == 21 && sa.Length > 1 && sa[1] == 1 };
         }
 
-        static (int? Slot, int? Sampler, uint Type) DecodeTex(int slots, uint h, bool image)
-        {
-            int tb = slots >= 0 ? slots & 0xffff : 2;
-            int sb = slots >= 0 && (slots >> 16) != 0 ? (slots >> 16) - 1 : tb;
-            uint o0 = h & 0x3fff, o1 = (h >> 14) & 0x3fff, ty = h >> 28;
-            int? SlotOf(uint word, uint b, int cb) => cb == 2 && word * 4 >= b && (word * 4 - b) % 8 == 0 ? (int)((word * 4 - b) / 8) : null;
-            var words = ty != 0 ? new[] { o0, o1 } : new[] { o0 };
-            if (image) return (words.Select(w => ImgBase <= w * 4 && w * 4 < TexBase ? SlotOf(w, ImgBase, tb) : null).FirstOrDefault(s => s != null), null, ty);
-            int? t = null;
-            foreach (uint w in words)
-            {
-                int? s = SlotOf(w, TexBase, tb);
-                if (s != null && w * 4 < SampBase) { t = s; break; }
-            }
-            int? sm = null;
-            foreach (uint w in words)
-            {
-                int? s = SlotOf(w, SampBase, sb);
-                if (w * 4 >= SampBase && s != null) { sm = s; break; }
-            }
-            return (t, sm, ty);
-        }
-
         static uint BlockBytes(Info x, uint tid)
         {
             var (op, a) = x.Types[tid];
@@ -173,7 +145,7 @@ namespace S2A.Dsh
                 descs.Add(d);
             }
 
-            int? sbase = stage switch { "vs" => 0x110, "cs" => 0x310, "ps" => 0x510, _ => null };
+            int? sbase = stage switch { "vs" => 0x110, "cs" => 0x310, "ps" => 0x510, "ts" => 0x670, "ms" => 0x770, _ => null };
             foreach (JsonNode n in Arr(res, "sbufs").OrderBy(b => U(b, "binding")))
             {
                 uint b = U(n, "binding");
@@ -183,7 +155,7 @@ namespace S2A.Dsh
                 var d = new Desc { Name = x.Names.GetValueOrDefault(vid, ""), Binding = VBind(b), Type = "storage_buffer", Cat = "nvn", Bytes = BlockBytes(x, tid) };
                 if (stage == "cs" && off >= 0x210 && off < 0x310 && (off - 0x210) % 16 == 0) { d.Kind = "uniform_pointer"; d.Slot = (int)((off - 0x210) / 16); }
                 else if (sbase is not null && off - sbase >= 0 && off - sbase < 0x100 && (off - sbase) % 16 == 0) { d.Kind = "storage_pointer"; d.Slot = (int)((off - sbase!.Value) / 16); }
-                else throw new DshError("export failed", $"存储缓冲槽解不出：{stage} off={off:#x}");
+                else throw new DshError("export failed", $"存储缓冲槽解不出：{stage} off=0x{off:x}");
                 descs.Add(d);
             }
 
@@ -191,18 +163,17 @@ namespace S2A.Dsh
                 foreach (JsonNode n in list)
                 {
                     uint b = U(n, "binding");
-                    if (!byBind.TryGetValue(VBind(b), out var tvar)) {
-                        // 反射里的 binding 与 SPIR-V 变量对不上时，跳过该纹理并在导出里留痕，避免整支程序编不出来
-                        Console.Error.WriteLine($"【黄】导出：纹理/图像 binding {b} 不在 SPIR-V 变量里，跳过（{key} {stage}）");
-                        continue;
-                    }
+                    if (!byBind.TryGetValue(VBind(b), out var tvar) || U(n, "array") > 1)
+                        throw new DshError("export failed", $"{key} {stage}: missing or array {kind} binding {b}");
                     var (vid, tid, _) = tvar;
                     Img img = ImageDesc(x, tid);
-                    var (slot, samp, ty) = DecodeTex((int)U(n, "cbuf_slot"), U(n, "handle"), kind == "image");
-                    if (slot is null) throw new DshError("export failed", $"{kind} 槽解不出：{n!.ToJsonString()}");
-                    var d = new Desc { Name = x.Names.GetValueOrDefault(vid, ""), Binding = VBind(b), Cat = "nvn", Image = img, HandleType = (int)ty };
-                    if (kind == "texture") { d.Type = img.Dim == 5 ? "uniform_texel_buffer" : "combined_image_sampler"; d.Kind = "texture"; d.Slot = slot.Value; d.Sampler = ty != 0 ? samp ?? -1 : -1; }
-                    else { d.Type = img.Dim == 5 ? "storage_texel_buffer" : "storage_image"; d.Kind = "image"; d.Slot = slot.Value; }
+                    // c2 解码与 _b.json 共用：组合 0x20，图像 0x120，分离纹理 0x168（槽 128 起），采样器 0x568。
+                    string name = x.Names.GetValueOrDefault(vid, "");
+                    var (slot, samp, ty) = DshCompiler.DecodeTex(name) ?? throw new DshError("export failed", $"unknown {kind} {name}");
+                    if (slot == null || ty != 0 && samp == null) throw new DshError("export failed", $"{kind} 槽解不出：{n!.ToJsonString()}");
+                    var d = new Desc { Name = name, Binding = VBind(b), Cat = "nvn", Image = img, HandleType = (int)ty };
+                    if (kind == "texture") { d.Type = img.Dim == 5 ? "uniform_texel_buffer" : "combined_image_sampler"; d.Kind = "texture"; d.Slot = (int)slot.Value; d.Sampler = (int)(samp ?? -1); }
+                    else { d.Type = img.Dim == 5 ? "storage_texel_buffer" : "storage_image"; d.Kind = "image"; d.Slot = (int)slot.Value; }
                     descs.Add(d);
                 }
 
@@ -360,11 +331,101 @@ namespace S2A.Dsh
                 .Select(kv => x.Deco[kv.Key][30]).Distinct().OrderBy(v => v).ToArray();
         }
 
+        // S2AWarp32Emulate 是进程开关。普通 CS 可并行，单支 TS/MS 也必须独占翻译时段，
+        // 否则并发的 CS 会偶尔用到模拟路径。图形阶段不读这个计算阶段开关。
+        static readonly System.Threading.ReaderWriterLockSlim WarpLock = new();
+
+        static T MeshTranslation<T>(Func<T> translate)
+        {
+            WarpLock.EnterWriteLock();
+            bool previous = TranslatorContext.S2AWarp32Emulate;
+            try
+            {
+                TranslatorContext.S2AWarp32Emulate = true;
+                return translate();
+            }
+            finally
+            {
+                TranslatorContext.S2AWarp32Emulate = previous;
+                WarpLock.ExitWriteLock();
+            }
+        }
+
+        // 发散的 VOTE/SHFL 会翻译成功却留下原生子组操作；协作张量指令也可能直接抛错。
+        // 对齐 nvn_vk_warp_lanes.h，另查子组执行屏障。翻译器无条件声明的 Capability 不代表实际使用。
+        static void CheckMeshWarp(string stage, byte[] spv)
+        {
+            var constants = new Dictionary<uint, uint>();
+            foreach (var (_, op, a) in Insts(Words(spv)))
+            {
+                if (op == 43 && a.Length == 3) constants[a[1]] = a[2];
+                if (op is >= 333 and <= 366 ||
+                    op == 71 && a.Length >= 3 && a[1] == 11 && a[2] is 41 or >= 4416 and <= 4420 ||
+                    op == 224 && constants.GetValueOrDefault(a[0]) == 3)
+                    throw new DshError("mesh stage failed", $"{stage}: native subgroup operation (SPIR-V op {op}) after warp32 emulation; check divergent control flow");
+            }
+        }
+
+        // 只切指令，不把 SPH、逐图元 SPH 或 c1 当自有共享内存指令。
+        sealed class MeshSource
+        {
+            readonly MeshInfo info;
+            readonly int[] layout;
+            readonly int size, end, first, last;
+            readonly bool ownShared;
+            public bool VulkanOnly => ownShared || size > MeshStage.METAL_MAX_SHARED;
+
+            public MeshSource(string stage, byte[] area, byte[] ctl)
+            {
+                if (stage is not ("ts" or "ms") || !Nvn2.Is(ctl) || ctl.Length < 0xbc || MeshStage.Kind(ctl) != stage)
+                    throw new DshError("bad record", $"{stage}: invalid NVN2 control section or stage");
+                end = BitConverter.ToInt32(ctl, 0x38);
+                first = BitConverter.ToInt32(ctl, 0x40);
+                last = BitConverter.ToInt32(ctl, 0x44);
+                if (area == null || end < 0x80 || end > area.Length || first < 0 || first > last || last > area.Length)
+                    throw new DshError("bad record", $"{stage}: invalid instruction or c1 range");
+                info = MeshStage.Info(ctl, area);
+                if (info.Threads is < 1 or > 1024) throw new DshError("mesh stage failed", $"{stage}: invalid thread count {info.Threads}");
+                (layout, size) = MeshStage.Memory(info);
+                ownShared = MeshStage.OwnShared(area.AsSpan(0x80, end - 0x80));
+            }
+
+            public ReadOnlySpan<byte> C1(byte[] area) => area.AsSpan(first, last - first);
+            JsonArray Layout() => new(layout.Select(v => (JsonNode)JsonValue.Create(v)).ToArray());
+
+            public JsonObject Metadata()
+            {
+                var mesh = info.ToJson();
+                mesh.Remove("task");
+                mesh["has_task"] = info.Task;
+                mesh["stage_memory"] = Layout();
+                mesh["stage_memory_size"] = size;
+                mesh["own_shared"] = ownShared;
+                return mesh;
+            }
+
+            // Dsh.cs MeshJob 对自有 LDS/STS 和超 Metal 32 KB 上限的核有包装限制。Vulkan 只导出
+            // 原始核，装载器据 own_shared / stage_memory_size 决定能否包装。c0/c2 用图形表，不能给 nvn2_cs。
+            public JsonObject VulkanJob(DshCompiler.Ctx c, byte[] area)
+            {
+                string path = Path.Combine(c.W, c.Key + ".bin");
+                XIo.WriteAllBytes(path, area[0x80..end]);
+                return new JsonObject
+                {
+                    ["key"] = c.Key, ["stage"] = "cs", ["code"] = path, ["arch"] = "sm86",
+                    ["tex"] = new JsonObject(), ["img"] = new JsonObject(), ["attr"] = new JsonObject(), ["fout"] = new JsonObject(),
+                    ["c1"] = Convert.ToHexStringLower(C1(area)), ["imgload_raw"] = c.ImageLoadRaw,
+                    ["local"] = new JsonArray(info.Threads, 1, 1), ["shared"] = size, ["stage_memory"] = Layout(),
+                    ["debug"] = false, ["reduced"] = true,
+                };
+            }
+        }
+
         // ---------------- 出包的 Vulkan 产物：安卓原生绑定约定（12-02，取代 #783 方案 A「借 Metal 的 _b.json」） ----------------
-        /// <summary>vs / ps / cs → &lt;key&gt;_b.json + &lt;key&gt;_b.spv，不经 Metal 编译：只做 Vulkan 那一遍翻译，绑定表直接从 .spv 出（顶点着色器探整数输入那一步照旧经 SPIRV-Cross 看 MSL，同原先 VulkanSpv）——
+        /// <summary>vs / ps / cs / ts / ms → &lt;key&gt;_b.json + &lt;key&gt;_b.spv，不经 Metal 编译：只做 Vulkan 那一遍翻译，绑定表直接从 .spv 出（顶点着色器探整数输入那一步照旧经 SPIRV-Cross 看 MSL，同原先 VulkanSpv）——
         /// 入口用到的资源变量按（原绑定号, 变量 id）先后编参数号（SpvArgs，同几何阶段 CompileGeometry），交 DshCompiler.Reflect 按名字分类
         /// （cbuf / c1 / sbuf / tex / samp…，名字是翻译器的 OpName），再按参数号改写绑定号（BindToArgIds：参数号 × 6 + 阶段号）。
-        /// json 只写安卓运行时（android/native/direct/libpack_vk.c）读的：stage / dm_ctl / bindings / vertex_inputs / 尺寸表 ABI / 存储窗口。
+        /// 反射含 stage / dm_ctl / bindings / vertex_inputs / 尺寸表 ABI / 存储窗口。TS/MS 另带装载时包装用的 mesh。
         /// 原先先走整条 Metal 编译（翻译 + MSL + 苹果改写）只为借它参数缓冲的成员表，单路占整段约七成；苹果独有的成员（lb / uvx / ubolen / sbsize / 池指针）
         /// 在 .spv 里本来就没有变量。存储窗口同几何：先带窗口翻，反射出非窗口类存储来源再不带窗口重翻。
         /// 几何着色器走 CompileGeometry；曲面外壳 / 曲面域不出 .spv（报红，不静默）。返回产物名。</summary>
@@ -375,12 +436,13 @@ namespace S2A.Dsh
             if (stage is "gs" or "hs" or "ds") throw new DshError("export failed", $"{stage} 着色器不走 CompileWithSpv（vs / ps / cs 在这里，几何走 CompileGeometry，曲面不出）");
             PackSpv = DshCompiler.PackOut ? new Dictionary<string, byte[]>() : null;
             DshCompiler.PackFiles = DshCompiler.PackOut ? new Dictionary<string, string>() : null;
-            var (spv, res) = VulkanSpv(key, stage, code, ctl, xc, tablesDir, imgLoadRaw, workRoot, storageWindow: true);
+            var mesh = stage is "ts" or "ms" ? new MeshSource(stage, code, ctl) : null;
+            var (spv, res) = VulkanSpv(key, stage, code, ctl, xc, tablesDir, imgLoadRaw, workRoot, mesh, storageWindow: true);
             var bindings = SpvBindings(stage, spv, res);
             bool storageWindow = HasWindowStorageSources(bindings);
             if (!storageWindow)
             {
-                (spv, res) = VulkanSpv(key, stage, code, ctl, xc, tablesDir, imgLoadRaw, workRoot, storageWindow: false);
+                (spv, res) = VulkanSpv(key, stage, code, ctl, xc, tablesDir, imgLoadRaw, workRoot, mesh, storageWindow: false);
                 bindings = SpvBindings(stage, spv, res);
             }
             var json = new JsonObject
@@ -388,6 +450,12 @@ namespace S2A.Dsh
                 ["key"] = key + "_b", ["stage"] = stage, ["dm_ctl"] = key, ["notes"] = res["notes"]?.DeepClone(), ["bindings"] = bindings,
                 ["vertex_inputs"] = new JsonArray(Inputs(spv, stage).Select(l => (JsonNode)new JsonObject { ["location"] = l }).ToArray()),
             };
+            if (mesh != null)
+            {
+                if (bindings.Any(b => (string)b["kind"] == "sbuf" && b["reg"] == null))
+                    throw new DshError("export failed", $"{stage}: unresolved storage buffer slot in c0");
+                json["mesh"] = mesh.Metadata();
+            }
             foreach (var field in DshCompiler.ScaleMetadata(res)) json[field.Key] = JsonNode.Parse(Py.Dumps(field.Value));
             if (storageWindow) StorageWindowContract(json, bindings, spv);
             spv = BindToArgIds(spv, bindings, stage);
@@ -412,19 +480,32 @@ namespace S2A.Dsh
         /// <summary>json 对应的那一遍翻译的 .spv，取在单线程改写（SpvSingleLane，Metal 专用）之前。顶点着色器照 Finish 的判据：
         /// 单线程改写后的 MSL 里有答案表没给类型的整数输入，就补进 attr 再译一遍（json 记的是这一遍）；Dsh.cs 在 dmsh_chain 的 FILES 里，这里只调不改。
         /// 工作文件同 Compile 留在本线程的内存表（XIo），不落临时目录（出包时整条路都不碰盘）。</summary>
-        static (byte[] Spv, JsonObject Res) VulkanSpv(string key, string stage, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot, bool storageWindow)
+        static (byte[] Spv, JsonObject Res) VulkanSpv(string key, string stage, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot, MeshSource mesh, bool storageWindow)
         {
             string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dshvkb_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
-            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw, VulkanSpv = true };
+            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = mesh != null ? DshTables.Empty() : DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw, VulkanSpv = true };
             var mem0 = XIo.Mem; XIo.Mem = new Dictionary<string, byte[]>();
             try
             {
-                var (j, _) = c.JobFor(stage, code, ctl);
+                var j = mesh is { VulkanOnly: true } ? mesh.VulkanJob(c, code) : c.JobFor(stage, code, ctl).Item1;
                 if (stage == "cs") j["ordered_hmma"] = true;
                 if (storageWindow) j["storage_window_mask"] = true;
                 j["pool_mark"] = true;   // 整池读记已读标记（dmsh_xlate Accessor.CreateS2APoolMarkBinding）：回放按它只建读到的贴图（rp_res.c 读到才建）、判副本闲置
-                c.TranslateFirst(j);
                 string spv = Path.Combine(w, key + ".spv");
+                JsonObject Reflection() => JsonNode.Parse(XIo.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject();
+                if (mesh != null)
+                {
+                    var bytes = MeshTranslation(() => { c.TranslateFirst(j); return XIo.ReadAllBytes(spv); });
+                    CheckMeshWarp(stage, bytes);
+                    return (bytes, Reflection());
+                }
+                if (stage == "cs")
+                {
+                    WarpLock.EnterReadLock();
+                    try { c.TranslateFirst(j); }
+                    finally { WarpLock.ExitReadLock(); }
+                }
+                else c.TranslateFirst(j);
                 if (stage == "vs")
                 {
                     string probe = Path.Combine(w, key + "_lane.spv");
@@ -442,13 +523,13 @@ namespace S2A.Dsh
                         if (rc != 0 || !XIo.Exists(spv)) throw new DshError("translation failed", "integer-input retranslation: " + err.Trim());
                     }
                 }
-                return (XIo.ReadAllBytes(spv), JsonNode.Parse(XIo.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject());
+                return (XIo.ReadAllBytes(spv), Reflection());
             }
             finally { XIo.Mem = mem0; }
         }
 
         /// <summary>把 .spv 里每个资源变量（UniformConstant / Uniform / StorageBuffer，带 Binding 装饰）的 DescriptorSet / Binding
-        /// 改成 (0, json 里同名成员的 arg_id × 6 + 阶段号)。阶段号同 StageNo（vs 0 / hs 1 / ds 2 / gs 3 / ps 4 / cs 5），与 XGS 路径的 VBind 同一口径
+        /// 改成 (0, json 里同名成员的 arg_id × 6 + 阶段号)。阶段号同 StageNo（vs 0 / hs 1 / ds 2 / gs 3 / ps 4 / cs、ts、ms 5），与 XGS 路径的 VBind 同一口径
         /// （#1254 直连缺陷线定）：Metal 的 arg_id 每阶段各自从 0 编，安卓 backend_vulkan.c 按 (set, binding) 合并各阶段，直接当绑定号必然跨阶段撞号；
         /// 按阶段分 set 不行（图形最多 5 个阶段，后端只到 4 个 set）。绑定号可逆：binding / 6 = arg_id，binding % 6 = 阶段。SPIRV-Cross 出 MSL 参数缓冲时成员名就是变量的 OpName，组合纹理的采样器另起「名字 + Smplr」，
         /// 按变量名对上的正是 texture 那个；MSL 独有的成员（uvx / lb / 几何辅助等）在 .spv 里没有变量，自然跳过。
@@ -671,6 +752,55 @@ namespace S2A.Dsh
             }
         }
 
-        // ---------------- 打包（pack_game_shaders.pack） ----------------
+        // XGS1 单支导出（格式见 DirectBundle.cs）。容器没有 mesh 字段，Android 出库仍只打包 _b.json + _b.spv。
+        public static byte[] CompileMeshXgs(string key, string stage, byte[] code, byte[] ctl, string workRoot = null)
+        {
+            var mesh = new MeshSource(stage, code, ctl);
+            byte[] spv;
+            JsonObject res;
+            // TranslateForVulkan 按 NVN1 的 0x880 字节算临时键。短控制段走同一翻译器的内存入口，
+            // 不补零伪造键。两路均只用调用方给的 NVN2 键。
+            if (ctl.Length >= 0x880 && !mesh.VulkanOnly)
+            {
+                (_, spv, res, _) = MeshTranslation(() => DshCompiler.TranslateForVulkan(stage, code, ctl, workRoot));
+                CheckMeshWarp(stage, spv);
+            }
+            else
+                (spv, res) = VulkanSpv(key, stage, code, ctl, null, null, false, workRoot, mesh, storageWindow: false);
+            var descs = Export(key, stage, spv, res);
+            return Pack(stage, mesh.C1(code), AddFormatCaps(Rewrite(spv, stage)), descs);
+        }
+
+        static byte[] Pack(string stage, ReadOnlySpan<byte> c1, byte[] spv, List<Desc> descs)
+        {
+            if (c1.Length % 4 != 0) throw new DshError("pack failed", "c1 不是 4 字节对齐");
+            var caps = ReadInfo(Words(spv)).Caps;
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write(Magic); bw.Write(1u); bw.Write(StageNo[stage]); bw.Write(descs.Count);
+            bw.Write(0); bw.Write(c1.Length); bw.Write(spv.Length); bw.Write(0);
+            foreach (var d in descs)
+            {
+                uint source = (d.Cat == "support_buffer" ? "support" : d.Kind) switch
+                {
+                    "support" => 1, "uniform" => 2, "storage_pointer" => 3, "c1" => 4,
+                    "driver" when d.Bank == 0 => 5, "driver" when d.Bank == 2 => 6, "texture" => 7, "image" => 8,
+                    _ => throw new DshError("pack failed", $"未映射的描述符 {d.Name} ({d.Kind})"),
+                };
+                uint flags = 0;
+                if (d.Image is Img img)
+                {
+                    if (d.Kind == "image" && img.Format == 0)
+                        flags = (caps.Contains(56) ? 1u : 0u) | (caps.Contains(55) ? 2u : 0u);
+                    uint kind = img.Float ? 0u : img.Signed ? 2u : 1u;
+                    flags |= (1u << 31) | (img.Dim << 8) | (img.Arrayed ? 1u << 12 : 0) | (img.Ms ? 1u << 13 : 0)
+                             | (img.Depth ? 1u << 14 : 0) | (kind << 16);
+                }
+                bw.Write(d.Binding); bw.Write(Types[d.Type]); bw.Write(d.Count); bw.Write(source == 1 ? SupportBytes : d.Bytes);
+                bw.Write(source); bw.Write(d.Slot | (Math.Max(0, d.Bank) << 16)); bw.Write(d.Sampler); bw.Write(flags);
+            }
+            bw.Write(c1); bw.Write(spv);
+            return ms.ToArray();
+        }
     }
 }
