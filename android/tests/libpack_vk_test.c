@@ -800,6 +800,193 @@ static void test_compute_pool_arrays(const char *tmpl) {
     memcpy(g_dir, saved_dir, sizeof g_dir);
 }
 
+#include "libpack_mesh_fixture.h"
+#include "nvn/nvn_vk_cs_exit_barrier.h"
+
+static void mesh_modules(const struct s2a_libpack_mesh *mesh) {
+    char why[192] = "";
+    CHECK(mesh->ms.nv == 4 && mesh->ms.vertex[3].component == 3 && mesh->ms.slice_words == 140 &&
+          mesh->ts.slice_words == 16, "mesh metadata and padded slices");
+    for (int task = 0; task <= 1; task++) {
+        const struct s2a_mesh_module *m = task ? &mesh->task : &mesh->mesh;
+        enum nvk_storage_table table = task ? NVK_TABLE_TS : NVK_TABLE_MS;
+        static struct nvn_vk_compute_program cp;
+        int rc = nvn_vk_program_parse_compute_table(m->json, m->len, table, &cp, why, sizeof why);
+        CHECK(!rc, why);
+        if (!rc) {
+            CHECK(cp.binding_count == 1 && cp.storage[0].cb_offset == (task ? 0x690 : 0x790),
+                  "guest SSBO slot 2 uses TS/MS table, excludes dm_xo");
+            const uint32_t *w = (const uint32_t *)cp.stage.spirv;
+            int returns = 0, barriers = 0;
+            for (size_t i = 5; i < cp.stage.spirv_bytes / 4; i += w[i] >> 16) {
+                returns += (w[i] & 65535) == SpvOpReturn;
+                barriers += (w[i] & 65535) == SpvOpControlBarrier;
+            }
+            CHECK(returns == 2 && barriers >= 2, "repair raw return before adding the uniform group exit");
+            nvn_vk_program_free_compute(&cp);
+        }
+        CHECK(nvn_vk_program_parse_compute(m->json, m->len, &cp, why, sizeof why) != 0,
+              "ordinary CS still rejects mesh table offsets");
+        nvn_vk_program_free_compute(&cp);
+    }
+    static struct fd_program g;
+    int rc = nvn_vk_program_parse_graphics(mesh->graphics.json, mesh->graphics.len, &g, why, sizeof why);
+    CHECK(!rc, why);
+    if (!rc) {
+        uint64_t missing = 0;
+        CHECK(g.stage[0].present && g.stage[1].spirv_bytes == sizeof mesh_raw_frag &&
+              !memcmp(g.stage[1].spirv, mesh_raw_frag, sizeof mesh_raw_frag) &&
+              nvn_vk_spirv_link_ok(g.stage[0].spirv, g.stage[0].spirv_bytes,
+                                   g.stage[1].spirv, g.stage[1].spirv_bytes, &missing) == 1 && !missing,
+              "pull VS links with unmodified FS");
+        nvn_vk_program_free(&g);
+    }
+}
+
+static void mesh_libpack(void) {
+    uint32_t task[sizeof mesh_raw_comp / 4], nw, nret;
+    const char *reason;
+    mesh_fixture_compute(task, 12);
+    uint32_t *fixed = nvn_vk_cs_exit_barrier(task, sizeof task / 4, &nw, &nret, &reason);
+    CHECK(nvn_vk_cs_exit_barrier_audit(task, sizeof task / 4) == 1 && fixed && nret == 1 &&
+          !nvn_vk_cs_exit_barrier_audit(fixed, nw), "fixture needs and admits raw exit repair");
+    free(fixed);
+    uint8_t tk[8] = {1}, mk[8] = {2}, fk[8] = {3}, tc[0x69] = {0}, mc[0x69] = {0};
+    mesh_fixture_control(tc, 1, 0); mesh_fixture_control(mc, 0, 1);
+    struct s2a_mesh_source ts = {tk, tc, sizeof tc, NULL, 0}, ms = {mk, mc, sizeof mc, NULL, 0};
+    const struct { const char *from, *to, *reason; } cases[] = {
+        {NULL, NULL, NULL}, {"\"stage\":\"ms\"", "\"stage\":\"ts\"", "stage is"},
+        {"\"mesh\"", "\"gone\"", "mesh_missing"}, {"\"kind\":\"ms\"", "\"kind\":\"ts\"", "mesh_fields"},
+        {"\"own_shared\":false", "\"own_shared\":true ", "mesh_own_shared"},
+        {"\"max_v\":3", "\"max_v\":0", "mesh_layout"}, {"\"max_p\":1", "\"max_p\":0", "mesh_layout"},
+        {"[null,3]", "[   0,3]", "mesh_position"}, {"[0,16,32,544]", "[0,16,36,544]", "mesh_layout"},
+        {"[0,16,32,544]", "[0,16,32,416]", "mesh_layout"}, {"[null,3]", "[null,2]", "mesh_layout"},
+        {"\"threads\":32", "\"threads\":-1", "mesh_integer"},
+    };
+    const size_t cross_barrier = sizeof cases / sizeof *cases, payload = cross_barrier + 1, v2 = payload + 1;
+    for (size_t i = 0; i <= v2; i++) {
+        char tj[512], mj[512], fj[512], why[192] = "";
+        mesh_fixture_json(tj, 1ull << 56, 3, 1);
+        mesh_fixture_json(mj, 2ull << 56, 4, 1);
+        mesh_fixture_json(fj, 3ull << 56, 1, 1);
+        mesh_fixture_compute(task, 12);
+        tc[0x5a] = 16;
+        if (i == cross_barrier) {
+            // 使 barrier 后的写依赖提前返回后的 SSA 值。修补器不能跨段移动该值，审计必须拒收。
+            uint32_t value = 0;
+            int after = 0;
+            for (size_t pos = 5; pos < sizeof task / 4; pos += task[pos] >> 16) {
+                unsigned op = task[pos] & 65535;
+                if (!after && op == SpvOpLoad) value = task[pos + 2];
+                if (op == SpvOpControlBarrier) after = 1;
+                if (after && op == SpvOpStore) task[pos + 2] = value;
+            }
+            fixed = nvn_vk_cs_exit_barrier(task, sizeof task / 4, &nw, &nret, &reason);
+            CHECK(!fixed && nvn_vk_cs_exit_barrier_audit(task, sizeof task / 4) == 1, "unrepairable raw return");
+            free(fixed);
+        } else if (i == payload) {
+            // 两份控制各自相符、对齐后数组长度不变，但两段之间的载荷不一致。
+            tc[0x5a] = 15;
+            memcpy(strstr(tj, "\"payload\":16") + 10, "15", 2);
+            memcpy(strstr(tj, "32,48]") + 3, "47", 2);
+        } else if (i && i != v2) {
+            char *at = strstr(mj, cases[i].from);
+            CHECK(at && strlen(cases[i].from) == strlen(cases[i].to), "mesh mutation anchor");
+            if (at) memcpy(at, cases[i].to, strlen(cases[i].to));
+        }
+        const uint8_t *data[] = {(uint8_t *)tj, (uint8_t *)task, (uint8_t *)mj, (const uint8_t *)mesh_raw_comp,
+                                 (uint8_t *)fj, (const uint8_t *)mesh_raw_frag};
+        size_t sizes[] = {strlen(tj), sizeof task, strlen(mj), sizeof mesh_raw_comp, strlen(fj), sizeof mesh_raw_frag};
+        if (i == v2) {
+            data[4] = (const uint8_t *)PS_SEPSAMP_C2_JSON; sizes[4] = strlen(PS_SEPSAMP_C2_JSON);
+            data[5] = (const uint8_t *)libpack_support_v2_frag_spv; sizes[5] = sizeof libpack_support_v2_frag_spv;
+            memcpy(fk, (uint8_t[]){0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe}, 8);
+        }
+        struct trec recs[6];
+        for (int j = 0; j < 6; j++)
+            recs[j] = (struct trec){.key = (uint64_t)(1 + j / 2) << 56, .kind = j % 2 ? 52 : 1, .len = (uint32_t)sizes[j]};
+        if (i == v2) recs[4].key = recs[5].key = 0x1032547698badcfe;
+        struct s2a_libpack *lp = NULL;
+        CHECK(!mk_pack(recs, 6, data, sizes, 1) && s2a_libpack_open(&lp, g_dir) == 1, "mesh pack");
+        struct s2a_libpack_mesh m;
+        struct s2a_libpack_gfx gfx = {0};
+#define LOAD_MESH() s2a_libpack_mesh_v1(lp, &ts, &ms, fk, &gfx, 1, "h", "c", 32768, &m, why, sizeof why)
+        if (i == v2) {
+            gfx.zremap = 1;
+            gfx.profile_json = "{\"capabilities\":{\"reduceShaderPrecision\":false}}";
+            gfx.profile_bytes = strlen(gfx.profile_json);
+        }
+        int rc = LOAD_MESH();
+        if (i == v2) {
+            CHECK(!rc, why);
+            static struct fd_program g;
+            if (!rc && !nvn_vk_program_parse_graphics(m.graphics.json, m.graphics.len, &g, why, sizeof why)) {
+                int support = 0;
+                for (int j = 0; j < g.binding_count; j++) support += !!g.bindings[j].is_support;
+                CHECK(support == 1 && has(m.graphics.json, "s2a-direct-program-v2"), "pull VS with v2 FS and support");
+                nvn_vk_program_free(&g);
+            } else CHECK(0, "v2 mesh program with depth remap");
+            s2a_libpack_mesh_free(&m);
+        } else if (!i) {
+            CHECK(rc == 0, why);
+            if (!rc) mesh_modules(&m);
+            s2a_libpack_mesh_free(&m);
+            CHECK(s2a_libpack_mesh_v1(lp, NULL, &ms, fk, &gfx, 1, "h", "c", 32768, &m, why, sizeof why) != 0 &&
+                  strstr(why, "mesh_task_missing") && !m.mesh.json, "MS requiring a task refuses a missing TS");
+            s2a_libpack_mesh_free(&m);
+            const unsigned offsets[] = {0x56, 0x58, 0x59, 0x5a, 0x5b, 0x5e, 0x60, 0x61, 0x62, 0x63};
+            for (int st = 0; st < 2; st++) for (unsigned j = 0; j < sizeof offsets / sizeof *offsets; j++) {
+                uint8_t *byte = (st ? mc : tc) + offsets[j];
+                *byte ^= 1;
+                if (!st && offsets[j] >= 0x5e) {
+                    CHECK(!LOAD_MESH() && m.task.json && m.mesh.json && m.graphics.json, "TS ignores MS-only control");
+                } else {
+                    CHECK(LOAD_MESH() != 0 && strstr(why, "mesh_control_mismatch") && !m.mesh.json && !m.task.json &&
+                          !m.graphics.json, "TS/MS control facts mismatch refuses the whole program");
+                }
+                s2a_libpack_mesh_free(&m);
+                *byte ^= 1;
+            }
+            for (int st = 0; st < 2; st++) {
+                struct s2a_mesh_source *src = st ? &ms : &ts;
+                size_t need = st ? 0x69 : 0x5c;
+                const uint8_t *saved = src->control;
+                src->control_bytes = need;
+                CHECK(!LOAD_MESH(), "exact minimum control length");
+                s2a_libpack_mesh_free(&m);
+                const size_t truncated[] = {0, need - 2, need - 1};
+                for (unsigned k = 0; k < sizeof truncated / sizeof *truncated; ++k) {
+                    src->control_bytes = truncated[k];
+                    CHECK(LOAD_MESH() && !m.mesh.json && !m.task.json && !m.graphics.json,
+                          st ? "short MS must fail" : "short TS must fail");
+                    s2a_libpack_mesh_free(&m);
+                }
+                src->control = NULL;
+                src->control_bytes = need;
+                CHECK(LOAD_MESH() && !m.mesh.json && !m.task.json && !m.graphics.json, "null control must fail");
+                s2a_libpack_mesh_free(&m);
+                src->control = saved;
+                src->control_bytes = sizeof tc;
+            }
+            mc[0x64] = 0x80;
+            mc[0x68] = 0x7f;
+            CHECK(!LOAD_MESH(), "low seven bits do not enable a primitive SPH");
+            s2a_libpack_mesh_free(&m);
+            mc[0x68] |= 0x80;
+            CHECK(LOAD_MESH() && !m.mesh.json && !m.task.json && !m.graphics.json, "active primitive SPH needs source bytes");
+            s2a_libpack_mesh_free(&m);
+            mc[0x64] = mc[0x68] = 0;
+        } else {
+            const char *expected = i == cross_barrier ? "mesh_exit_barrier" :
+                                   i == payload ? "mesh_payload_mismatch" : cases[i].reason;
+            CHECK(rc && strstr(why, expected) && !m.mesh.json && !m.task.json && !m.graphics.json, expected);
+            s2a_libpack_mesh_free(&m);
+        }
+#undef LOAD_MESH
+        s2a_libpack_close(lp);
+    }
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
@@ -807,6 +994,7 @@ int main(void) {
     snprintf(g_dir, sizeof g_dir, "%s", tmpl);
 
     shard_lifetime();
+    mesh_libpack();
 
     // ---- 缺席目录 / 坏 lib.idx ----
     {

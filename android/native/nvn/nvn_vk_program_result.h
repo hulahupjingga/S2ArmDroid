@@ -178,6 +178,10 @@ struct nvn_vk_compute_program {
 #ifdef __cplusplus
 extern "C" {
 #endif
+// 由加载器指定客体阶段。普通 CS 只认 0x310，不能用 JSON 自选另一阶段的 c0 表。
+enum nvk_storage_table { NVK_TABLE_CS = 0x310, NVK_TABLE_TS = 0x670, NVK_TABLE_MS = 0x770 };
+int nvn_vk_program_parse_compute_table(const uint8_t *bytes, size_t length, enum nvk_storage_table table,
+    struct nvn_vk_compute_program *out, char *why, size_t why_size);
 int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     struct nvn_vk_compute_program *out, char *why, size_t why_size);
 void nvn_vk_program_free_compute(struct nvn_vk_compute_program *program);

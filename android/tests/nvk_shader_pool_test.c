@@ -10,6 +10,9 @@
 #include <pthread.h>
 #include <time.h>
 #include "nvn.h"
+#include <stdbool.h>
+#include "nvn/nvn_vk_dirty_spv.h"
+#include "nvn2.h"
 #include "libpack_texture_spirv.h"
 #include "rp_shader.h"
 #include "rp_state.h"
@@ -507,9 +510,33 @@ static int32_t fake_peek_compile(uint64_t session, uint64_t gen, s2a_direct_byte
     return fake_parallel_compile(session, gen, req, emit, sink);
 }
 s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_peek ? fake_peek_compile : fixture_parallel_compile ? fake_parallel_compile : fake_compile; }
+static int fixture_mesh, fixture_mesh_error;
+static nvn_gpu_stage fixture_mesh_fail_stage;
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, nvn_gpu_err *e) {
     (void)e;
     if (fake_gs_success && (unsigned)s->stage < 6) {
+        if (fixture_mesh) {
+            int compute = s->stage == NVN_GPU_SH_CS, xo = 0, guest = 0;
+            uint8_t covered[DP_MAX_BINDINGS] = {0};
+            if (compute && s->layout) {
+                size_t words;
+                free(dp_rewrite(s->blob, s->bytes / 4, s->layout->ent, s->layout->nent, 1, false, covered, &words));
+            }
+            CHECK(s->precompiled && !!s->mesh_wrapped == compute, "pre-wrap audit marker only on TS/MS");
+            for (unsigned i = 0; s->layout && i < s->layout->nent; i++) {
+                const nvn_gpu_layout_ent *le = &s->layout->ent[i];
+                if (le->src_kind == NVN_RB_MESH_XO) {
+                    xo++;
+                    CHECK(!dp_candidate(le) && !covered[i], "host dm_xo excluded from dirty-page tracking");
+                    CHECK(le->binding == S2A_MESH_XO_BINDING && !le->set && le->cls == NVN_GPU_RES_SSBO &&
+                          le->count == 1 && le->stages == (1u << s->stage) &&
+                          le->access == (compute ? NVN_GPU_ACC_RW : NVN_GPU_ACC_R), "dm_xo host binding");
+                }
+                if (le->src_kind == NVN_RB_SBUFP && le->src_reg == 2 && le->binding == 5 && dp_candidate(le)) guest++;
+            }
+            CHECK(xo == (s->stage != NVN_GPU_SH_FS) && guest == compute, "dm_xo separate from guest slot 2");
+            if (s->stage == fixture_mesh_fail_stage && fixture_mesh_error) return (nvn_gpu_rc){fixture_mesh_error};
+        }
 #ifdef S2A_TEST_WARM_FOUT
         if (warm_fout_mode && s->stage == NVN_GPU_SH_FS) {
             struct s2a_frag_outputs out = {0};
@@ -3442,6 +3469,202 @@ static void test_ubo_peek_library(void) {
           "ubo peek published identity matches replay resolve (calls=%d)", compiler_calls);
     separate_fixture = 0;
 }
+#include "libpack_mesh_fixture.h"
+
+static int mesh_source_flip(unsigned slot, int task, int change, uint8_t mask, uint8_t key[8]) {
+    uint8_t ctl[NVN2_CTL_MIN] = {0}, kc[NVN2_KEY_CTL], code[0x110] = {0}, digest[32];
+    wr(ctl, NVN2_CTL_MAGIC); wr(ctl + 4, NVN2_CTL_VERSION);
+    wr(ctl + 0x30, sizeof ctl); wr(ctl + 0x40, sizeof code); wr(ctl + 0x44, sizeof code);
+    mesh_fixture_control(ctl, slot == 3, task);
+    if (slot == 4 && !task) {
+        ctl[0x64] = 0x90;
+        ctl[0x68] = 0x80;
+        code[0x90 + 0x36] = 1u << 6;   // primitive [[1,2]]
+    }
+    if (change) ctl[change] ^= mask;
+    code[0] = (uint8_t)slot; code[1] = (uint8_t)task;
+    nvn2_key_ctl(kc, ctl);
+    s2a_sha256 h; s2a_sha256_init(&h); s2a_sha256_update(&h, kc, sizeof kc);
+    s2a_sha256_update(&h, code, sizeof code); s2a_sha256_final(&h, digest);
+    memcpy(key, digest, 8);
+    return s2a_source_keep(key, slot, code, sizeof code, ctl, sizeof ctl);
+}
+
+static int mesh_source(unsigned slot, int task, int change, uint8_t key[8]) {
+    return mesh_source_flip(slot, task, change, change == 0x68 ? 0x80 : 1, key);
+}
+
+static int mesh_pool_test(void) {
+    fake_depth_clip = fake_gs_success = fixture_mesh = 1;
+    rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+    bind_pools(7);
+    uint8_t k[5][8];   // FS / TS / MS / 无 TS 的 MS / 阶段标错的 FS
+    gs_source(1, 0, k[0]);
+    gs_source(1, 1, k[4]);
+    CHECK(!mesh_source(3, 1, 0, k[1]) && !mesh_source(4, 1, 0, k[2]) && !mesh_source(4, 0, 0, k[3]), "NVN2 snapshots");
+    char root[256], dir[600];
+    snprintf(root, sizeof root, "%s/nvk_mesh.XXXXXX", getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    if (!mkdtemp(root)) return 1;
+    snprintf(dir, sizeof dir, "%s/shaders", root); mkdir(dir, 0700);
+    snprintf(dir, sizeof dir, "%s/shaders/direct", root); mkdir(dir, 0700);
+    snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN); mkdir(dir, 0700);
+    uint32_t ts[sizeof mesh_raw_comp / 4], prim[sizeof mesh_raw_comp / 4];
+    mesh_fixture_compute(ts, 12); mesh_fixture_compute(prim, 170);
+    const int slots[] = {1, 3, 4, 4, 1};
+    const void *spv[] = {mesh_raw_frag, ts, mesh_raw_comp, prim, mesh_raw_frag};
+    char json[5][512]; int order[] = {0, 1, 2, 3, 4};
+    for (int i = 0; i < 5; i++) {
+        mesh_fixture_json(json[i], lp_key(k[i]), slots[i], i != 3);
+        if (i == 4) {
+            char *stage = strstr(json[i], "\"ps\"");
+            CHECK(stage, "FS mutation anchor");
+            if (stage) memcpy(stage, "\"ms\"", 4);
+        }
+        for (int j = i; j && lp_key(k[order[j - 1]]) > lp_key(k[i]); j--) {
+            order[j] = order[j - 1]; order[j - 1] = i;
+        }
+        if (i < 3) {
+            memcpy(rp_S.skey[slots[i]], k[i], 8);
+            rp_S.skey_ok |= 1u << slots[i]; rp_S.bser[slots[i]] = 101;
+        }
+    }
+    uint64_t keys[10]; uint8_t kind[10]; const uint8_t *data[10]; size_t lengths[10];
+    for (int i = 0; i < 5; i++) {
+        int j = order[i], a = 2 * i;
+        keys[a] = keys[a + 1] = lp_key(k[j]); kind[a] = 1; kind[a + 1] = 52;
+        data[a] = (const uint8_t *)json[j]; lengths[a] = strlen(json[j]);
+        data[a + 1] = spv[j]; lengths[a + 1] = slots[j] == 1 ? sizeof mesh_raw_frag : sizeof ts;
+    }
+    CHECK(!lp_write(dir, keys, kind, data, lengths, 10) && !setenv("S2A_SHADER_REVISION_ROOT", root, 1), "mesh library");
+    const struct rp_shader_req q = {.prim = DM_PRIM_MESH_TASKS, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
+    const struct rp_prog *p = NULL, *first = NULL;
+    char shard[640], saved[640];
+    snprintf(shard, sizeof shard, "%s/lib.000.pak", dir);
+    snprintf(saved, sizeof saved, "%s/held", dir);
+    CHECK(!rename(shard, saved), "temporarily withhold shard");
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p && !shader_load_count, "missing shard is an I/O failure");
+    CHECK(!rename(saved, shard), "restore shard for same identity");
+    CHECK(!rp_shader_resolve(&q, &first) && first && first->mesh && !compiler_calls && shader_load_count == 4,
+          "TS + MS + pull + FS, loads=%d red=%s", shader_load_count, last_red);
+    if (first && first->mesh) {
+        const struct rp_mesh *m = first->mesh;
+        CHECK(m->ts_prog && m->ms_prog && m->ts_sh && m->ms_sh && m->ts_sh == m->ts_prog->sh[0] &&
+              m->ms_sh == m->ms_prog->sh[0] && first->sh[0] && first->sh[1] && first->lib_sourced &&
+              memcmp(m->ts_prog->identity, m->ms_prog->identity, 32) &&
+              memcmp(m->ms_prog->identity, first->identity, 32) &&
+              m->ts && m->ts->threads == 32 && m->ms->has_task && m->ms->vertex[3].component == 3 &&
+              m->slice_words == 140 && m->task_slice_words == 16 && !m->has_prim_attrs, "mesh ownership");
+    }
+    rp_S.bser[0] = 77; rp_S.skey_ok |= 1; rp_S.skey[0][0] = 42;
+    rp_S.tf_on = 1;
+    for (int i = 0; i < 2; i++) CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "unsupported transform feedback");
+    CHECK(nvn_unimpl_count("shader", "mesh_libpack_state") == 1, "cache unsupported mesh state independently");
+    rp_S.tf_on = 0;
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && shader_load_count == 4, "ignore stale VS key");
+    rp_S.ssbo[0][0].addr = 3;
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && shader_load_count == 4, "ignore stale VS storage alignment");
+    rp_S.ssbo[0][0].addr = 0;
+    for (int i = 0; i < 3; i++) {
+        int slot = slots[i];
+        rp_S.skey[slot][0] ^= 1;
+        CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "missing stage %d cannot hit mesh cache", slot);
+        rp_S.skey[slot][0] ^= 1;
+    }
+    rp_S.bser[3] = 0;
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "required task unavailable even on cache hit");
+    memcpy(rp_S.skey[4], k[3], 8);
+    CHECK(!rp_shader_resolve(&q, &p) && p && p != first && p->mesh && !p->mesh->ts_prog && !p->mesh->ts_sh &&
+          !p->mesh->ts && !p->mesh->task_slice_words && p->mesh->has_prim_attrs && p->mesh->slice_words == 172 &&
+          p->mesh->ms->np == 1 && p->mesh->ms->primitive[0].location == 1 && shader_load_count == 7, "taskless MS, red=%s", last_red);
+    rp_S.bser[3] = 101; memcpy(rp_S.skey[4], k[2], 8);
+    uint8_t again[8];
+    struct s2a_source_pin_ref pin;
+    CHECK(!s2a_source_pin_key(k[1], &pin), "pin active TS");
+    const int ignored[] = {0x5e, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68};
+    for (unsigned i = 0; i < sizeof ignored / sizeof *ignored; ++i) {
+        CHECK(!mesh_source(3, 1, ignored[i], again) && !memcmp(k[1], again, 8) &&
+              !rp_shader_resolve(&q, &p) && p == first, "MS-only +%#x must not poison pinned TS", ignored[i]);
+    }
+    CHECK(!s2a_source_unpin_ref(&pin), "unpin TS");
+    CHECK(!s2a_source_pin_key(k[2], &pin), "pin MS with inactive primitive SPH");
+    CHECK(!mesh_source_flip(4, 1, 0x68, 0x7f, again) && !memcmp(k[2], again, 8), "ignore low seven MS flag bits");
+    CHECK(!s2a_source_unpin_ref(&pin), "unpin MS with inactive primitive SPH");
+    s2a_source_clear(); gs_source(1, 0, k[0]);
+    CHECK(!mesh_source(3, 1, 0x60, again) && !mesh_source_flip(4, 1, 0x68, 0x7f, again) &&
+          !rp_shader_resolve(&q, &p) && p == first && shader_load_count == 7, "ignored TS/MS bytes keep program identity");
+    CHECK(!s2a_source_pin_key(k[2], &pin), "pin active MS");
+    CHECK(mesh_source(4, 1, 0x58, again) != 0 && !memcmp(k[2], again, 8), "pinned MS conflict fails closed");
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "ambiguous MS cannot hit program cache");
+    CHECK(!s2a_source_unpin_ref(&pin), "unpin MS");
+    s2a_source_clear(); gs_source(1, 0, k[0]);
+    CHECK(!mesh_source(3, 1, 0, again) && !mesh_source(4, 1, 0x60, again) && !memcmp(again, k[2], 8),
+          "new snapshot with same short key");
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p && shader_load_count == 7 &&
+          nvn_unimpl_count("shader", "mesh_libpack_refused"), "cached program cannot hide changed control facts");
+    uint64_t rejections = s2a_libpack_rejects();
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p && s2a_libpack_rejects() == rejections, "cache control rejection");
+    for (int off = 0x64; off <= 0x68; ++off) {
+        s2a_source_clear();
+        CHECK(!mesh_source(4, 1, 0, again) && !s2a_source_pin_key(k[2], &pin), "pin MS for +%#x", off);
+        CHECK(mesh_source(4, 1, off, again) != 0 && !memcmp(again, k[2], 8), "pinned MS conflicts at +%#x", off);
+        CHECK(!s2a_source_unpin_ref(&pin), "unpin MS after +%#x", off);
+        s2a_source_clear(); gs_source(1, 0, k[0]);
+        CHECK(!mesh_source(3, 1, 0, again) && !mesh_source(4, 1, off, again) && !memcmp(again, k[2], 8),
+              "same short MS key at +%#x", off);
+        CHECK(!rp_shader_resolve(&q, &p) && p && first && memcmp(p->identity, first->identity, 32),
+              "distinct MS identity at +%#x even when primitive SPH inactive", off);
+    }
+    memcpy(rp_S.skey[4], k[3], 8);
+    s2a_source_clear(); gs_source(1, 0, k[0]);
+    CHECK(!mesh_source_flip(4, 0, 0x64, 0x10, again) && rp_shader_resolve(&q, &p) < 0 && !p,
+          "in-bounds primitive SPH at 0x80 lacks the advertised component");
+    for (int off = 0x64; off <= 0x68; ++off) {
+        s2a_source_clear(); gs_source(1, 0, k[0]);
+        CHECK(!mesh_source(4, 0, off, again) && !memcmp(again, k[3], 8) && rp_shader_resolve(&q, &p) < 0 && !p,
+              "changed active primitive SPH at +%#x must not reuse the library layout", off);
+    }
+    memcpy(rp_S.skey[4], k[2], 8);
+    rp_shader_reset();
+    CHECK(shader_load_count == 7 + 5 * 4 && shader_release_count == shader_load_count,
+          "reset releases all mesh variants, released=%d", shader_release_count);
+    s2a_source_clear(); gs_source(1, 0, k[0]);
+    CHECK(!mesh_source(3, 1, 0, again) && !mesh_source(4, 1, 0, again), "restore snapshots");
+    int before = shader_load_count;
+    fixture_mesh_fail_stage = NVN_GPU_SH_FS;
+    fixture_mesh_error = NVN_GPU_E_UNSUPPORTED;
+    for (int i = 0; i < 200; i++)
+        CHECK(rp_shader_resolve(&q, &p) < 0 && !p && !compiler_calls, "unsupported FS stays rejected");
+    CHECK(shader_load_count == before + 3 && shader_release_count == shader_load_count,
+          "200 deterministic failures load and release only three shaders, got %d/%d",
+          shader_load_count - before, shader_release_count - before);
+    gs_source(1, 1234, rp_S.skey[1]);
+    uint64_t misses = s2a_libpack_misses();
+    for (int i = 0; i < 2; ++i) CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "absent FS refused");
+    CHECK(s2a_libpack_misses() == misses + 1, "cache missing stage in open library");
+    gs_source(1, 1, rp_S.skey[1]);
+    rejections = s2a_libpack_rejects();
+    for (int i = 0; i < 2; ++i) CHECK(rp_shader_resolve(&q, &p) < 0 && !p, "malformed FS refused");
+    CHECK(s2a_libpack_rejects() == rejections + 1, "cache malformed FS record");
+    memcpy(rp_S.skey[1], k[0], 8);
+    rp_shader_reset();
+    before = shader_load_count;
+    fixture_mesh_error = NVN_GPU_E_OOM;
+    fixture_mesh_fail_stage = NVN_GPU_SH_CS;
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p && shader_load_count == before, "TS OOM creates no shader");
+    fixture_mesh_fail_stage = NVN_GPU_SH_FS;
+    CHECK(rp_shader_resolve(&q, &p) < 0 && !p && shader_release_count == before + 3 && !compiler_calls,
+          "FS OOM releases both compute stages and pull VS");
+    fixture_mesh_error = 0;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->mesh && shader_load_count == before + 7, "same identity recovers after OOM");
+    rp_shader_reset(); s2a_source_clear(); unsetenv("S2A_SHADER_REVISION_ROOT");
+    CHECK(shader_release_count == shader_load_count, "mesh load/release balance");
+    alias_rmdir(dir);
+    snprintf(dir, sizeof dir, "%s/shaders/direct", root); rmdir(dir);
+    snprintf(dir, sizeof dir, "%s/shaders", root); rmdir(dir); rmdir(root);
+    printf("mesh LibPack: %d checks, %d failures\n", checks, failures);
+    return !!failures;
+}
+
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
     // 准备复用档量的是「只差未用槽的身份」走库件克隆；事实复用登记库程序会先把这种身份领走（同一程序指针），
     //   本档开局关掉登记（在第一次取库之前关，fact_lib_on 首次读就定型）
@@ -4618,6 +4841,8 @@ int main(int argc, char **argv) {
         fixture_libpack_prepare = 1;
         return gs_libpack_test(0, 0);
     }
+    if (argc == 2 && !strcmp(argv[1], "--last-table")) { last_table_test(); return !!failures; }
+    if (argc == 2 && !strcmp(argv[1], "--mesh")) return mesh_pool_test();
     if (argc == 2 && !strcmp(argv[1], "--gs-libpack")) return gs_libpack_test(0, 0);
     if (argc == 2 && (!strcmp(argv[1], "--lib-fact") || !strcmp(argv[1], "--lib-fact-off"))) {
         lib_fact_case = 1; if (!strcmp(argv[1], "--lib-fact-off")) fixture_fact_lib = 0;

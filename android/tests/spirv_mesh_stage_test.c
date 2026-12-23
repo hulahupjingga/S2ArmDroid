@@ -42,6 +42,29 @@ static void test_free(void* p) {
 #undef realloc
 #undef free
 
+// 直接编译后端的整段分支，记录普通 CS 的改写和网格核的跳过。测试不初始化 Vulkan。
+#include "../native/nvn/nvn_vk_cs_exit_barrier.h"
+enum { NVN_GPU_SH_CS = 5, NVN_PLAT_LOG_INFO, NVN_PLAT_LOG_RED };
+static int exit_checks, exit_logs;
+static int nvn_plat_flag(const char* name, int fallback) {
+    assert(!strcmp(name, "nvk_cs_exit_barrier"));
+    ++exit_checks;
+    return fallback;
+}
+static void nvn_plat_log(int level, const char* tag, const char* line) {
+    assert(level == NVN_PLAT_LOG_INFO && !strcmp(tag, "gpu") && !strstr(line, "【红】"));
+    ++exit_logs;
+}
+static uint32_t* backend_exit(const uint32_t* w, size_t* nw, int wrapped) {
+    const struct { int stage, mesh_wrapped; uint8_t key[8]; } shader = {NVN_GPU_SH_CS, wrapped, {0}}, *s = &shader;
+    struct { const uint32_t* pCode; size_t codeSize; } ci = {w, *nw * 4};
+    uint32_t* array_code = NULL;
+#include "mesh_backend_exit.inc"
+    assert(ci.pCode == (array_code ? array_code : w));
+    *nw = ci.codeSize / 4;
+    return array_code;
+}
+
 static const struct nvk_mesh_component vertex[] = {{-1, 0}, {-1, 1}, {-1, 2}, {-1, 3}, {0, 0}, {1, 2}};
 static const struct nvk_mesh_component primitive[] = {{2, 1}, {3, 3}};
 static const struct nvk_mesh_meta ts = {.kind = NVK_MESH_TS,
@@ -73,15 +96,15 @@ static const struct nvk_mesh_meta task = {.kind = NVK_MESH_MS,
 static void layout_test(void) {
     struct nvk_mesh_xo_hdr h;
     uint32_t words = nvk_mesh_xo_init(&h, &ts, &task, 2, 7, 42, 3);
-    assert(words == 96 + 7 * (536 + 27));
+    assert(words == 96 + 7 * (540 + 27));
     assert(h.first == 42 && h.task_slice_base == 32 && h.task_slice_words == 28 && h.map_base == 88 &&
-           h.mesh_slice_base == 96 && h.index_base == 96 + 7 * 536 && h.task_dispatch[0] == 2 &&
+           h.mesh_slice_base == 96 && h.index_base == 96 + 7 * 540 && h.task_dispatch[0] == 2 &&
            h.requested == 3 && h.task_out_word == 16 && h.prim_word == 528 && h.has_prim_attrs &&
            !h.guard_tripped);
-    assert(nvk_mesh_xo_init(&h, NULL, &ms, 0, 2, 10, 2) == 32 + 2 * (396 + 27));
+    assert(nvk_mesh_xo_init(&h, NULL, &ms, 0, 2, 10, 2) == 32 + 2 * (400 + 27));
     assert(!nvk_mesh_xo_init(&h, NULL, &task, 0, 2, 10, 2));
     struct nvk_mesh_meta bad = task;
-    bad.slice_words = 535;
+    bad.slice_words = 536;  // No word left to absorb a clamped write.
     assert(!nvk_mesh_xo_init(&h, &ts, &bad, 2, 7, 42, 3));
     bad.slice_words = 1 << 20;
     assert(!nvk_mesh_xo_init(&h, &ts, &bad, 2, 65535, 42, 3));
@@ -169,8 +192,24 @@ int main(int argc, char** argv) {
         m = task;
         m.threads = 64;
     }
+    if (!strcmp(mode, "reject-task")) {
+        refuse(input, nw, &task);
+        return 0;
+    }
     if (!strcmp(mode, "reject")) {
         refuse(input, nw, &m);
+        return 0;
+    }
+    if (!strcmp(mode, "exit")) {
+        assert(nvn_vk_cs_exit_barrier_audit(input, (uint32_t)nw) == 1);
+        uint32_t* fixed = backend_exit(input, &nw, 0);
+        assert(fixed && exit_checks == 1 && exit_logs == 1 && !nvn_vk_cs_exit_barrier_audit(fixed, (uint32_t)nw));
+        assert(!s2a_spirv_mesh_stage(fixed, nw, &m, 2, 3, &out, &n));
+        free(fixed);
+        assert(!backend_exit(out, &n, 1) && exit_checks == 1 && exit_logs == 1);
+        save(argv[3], out, n * 4);
+        test_free(out);
+        assert(!live);
         return 0;
     }
     if (!strcmp(mode, "ts")) malformed(input, nw, m);

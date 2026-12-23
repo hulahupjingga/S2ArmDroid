@@ -11,6 +11,7 @@
 #include "../../../graphics/nvn/gfx/nvn/nvn_key.h"   // Switch 1 着色器键的控制段口径（第 2 代置零）
 #include "../../../graphics/nvn/gfx/nvn/nvn_ctl.h"   // 控制段两种布局（NVN1 / NVN2）：长度下限、c1 常量段
 #include "source_store.h"
+#include "control.h"
 
 struct entry {
     uint8_t key[8];
@@ -247,6 +248,14 @@ static int build_c1(const uint8_t *code, uint32_t code_bytes, const uint8_t *con
     return 0;
 }
 
+// NVN2 的键摘要只覆盖前 0x48 字节。若活的 TS/MS 快照和新快照的控制事实不同，
+// 不能让下方的 pin 复用把新事实换成旧的，否则装载器拿到的是错的交叉核对依据。
+static int mesh_control_conflict(const uint8_t *a, const uint8_t *b, uint32_t bytes) {
+    if (a[0x56] != 6 && a[0x56] != 7 && b[0x56] != 6 && b[0x56] != 7) return 0;
+    struct s2a_mesh_control x, y;
+    return s2a_control_parse_mesh(a, bytes, &x) || s2a_control_parse_mesh(b, bytes, &y) || memcmp(&x, &y, sizeof x);
+}
+
 int s2a_source_keep(const uint8_t key[8], uint32_t array_index, const void *code, uint32_t code_bytes,
                     const void *control, uint32_t control_bytes) {
     if (!key || array_index >= 6) return -1;
@@ -312,7 +321,7 @@ int s2a_source_keep(const uint8_t key[8], uint32_t array_index, const void *code
         // 只有“摘要相同且真实长度也相同”才是同一份内容。同一拼接字节按不同 control/code
         // 切分时摘要相同、长度不同：请求体（两个 base64 字段）会不同，必须按不同内容处理。
         if (e->ambiguous || memcmp(e->content_sha, sha, 32) || e->code_bytes != code_bytes ||
-            e->control_bytes != control_bytes) { conflict = e; break; }
+            e->control_bytes != control_bytes || (v2 && mesh_control_conflict(e->control, control, control_bytes))) { conflict = e; break; }
         same = e;
     }
     if (conflict || poisoned_locked(key)) {

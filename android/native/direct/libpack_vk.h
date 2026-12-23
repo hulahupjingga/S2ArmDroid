@@ -14,6 +14,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "spirv_mesh_xo.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +25,7 @@ enum {
     S2A_LIBPACK_MISS = 1,     // 容器不在、某键某段不在、或阶段在库外出路（tcs/tes、没开 geometryShader 的几何）
     S2A_LIBPACK_REJECT = -1,  // 找到了但不可接受：容器坏/段坏/json 坏/键不符/绑定种类译不出
     S2A_LIBPACK_INVALID = -2, // 调用方参数错
+    S2A_LIBPACK_RETRY = -3,   // 仅 mesh_v1：I/O、内存或不能证明为确定性拒收；不得记入负缓存
 };
 
 // 没走出库 / 拒收的原因码（计算取库诊断按码分类，不再从报错文本里找字眼：改文案不会把原因悄悄归错类）。
@@ -156,6 +158,28 @@ int s2a_libpack_compute_v1(const struct s2a_libpack *lp, const uint8_t key[8],
                            uint32_t direct_abi, const char *profile_hash, const char *translator_closure,
                            uint32_t shared_limit, const struct s2a_libpack_gfx *gfx,
                            uint8_t **json, size_t *json_len, char *why, size_t why_size, int *reason);
+
+// TS/MS 在库里和 CS 一样用 6*arg_id+5，FS 用 6*arg_id+4。set 0 binding 0
+// 留给包装器与拉取 VS 的 dm_xo，宿主建布局时追加，绝不写进客体绑定表。
+enum { S2A_MESH_XO_BINDING = 0 };
+struct s2a_mesh_source {
+    const uint8_t *key, *control;
+    size_t control_bytes;
+    const uint8_t *code;   // MS 的逐图元 SPH 相对完整代码区定位
+    size_t code_bytes;
+};
+struct s2a_mesh_module { uint8_t *json; size_t len; };
+struct s2a_libpack_mesh {
+    struct s2a_mesh_module task, mesh, graphics;
+    struct nvk_mesh_meta ts, ms;
+    struct nvk_mesh_component vertex[132], primitive[128]; // ms 指向本对象的数组，不按值搬移
+};
+// 整份成功才交出三个程序。ts 可空；失败时 out 清零。调用方用 s2a_libpack_mesh_free 释放。
+int s2a_libpack_mesh_v1(const struct s2a_libpack *lp, const struct s2a_mesh_source *ts,
+                        const struct s2a_mesh_source *ms, const uint8_t fs[8], const struct s2a_libpack_gfx *gfx,
+                        uint32_t direct_abi, const char *profile_hash, const char *translator_closure,
+                        uint32_t shared_limit, struct s2a_libpack_mesh *out, char *why, size_t why_size);
+void s2a_libpack_mesh_free(struct s2a_libpack_mesh *out);
 
 uint64_t s2a_libpack_hits(void);
 uint64_t s2a_libpack_misses(void);

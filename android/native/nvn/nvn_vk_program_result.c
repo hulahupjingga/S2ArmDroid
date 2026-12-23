@@ -809,7 +809,7 @@ void nvn_vk_program_free_compute(struct nvn_vk_compute_program *p) {
     memset(p, 0, sizeof *p);
 }
 /* Compute-only source mapping. Do not interpret translator allocation order as an NVN slot. */
-static int compute_storage(struct s2a_jv b, struct nvn_vk_compute_storage *s) {
+static int compute_storage(struct s2a_jv b, enum nvk_storage_table table, struct nvn_vk_compute_storage *s) {
     struct s2a_jv v;
     uint32_t nvn = 0, ptr = 0, ubo = 0, off = 0;
     if (s2a_jv_obj_find(b, "rw", &v)) return -1;
@@ -834,6 +834,10 @@ static int compute_storage(struct s2a_jv b, struct nvn_vk_compute_storage *s) {
     if (hn + hp + hu + hq != 1 || hu != ho || hq != hqo || (s->cb_offset & 3u)) return -1;
     if (hq && q < 8 && s->cb_slot == 24 + q && qo == s->cb_offset && qo + 8 <= 256) {   // NVN2 推常量槽 q 内 {地址, 大小}（c[24 + q]）
         s->mapping = NVK_STORAGE_PUSH; s->index = q; s->offset = qo; return 0;
+    }
+    if (hn && table != NVK_TABLE_CS) {
+        if (s->cb_slot || nvn >= 16 || s->cb_offset != (uint32_t)table + 16u * nvn) return -1;
+        s->mapping = NVK_STORAGE_NVN; s->index = nvn; return 0;
     }
     if (hn && s->cb_slot == 0 && s->cb_offset >= 0x310 && s->cb_offset < 0x410 &&
         !(s->cb_offset & 15u) && nvn == (s->cb_offset - 0x310) / 16u) {
@@ -896,6 +900,12 @@ static const char *compute_pool_binding(struct s2a_jv b, struct s2a_jv pool, int
 }
 int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
     struct nvn_vk_compute_program *out, char *why, size_t why_size) {
+    return nvn_vk_program_parse_compute_table(bytes, length, NVK_TABLE_CS, out, why, why_size);
+}
+int nvn_vk_program_parse_compute_table(const uint8_t *bytes, size_t length, enum nvk_storage_table table,
+    struct nvn_vk_compute_program *out, char *why, size_t why_size) {
+    if (table != NVK_TABLE_CS && table != NVK_TABLE_TS && table != NVK_TABLE_MS)
+        return fail(why, why_size, "invalid compute storage table");
     if (!bytes || !out) return fail(why, why_size, "compute result arguments are missing");
     memset(out, 0, sizeof *out);
     s2a_json_object *syntax = malloc(sizeof *syntax);
@@ -1116,7 +1126,7 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
             }
             dst->ubo_slot = (int16_t)(dst->slot - 3);
         }
-        if (dst->kind == 1 && (dst->slot != -1 || compute_storage(b, &out->storage[i])))
+        if (dst->kind == 1 && (dst->slot != -1 || compute_storage(b, table, &out->storage[i])))
             CS_FAIL("compute storage source mapping is unknown or inconsistent");
         if (dst->kind == 1 && out->storage[i].mapping == NVK_STORAGE_GMEM && pool_stage(&out->stage, dst))
             CS_FAIL("unsupported compute pool operation");

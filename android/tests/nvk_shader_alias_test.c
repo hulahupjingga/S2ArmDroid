@@ -133,6 +133,11 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length, struct nvn
     (void)bytes; (void)length; (void)out; (void)why; (void)why_size;
     return -1;
 }
+int nvn_vk_program_parse_compute_table(const uint8_t *bytes, size_t length, enum nvk_storage_table table,
+                                       struct nvn_vk_compute_program *out, char *why, size_t why_size) {
+    (void)table;
+    return nvn_vk_program_parse_compute(bytes, length, out, why, why_size);
+}
 void nvn_vk_program_free_compute(struct nvn_vk_compute_program *program) { (void)program; }
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out, nvn_gpu_err *err) {
     (void)s; (void)err;

@@ -80,6 +80,7 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    const struct rp_mesh *mesh;   // DM_PRIM_MESH_TASKS：图形段是拉取 VS + 原片元，计算段随程序释放
     struct rp_draw_plan draw;
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
     uint8_t read_mask_ready;                                  // 1 = 绘制分组、读位图与存储访问事实已按最终布局算好
@@ -104,6 +105,14 @@ static inline const uint8_t *rp_prog_difmt(const struct rp_prog *p, unsigned st)
 // 顶点存储拆分的计算版（Ryujinx 顶点转计算）：程序只有 sh[0] / ent[0]（is_compute），绑定按顶点阶段（NVN 阶段 0）的状态取、绑到计算管线；
 //   ent 里 src_kind = NVN_RB_VAC 的三项是保留位（src_reg 0 vb_info / 1 vertex_output / 2 索引缓冲纹理）。local：SPIR-V 的 LocalSize；out_bytes：每顶点输出字节数
 struct rp_vac { struct rp_prog prog; uint32_t local[3]; uint32_t out_bytes; int atomic; };   // atomic：计算版里有原子
+// 计算布局沿用 rp_prog 的 sh[0]/ent[0]，客体绑定取宿主槽 3/4。元数据和句柄均由来源持有。
+// ts、ts_prog、ts_sh 在无任务阶段时均为空。ms/ts 可直接交给 nvk_mesh_xo_init。
+struct rp_mesh {
+    const struct rp_prog *ts_prog, *ms_prog;
+    nvn_gpu_shader ts_sh, ms_sh;
+    const struct nvk_mesh_meta *ts, *ms;
+    uint32_t slice_words, task_slice_words, has_prim_attrs;
+};
 struct rp_shader_req {
     uint32_t prim;              // NVNdrawPrimitive
     int rt_count;               // 当前颜色目标个数

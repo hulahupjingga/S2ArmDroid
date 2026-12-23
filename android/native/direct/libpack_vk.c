@@ -1,11 +1,12 @@
 // #1434 安卓离线 Vulkan 直连库的 POSIX 段读器 + _b.json → s2a-direct-program-v1 适配。
 //   契约与计数口径见 libpack_vk.h；容器格式/共用核在 graphics/nvn/lib_pack_core.inc。
 // 绑定换算的真值（graphics/tools/direct/dsh/DshVk.cs + 宿主夹具 t_dsh_vk 实测核对）：
-//   成员绑定号 = arg_id × 6 + StageNo（vs 0 / hs 1 / ds 2 / gs 3 / ps 4 / cs 5）；
+//   成员绑定号 = arg_id × 6 + StageNo（vs 0 / hs 1 / ds 2 / gs 3 / ps 4 / cs、ts、ms 5）；
 //   v1 texture slot 是 cb2 句柄表的字偏移（slot×4 = 字节偏移：0x20 区 = 纹理槽 0..31、
 //   0x168 区 = 128+），_b.json 的 tex reg 是已解好的 NVN 纹理号 → slot = 8 + reg×2（reg<32）
 //   或 0x5A + (reg-128)×2；img 句柄在 0x120 区 → slot = 0x48 + reg×2。
 #include "libpack_vk.h"
+#include "control.h"
 #include "spirv_storage.h"   // s2a_spirv_storage_need：顶点段写存储闸（同后端 spv_vertex_missing 一份判据）
 #include "spirv_gmem.h"
 #include "jv.h"   // 跨度式 JSON：_b.json 有长串字段（pos_slice 表 base64），s2a_json 短串上限吃不下
@@ -269,7 +270,7 @@ static int lp_stage_no(const char *s) {
     if (!strcmp(s, "ds")) return 2;
     if (!strcmp(s, "gs")) return 3;
     if (!strcmp(s, "ps")) return 4;
-    if (!strcmp(s, "cs")) return 5;
+    if (!strcmp(s, "cs") || !strcmp(s, "ts") || !strcmp(s, "ms")) return 5;
     return -1;
 }
 // NVN 位 → 库内阶段名（vk 库出 vs/ps/gs/cs；tcs/tes 给出 NULL → 程序 MISS）
@@ -518,6 +519,7 @@ struct lp_stage_contract {
     struct lp_spv_bindings declared;
     char key[17], json_name[12], spv_name[12];
     int window_fixed;   // 本段的存储缓冲窗口掩码已按设备对齐固化（程序按「基址可能不对齐」的语义翻译）
+    int invalid_record; // 已证明记录本身不符，网格程序才可缓存该拒收
 };
 
 #define LP_NVN_STAGES 6   // NVN 阶段号 vs..cs = 0..5；s2a_libpack_program_v1 的 keys[6][8] 与逐阶段合同都按它定长
@@ -652,6 +654,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                         jw_fmt(&u, ",\"sampler\":{\"source\":\"slot\",\"slot\":%u}", sreg);
                     } else { free(u.b); return lp_fail(why, why_size, "%s %s kind '%s' not mappable as a uniform-handle sampler", lib_stage, sn, sk); }
                 }
+                if (u.oom) j->oom = 1;
                 if (u.oom || !u.b || u.n >= sizeof provenance) { free(u.b); return lp_fail(why, why_size, "%s %s: handle source too long", lib_stage, msl); }
                 memcpy(provenance, u.b, u.n + 1); free(u.b);
             }
@@ -701,11 +704,15 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             v1kind = "storage";
             uint32_t v = 0;
             // 计算另带 cbSlot/cbOffset（地址字在哪个 cbuf 的哪个字节）：都由 _b.json 的同一事实换出，不另造——
-            //   sbuf reg = (cb_offset×4 − 0x310)/16（Dsh.cs SSBO("cs") = 0x310）→ c0 + 0x310 + reg×16；
+            //   sbuf reg → c0 + 阶段表基址 + reg×16（CS 0x310、TS 0x670、MS 0x770）；
             //   ubo_ptr reg = (off − 0x210)/16 → c0 + 0x210 + reg×16；sbuf_ubo reg = cb_slot − 3、off = cb_offset×4 → c(reg+3) + off
             uint32_t cb_slot = 0, cb_off = 0; int has_cb = 0;
             if (!strcmp(kind, "sbuf")) {
-                if (!jf_u32(b, "reg", &v) && v < 16) { snprintf(provenance, sizeof provenance, ",\"nvnSlot\":%u", v); cb_off = 0x310 + v * 16; has_cb = 1; }
+                if (!jf_u32(b, "reg", &v) && v < 16) {
+                    uint32_t base = !strcmp(lib_stage, "ts") ? NVK_TABLE_TS : !strcmp(lib_stage, "ms") ? NVK_TABLE_MS : NVK_TABLE_CS;
+                    snprintf(provenance, sizeof provenance, ",\"nvnSlot\":%u", v);
+                    cb_off = base + v * 16; has_cb = 1;
+                }
             } else if (!strcmp(kind, "sbuf_ubo")) {
                 uint32_t off = 0;
                 if (!jf_u32(b, "reg", &v) && !jf_u32(b, "off", &off) && v < 16) {
@@ -1277,13 +1284,169 @@ static void lp_adapt_fragment(const struct s2a_libpack_color_outputs *color, uin
     lp_adapt_fout(spv, size, &base, active, u, s);
 }
 
+#include "spirv_mesh_stage.h"
+#include "spirv_mesh_pull.h"
+#include "../nvn/nvn_vk_cs_exit_barrier.h"
+#include "json.h"
+
+struct lp_mesh_stage {
+    struct s2a_libpack_mesh *program;
+    const struct s2a_mesh_source *source;
+    struct nvk_mesh_meta *meta;
+};
+
+// 所有合法值都小于 10^9（阶段内存上限 128 MiB）。先限位数和符号，避免宽整数截断成合法偏移。
+static int lp_mesh_uint(struct s2a_jv v, uint32_t *value) {
+    return !v.n || v.n > 9 || v.p[0] < '0' || v.p[0] > '9' || s2a_jv_u32(v, value);
+}
+
+static int lp_mesh_components(struct s2a_jv obj, const char *field, struct nvk_mesh_component *dst,
+                              unsigned cap, uint32_t *count) {
+    struct s2a_jv array, pair, loc, comp;
+    struct s2a_jv_it it;
+    if (s2a_jv_obj_find(obj, field, &array) || s2a_jv_arr_begin(array, &it)) return -1;
+    int rc, prev = -1;
+    while ((rc = s2a_jv_arr_next(&it, &pair)) == 1) {
+        uint32_t n, c;
+        if (*count == cap || s2a_jv_arr_count(pair) != 2 || s2a_jv_arr_item(pair, 0, &loc) ||
+            s2a_jv_arr_item(pair, 1, &comp) || lp_mesh_uint(comp, &c) || c > 3) return -1;
+        int location = -1;
+        if (!s2a_jv_is_null(loc)) {
+            if (lp_mesh_uint(loc, &n) || n >= 32) return -1;
+            location = (int)n;
+        }
+        // MeshStage.SphOutputs 的顺序就是属性区的物理顺序。
+        int index = (location + 1) * 4 + (int)c;
+        if (index <= prev) return -1;
+        prev = index;
+        dst[(*count)++] = (struct nvk_mesh_component){location, (int)c};
+    }
+    return rc;
+}
+
+// 库里只保存逐图元分量列表。按 MeshStage.SphOutputs 从源 SPH 还原它，跳过位置分量。
+static int lp_mesh_primitive_matches(const struct s2a_mesh_source *src, const struct s2a_mesh_control *c,
+                                     const struct nvk_mesh_meta *m) {
+    uint32_t at = c->primitive_offset;
+    if (!c->primitive_enabled || !at) return !m->np;
+    if (!src->code || (uint64_t)at + 0x80 > src->code_bytes) return 0;
+    const uint8_t *omap = src->code + at + 0x36;
+    uint32_t i = 0;
+    for (int bit = 0; bit < 128; ++bit) {
+        if (!(omap[bit / 8] & (1u << (bit % 8)))) continue;
+        if (i >= m->np || m->primitive[i].location != bit / 4 || m->primitive[i].component != bit % 4) return 0;
+        ++i;
+    }
+    return i == m->np;
+}
+
+static const char *lp_mesh_parse(struct lp_mesh_stage *stage, struct s2a_jv top, const char *name, int *oom) {
+    struct s2a_libpack_mesh *p = stage->program;
+    struct nvk_mesh_meta *m = stage->meta;
+    struct s2a_jv obj, mem, v;
+    char kind[4];
+    if (s2a_jv_obj_find(top, "mesh", &obj)) return "mesh_missing";
+    // jv 按首次出现的键查找。严格检查这两层对象，拒绝重复字段和畸形数组。
+    s2a_json_object *syntax = malloc(sizeof *syntax);
+    if (!syntax) { *oom = 1; return "mesh_oom"; }
+    int bad = s2a_json_parse_object((const uint8_t *)top.p, top.n, syntax, NULL, 0) ||
+              s2a_json_parse_object((const uint8_t *)obj.p, obj.n, syntax, NULL, 0);
+    free(syntax);
+    if (bad || jf_str(obj, "kind", kind, sizeof kind) || strcmp(kind, name) ||
+        jf_bool(obj, "own_shared", &m->own_shared) || jf_bool(obj, "has_task", &m->has_task) ||
+        s2a_jv_obj_find(obj, "stage_memory", &mem) || s2a_jv_arr_count(mem) != 4) return "mesh_fields";
+    if (m->own_shared) return "mesh_own_shared";
+    const char *fields[] = {"threads", "payload", "max_v", "max_p", "stage_memory_size"};
+    uint32_t *values[] = {&m->threads, &m->payload_bytes, &m->max_v, &m->max_p, &m->stage_memory_size};
+    for (unsigned i = 0; i < sizeof fields / sizeof fields[0]; i++)
+        if (s2a_jv_obj_find(obj, fields[i], &v) || lp_mesh_uint(v, values[i])) return "mesh_integer";
+    for (int i = 0; i < 4; i++)
+        if (s2a_jv_arr_item(mem, i, &v) || lp_mesh_uint(v, &m->stage_memory[i])) return "mesh_offsets";
+    int ts = m->kind == NVK_MESH_TS;
+    if (!nvk_mesh_valid(m) ||
+        lp_mesh_components(obj, "vertex", p->vertex, ts ? 0 : 132, &m->nv) ||
+        lp_mesh_components(obj, "primitive", p->primitive, ts ? 0 : 128, &m->np)) return "mesh_layout";
+    if (ts) {
+        if (m->max_v || m->max_p) return "mesh_task_outputs";
+    } else {
+        m->vertex = p->vertex;
+        m->primitive = p->primitive;
+        if (m->nv < 4 || m->vertex[3].location != -1) return "mesh_position";
+        uint32_t blocks = ((m->max_v > m->max_p ? m->max_v : m->max_p) + 31) / 32;
+        if (m->stage_memory[3] - m->stage_memory[2] != blocks * (m->nv + m->np) * 128)
+            return "mesh_attribute_layout";
+    }
+    m->slice_words = nvk_mesh_words(m);
+    // NVN2 短键只含控制段前 0x48 字节。后面的阶段和布局必须用本次自持快照核对。
+    struct s2a_mesh_control c;
+    if (s2a_control_parse_mesh(stage->source->control, stage->source->control_bytes, &c) ||
+        c.stage != (ts ? 6u : 7u) || c.threads != m->threads || c.payload != m->payload_bytes ||
+        (!ts && (c.has_task != m->has_task || c.max_v != m->max_v || c.max_p != m->max_p ||
+                 !lp_mesh_primitive_matches(stage->source, &c, m)))) return "mesh_control_mismatch";
+    return NULL;
+}
+
+// 普通 CS 查原始声明；TS/MS 必须在阶段数组搬出 Workgroup 后按剩余的声明查设备上限。
+static int lp_check_shared(const uint8_t *spv, size_t sn, uint32_t shared_limit, const char *khex,
+                           const char *sname, char *why, size_t why_size) {
+    uint64_t wg = 0;
+    const char *werr = s2a_spv_workgroup_bytes(spv, sn, &wg);
+    if (werr) return lp_fail_reflect(why, why_size, "%s %s: %s", khex, sname, werr);
+    if (wg > shared_limit)
+        return lp_fail_code(S2A_LIBPACK_WHY_SHARED_LIMIT, why, why_size, "%s %s compute shared memory %llu exceeds device limit %u",
+                            khex, sname, (unsigned long long)wg, shared_limit);
+    return 0;
+}
+
+static const char *lp_mesh_wrap(const struct nvk_mesh_meta *m, uint8_t **spv, size_t *bytes) {
+    if (*bytes / 4 > MX_MAX_WORDS) return "mesh_size";
+    // EXIT 分析会先于包装器读取分支目标。先检查原始指令范围及分支的操作数长度。
+    const uint32_t *raw = (const uint32_t *)*spv;
+    for (size_t i = 5; i < *bytes / 4; i += raw[i] >> 16) {
+        unsigned wc = raw[i] >> 16, op = raw[i] & 65535;
+        if (!wc || wc > *bytes / 4 - i || (op == SpvOpBranch && wc != 2) ||
+            (op == SpvOpBranchConditional && wc != 4 && wc != 6)) return "mesh_instruction";
+    }
+    uint32_t words = (uint32_t)(*bytes / 4), exits = 0, *wrapped = NULL;
+    const char *why;
+    // 必须先修补原始计算核，再审计实际要包装的那份；不可修补/不可审计都拒收。
+    uint32_t *fixed = nvn_vk_cs_exit_barrier(raw, words, &words, &exits, &why);
+    const uint32_t *body = fixed ? fixed : raw;
+    size_t nw = 0;
+    const char *err = nvn_vk_cs_exit_barrier_audit(body, words) != 0 ? "mesh_exit_barrier" :
+        s2a_spirv_mesh_stage(body, words, m, 0, S2A_MESH_XO_BINDING, &wrapped, &nw);
+    free(fixed);
+    if (err) return err;
+    free(*spv);
+    *spv = (uint8_t *)wrapped;
+    *bytes = nw * 4;
+    return NULL;
+}
+
+static const char *lp_vs_remap(const struct s2a_libpack_gfx *gfx, uint8_t **spv, size_t *sn) {
+    struct s2a_jv caps;
+    uint32_t reduced;
+    if (!gfx->profile_json ||
+        s2a_jv_obj_find((struct s2a_jv){gfx->profile_json, gfx->profile_bytes}, "capabilities", &caps) ||
+        jf_bool(caps, "reduceShaderPrecision", &reduced)) return "vsdepth_precision_profile";
+    uint32_t *patched;
+    size_t bytes;
+    const char *why = s2a_spirv_vs_depth((const uint32_t *)*spv, *sn, reduced, &patched, &bytes);
+    if (why) return why;
+    free(*spv);
+    *spv = (uint8_t *)patched;
+    *sn = bytes;
+    atomic_fetch_add_explicit(&g_vs_depth_patches, 1, memory_order_relaxed);
+    return NULL;
+}
+
 // gs_topology：几何程序的输入图元（InputTopology 编号，见 lp_input_topology），几何段按它取 _vg<t>；不是几何程序给 -1。
 static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned nvn, int compute, int gs_topology,
                          uint32_t shared_limit, const struct s2a_libpack_gfx *gfx,
                          struct jw *stages, struct jw *binds, int *bind_sep, uint32_t *stage_mask,
                          uint32_t *support_bytes, int *uses_v2, struct lp_stage_contract *contract,
-                         char *why, size_t why_size) {
-    const char *lib_stage = lp_nvn_stage_name(nvn);
+                         struct lp_mesh_stage *mesh, char *why, size_t why_size) {
+    const char *lib_stage = mesh ? (mesh->meta->kind == NVK_MESH_TS ? "ts" : "ms") : lp_nvn_stage_name(nvn);
     if (!lib_stage) return 1;   // tcs/tes：vk 库不出此阶段，整个程序按 miss
     int gs = !strcmp(lib_stage, "gs");
     if (gs && (gs_topology < 0 || gs_topology > 4)) return 1;
@@ -1307,40 +1470,32 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *jend = NULL;
         if (!s2a_jv_is_object(top) || s2a_jv_scan((const char *)jb, (const char *)jb + jn, &jend)
             || jend != (const char *)jb + jn) {
-            lp_fail(why, why_size, "%s %s: not a complete JSON object", khex, jname); goto done;
+            lp_fail(why, why_size, "%s %s: not a complete JSON object", khex, jname); goto invalid;
         }
     }
     {   // 命中判据：dm_ctl == 键 hex、stage 相符、_b.spv 是合法 SPIR-V
         char ctl[20] = "", st[8] = "";
         if (jf_str(top, "dm_ctl", ctl, sizeof ctl) || strcmp(ctl, khex))
-            { lp_fail(why, why_size, "%s %s dm_ctl mismatch", khex, jname); goto done; }
+            { lp_fail(why, why_size, "%s %s dm_ctl mismatch", khex, jname); goto invalid; }
         if (jf_str(top, "stage", st, sizeof st) || strcmp(st, lib_stage))
-            { lp_fail(why, why_size, "%s %s stage is '%s' not '%s'", khex, jname, st, lib_stage); goto done; }
+            { lp_fail(why, why_size, "%s %s stage is '%s' not '%s'", khex, jname, st, lib_stage); goto invalid; }
         uint32_t gt = 0;
         if (gs && (jf_u32(top, "gs_input_topology", &gt) || gt != (uint32_t)gs_topology))
             { lp_fail(why, why_size, "%s %s gs_input_topology is not %d", khex, jname, gs_topology); goto done; }
         if (sn < 20 || (sn & 3) || *(const uint32_t *)spv != 0x07230203u)
-            { lp_fail_reflect(why, why_size, "%s %s is not a SPIR-V module", khex, sname); goto done; }
-        if (!compute && nvn == 0 && gfx && gfx->zremap) {
-            struct s2a_jv caps;
-            uint32_t reduced;
-            if (!gfx->profile_json ||
-                s2a_jv_obj_find((struct s2a_jv){gfx->profile_json, gfx->profile_bytes}, "capabilities", &caps) ||
-                jf_bool(caps, "reduceShaderPrecision", &reduced)) {
-                lp_fail(why, why_size, "%s %s: vsdepth_precision_profile", khex, sname);
-                goto done;
-            }
-            uint32_t *patched;
-            size_t patched_bytes;
-            const char *reason = s2a_spirv_vs_depth((const uint32_t *)spv, sn, reduced, &patched, &patched_bytes);
+            { lp_fail_reflect(why, why_size, "%s %s is not a SPIR-V module", khex, sname); goto invalid; }
+        if (mesh) {
+            int oom = 0;
+            const char *reason = lp_mesh_parse(mesh, top, lib_stage, &oom);
             if (reason) {
-                lp_fail(why, why_size, "%s %s: %s", khex, sname, reason);
-                goto done;
+                lp_fail(why, why_size, "%s %s: %s", khex, jname, reason);
+                if (oom) goto done;
+                goto invalid;
             }
-            free(spv);
-            spv = (uint8_t *)patched;
-            sn = patched_bytes;
-            atomic_fetch_add_explicit(&g_vs_depth_patches, 1, memory_order_relaxed);
+        }
+        if (!compute && nvn == 0 && gfx && gfx->zremap) {
+            const char *reason = lp_vs_remap(gfx, &spv, &sn);
+            if (reason) { lp_fail(why, why_size, "%s %s: %s", khex, sname, reason); goto done; }
         }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
@@ -1355,7 +1510,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
-            if (window != 0) { out = window; goto done; }
+            if (window != 0) { out = window; goto invalid; }
         }
         // 先守住原有窗口证明。整池的相对读取不能替其它存储绑定证明它们的对齐和范围。
         if (!refl && lp_spv_has_capability(spv, sn, SpvCapabilityPhysicalStorageBufferAddresses) == 1) {
@@ -1380,7 +1535,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             }
         }
         if (!refl) {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
-            if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto done; }
+            if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto invalid; }
             if (s2a_libpack_interlock_dropped() != il0 && !atomic_exchange(&lp->ilk_said, 1))   // 每局首次一行具名红，之后只计数
                 LP_RED("libpack_interlock_dropped: program %s %s uses a fragment interlock critical section; the device has no "
                        "VK_EXT_fragment_shader_interlock, drawing without it (fragment ordering not guaranteed); counted per module, first one this session",
@@ -1421,30 +1576,16 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         {   // 尺寸表 ABI：2 = 读支撑缓冲 2608 起的尺寸表，要 3776 字节（见 LP_SUPPORT_ABI2_BYTES）；没有这一项 = 不读表
             uint32_t abi = 0;
             if (!jf_u32(top, "resolution_scale_abi", &abi) && abi == 2) { if (*support_bytes < LP_SUPPORT_ABI2_BYTES) *support_bytes = LP_SUPPORT_ABI2_BYTES; }
-            else if (abi && abi != 2) { lp_fail(why, why_size, "%s resolution_scale_abi %u unknown", khex, abi); goto done; }
-        }
-        {   // 计算共享内存闸：本库 _b.spv 里 Workgroup 声明原样保留——装不装得下一律按本设备 maxComputeSharedMemorySize 真值判，
-            //   装不下的结果建不出计算管线（vkCreateComputePipelines 必败），出库前如实拒、退回现编
-            //   （现编路径 DirectSharedSpill.Rewrite 会把溢出数组改写进宿主绑定的设备缓冲）。每个计算着色器都核：安卓原生绑定约定（12-02）
-            //   的 _b.json 不再带 Metal 侧 32K 阈值的 spill 标记，原先只在带它时才核
-            if (compute && !refl) {
-                uint64_t wg = 0;
-                const char *werr = s2a_spv_workgroup_bytes(spv, sn, &wg);
-                if (werr) { lp_fail_reflect(why, why_size, "%s %s: %s", khex, sname, werr); goto done; }
-                if (wg > shared_limit) {
-                    lp_fail_code(S2A_LIBPACK_WHY_SHARED_LIMIT, why, why_size, "%s %s compute shared memory %llu exceeds device limit %u",
-                                 khex, sname, (unsigned long long)wg, shared_limit);
-                    goto done;
-                }
-            }
+            else if (abi && abi != 2) { lp_fail(why, why_size, "%s resolution_scale_abi %u unknown", khex, abi); goto invalid; }
         }
         // tex_scales（缩放访问的贴图）不再拒收：ABI 2 下换算在着色器里经支撑缓冲的尺寸表做，表项全 0 走倍率 1 的旧路径，与现编同口径
-        const char *v1_stage = lp_v1_stage_name(st);
+        if (compute && !mesh && !refl && lp_check_shared(spv, sn, shared_limit, khex, sname, why, why_size)) goto done;
+        const char *v1_stage = compute ? "cs" : lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
         struct lp_tex_pool pools[LP_POOLS] = {0};
         if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, pool_binding, gfx, pools,
-                             bind_sep, emitted, why, why_size)) goto done;
+                             bind_sep, emitted, why, why_size)) goto invalid;
         int any_pool = 0;
         for (int k = 0; k < LP_POOLS; k++) any_pool |= pools[k].count != 0;
         if (any_pool) {
@@ -1456,7 +1597,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
-            goto done;
+            goto invalid;
         }
         if (!emitted->uses_v2) {
             // v1 沿用按反射核对和补写。若另一段选了 v2，整份合成时会重新核对实际发出记录。
@@ -1479,8 +1620,14 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
                 }
                 if (declared->unused[i] && !skipped) continue;   // 入口静态不用、反射也没列：不进布局（见 lp_spv_read_bindings）
                 lp_fail_reflect(why, why_size, "%s %s binding %u has no %s%s binding", khex, sname, binding, skipped ? "mappable " : "", jname);
-                goto done;
+                goto invalid;
             }
+        }
+        // 只让客体原始描述符参与上面的反射核对。包装后再核留在 Workgroup 的真实字节数。
+        if (mesh) {
+            const char *reason = lp_mesh_wrap(mesh->meta, &spv, &sn);
+            if (reason) { lp_fail_reflect(why, why_size, "%s %s: %s", khex, sname, reason); goto done; }
+            if (lp_check_shared(spv, sn, shared_limit, khex, sname, why, why_size)) goto invalid;
         }
         jw_fmt(stages, "%s{\"stage\":\"%s\",\"spirv\":\"", *stage_mask ? "," : "", v1_stage);
         jw_b64(stages, spv, sn);
@@ -1495,6 +1642,10 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         *uses_v2 |= emitted->uses_v2;
         out = 0;
     }
+    goto done;
+invalid:
+    // 只有已取到的记录本身可证不合时才缓存。读片、分配或改写失败默认允许重试。
+    contract->invalid_record = !stages->oom && !binds->oom;
 done:
     free(jb); free(spv);
     return out;
@@ -1608,7 +1759,7 @@ done:
     return out;
 }
 
-int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6][8], uint32_t stages,
+static int lp_graphics(const struct s2a_libpack *lp_c, const struct nvk_mesh_meta *pull, const uint8_t keys[6][8], uint32_t stages,
                            const struct s2a_libpack_gfx *gfx,
                            uint32_t direct_abi, const char *profile_hash, const char *translator_closure,
                            uint8_t **json, size_t *json_len, char *why, size_t why_size) {
@@ -1617,7 +1768,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     if (!lp || !lp->p.idx || !keys || !json || !json_len || !stages) return S2A_LIBPACK_INVALID;
     if (gfx && gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 0;
     *json = NULL; *json_len = 0;
-    const int count = !gfx || !gfx->speculative;
+    const int count = !pull && (!gfx || !gfx->speculative);
     // 图形接受口径同现编（DirectProgram.Parse）：vs+fs，或 vs+gs+fs（几何走原生几何阶段），或只有 vs（只写深度的绘制：
     //   深度预通道、阴影图；解析侧 allow_vs_only、后端 C76 管线都已支持，不造 fs）；别的形状（只有 fs / 带 tcs|tes / cs 走
     //   compute 线）本函数产不出可采纳结果，按 miss 如实回。
@@ -1655,8 +1806,28 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     for (unsigned nvn = 0, idx = 0; nvn < sizeof contracts / sizeof contracts[0] && idx < LP_NVN_STAGES; nvn++) {
         if (!(stages & (1u << nvn))) continue;
         char sw[192] = "";
+        if (pull && nvn == 0) {
+            uint32_t *words;
+            size_t nw;
+            const char *reason = s2a_spirv_mesh_pull(pull, 0, S2A_MESH_XO_BINDING, &words, &nw);
+            uint8_t *vs = (uint8_t *)words;
+            size_t size = nw * 4;
+            if (!reason && gfx && gfx->zremap) reason = lp_vs_remap(gfx, &vs, &size);
+            if (reason) {
+                free(vs);
+                worst = lp_fail_reflect(why, why_size, "pull_vs: %s", reason);
+                goto out;
+            }
+            jw_str(&st, "{\"stage\":\"vs\",\"spirv\":\"");
+            jw_b64(&st, vs, size);
+            jw_str(&st, "\"}");
+            free(vs);
+            got |= 1;
+            idx++;
+            continue;
+        }
         int rc = lp_stage_emit(lp, keys[idx], nvn, 0, gs_topology, 0, gfx, &st, &bd, &sep, &got, &support, &uses_v2,
-                               &contracts[nvn], sw, sizeof sw);
+                               &contracts[nvn], NULL, sw, sizeof sw);
         idx++;
         if (rc == 0) continue;
         // 半程序不命中：任一所需阶段拿不到，整个程序按该段的 miss/reject 计
@@ -1666,8 +1837,9 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     }
     if (uses_v2) {
         for (unsigned nvn = 0; nvn < sizeof contracts / sizeof contracts[0]; nvn++) {
-            if (!(got & (1u << nvn))) continue;
+            if (!(got & (1u << nvn)) || (pull && nvn == 0)) continue;   // 生成的 VS 只有宿主 dm_xo，没有客体合同
             if (lp_finish_v2_bindings(&contracts[nvn], &bd, &sep, 0, why, why_size)) {
+                contracts[nvn].invalid_record = !bd.oom;
                 worst = S2A_LIBPACK_REJECT;
                 goto out;
             }
@@ -1694,6 +1866,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     }
 out:
     free(st.b); free(bd.b);
+    if (pull && worst == S2A_LIBPACK_REJECT && !contracts[1].invalid_record) return S2A_LIBPACK_RETRY;
     if (count) {
         if (worst == S2A_LIBPACK_HIT) atomic_fetch_add(&g_hits, 1);
         else if (worst == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
@@ -1712,7 +1885,7 @@ out:
 //   supportLayout.requiredSize：SUPPORT_DEFAULT_BYTES（2608）——dmsh_xlate 编进的是同一份 compat
 //     Ryujinx.Graphics.Shader，SupportBuffer.RequiredSize 就是它；图形库路径不写 supportLayout，解析器也按这个数。
 //   绑定号 = arg_id×6 + 5。计数口径同 program_v1（hit / miss / reject 三个计数器共用）。
-int s2a_libpack_compute_v1(const struct s2a_libpack *lp_c, const uint8_t key[8],
+static int lp_compute(const struct s2a_libpack *lp_c, struct lp_mesh_stage *mesh, const uint8_t key[8],
                            uint32_t direct_abi, const char *profile_hash, const char *translator_closure,
                            uint32_t shared_limit, const struct s2a_libpack_gfx *gfx,
                            uint8_t **json, size_t *json_len, char *why, size_t why_size, int *reason) {
@@ -1725,9 +1898,12 @@ int s2a_libpack_compute_v1(const struct s2a_libpack *lp_c, const uint8_t key[8],
     int sep = 0, uses_v2 = 0; uint32_t got = 0;
     uint32_t csupport = 0;
     struct lp_stage_contract contract = {0};
-    int rc = lp_stage_emit(lp, key, 5, 1, -1, shared_limit, gfx, &st, &bd, &sep, &got, &csupport, &uses_v2, &contract, why, why_size);
+    int rc = lp_stage_emit(lp, key, 5, 1, -1, shared_limit, gfx, &st, &bd, &sep, &got, &csupport, &uses_v2, &contract, mesh, why, why_size);
     if (rc == 0 && got != (1u << 5)) rc = S2A_LIBPACK_MISS;
-    if (rc == 0 && uses_v2) rc = lp_finish_v2_bindings(&contract, &bd, &sep, 1, why, why_size);
+    if (rc == 0 && uses_v2) {
+        rc = lp_finish_v2_bindings(&contract, &bd, &sep, 1, why, why_size);
+        if (rc) contract.invalid_record = !bd.oom;
+    }
     if (rc == 0) {
         struct jw j = {0};
         int version = uses_v2 ? 2 : 1;
@@ -1743,9 +1919,68 @@ int s2a_libpack_compute_v1(const struct s2a_libpack *lp_c, const uint8_t key[8],
     } else if (rc > 0) rc = S2A_LIBPACK_MISS;
     else rc = S2A_LIBPACK_REJECT;
     free(st.b); free(bd.b);
+    if (mesh) return rc == S2A_LIBPACK_REJECT && !contract.invalid_record ? S2A_LIBPACK_RETRY : rc;
     if (rc == S2A_LIBPACK_HIT) atomic_fetch_add(&g_hits, 1);
     else if (rc == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
     else atomic_fetch_add(&g_rejects, 1);
     if (reason && rc == S2A_LIBPACK_REJECT) *reason = g_lp_why ? g_lp_why : S2A_LIBPACK_WHY_OTHER;
+    return rc;
+}
+
+int s2a_libpack_program_v1(const struct s2a_libpack *lp, const uint8_t keys[6][8], uint32_t stages,
+                           const struct s2a_libpack_gfx *gfx,
+                           uint32_t abi, const char *profile, const char *closure,
+                           uint8_t **json, size_t *len, char *why, size_t n) {
+    return lp_graphics(lp, NULL, keys, stages, gfx, abi, profile, closure, json, len, why, n);
+}
+
+int s2a_libpack_compute_v1(const struct s2a_libpack *lp, const uint8_t key[8],
+                           uint32_t abi, const char *profile, const char *closure,
+                           uint32_t shared_limit, const struct s2a_libpack_gfx *gfx,
+                           uint8_t **json, size_t *len, char *why, size_t n, int *reason) {
+    return lp_compute(lp, NULL, key, abi, profile, closure, shared_limit, gfx, json, len, why, n, reason);
+}
+
+void s2a_libpack_mesh_free(struct s2a_libpack_mesh *out) {
+    if (!out) return;
+    free(out->task.json);
+    free(out->mesh.json);
+    free(out->graphics.json);
+    memset(out, 0, sizeof *out);
+}
+
+int s2a_libpack_mesh_v1(const struct s2a_libpack *lp, const struct s2a_mesh_source *ts,
+                        const struct s2a_mesh_source *ms, const uint8_t fs[8], const struct s2a_libpack_gfx *gfx,
+                        uint32_t abi, const char *profile, const char *closure,
+                        uint32_t shared_limit, struct s2a_libpack_mesh *out, char *why, size_t n) {
+    if (!out) return S2A_LIBPACK_INVALID;
+    memset(out, 0, sizeof *out);
+    if (!lp || !ms || !ms->key || !fs || (ts && !ts->key) || (gfx && gfx->reflect_only)) return S2A_LIBPACK_INVALID;
+    out->ms.kind = NVK_MESH_MS;
+    struct lp_mesh_stage stage = {out, ms, &out->ms};
+    int rc = lp_compute(lp, &stage, ms->key, abi, profile, closure, shared_limit, gfx,
+                        &out->mesh.json, &out->mesh.len, why, n, NULL);
+    if (!rc && out->ms.has_task) {
+        if (!ts) rc = lp_fail(why, n, "mesh_task_missing");
+        else {
+            out->ts.kind = NVK_MESH_TS;
+            stage = (struct lp_mesh_stage){out, ts, &out->ts};
+            rc = lp_compute(lp, &stage, ts->key, abi, profile, closure, shared_limit, gfx,
+                            &out->task.json, &out->task.len, why, n, NULL);
+            if (!rc && out->ms.payload_bytes != out->ts.payload_bytes) rc = lp_fail(why, n, "mesh_payload_mismatch");
+        }
+    }
+    if (!rc) {
+        uint8_t keys[6][8] = {0};
+        memcpy(keys[1], fs, 8);
+        rc = lp_graphics(lp, &out->ms, keys, 3, gfx, abi, profile, closure,
+                         &out->graphics.json, &out->graphics.len, why, n);
+    }
+    if (rc) s2a_libpack_mesh_free(out);
+    if (!gfx || !gfx->speculative) {
+        if (!rc) atomic_fetch_add(&g_hits, 1);
+        else if (rc == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
+        else atomic_fetch_add(&g_rejects, 1);
+    }
     return rc;
 }

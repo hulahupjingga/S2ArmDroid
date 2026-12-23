@@ -240,7 +240,9 @@ static void dp_helper(struct dp_spv *s) {
 }
 
 static bool dp_candidate(const nvn_gpu_layout_ent *e) {
-    return e->cls == NVN_GPU_RES_SSBO && e->src_kind != NVN_RB_SPILL && (e->access & NVN_GPU_ACC_W);
+    // 溢出和任务/网格交换缓冲由宿主自持，没有客体页可标记或写回。
+    return e->cls == NVN_GPU_RES_SSBO && e->src_kind != NVN_RB_SPILL &&
+           e->src_kind != NVN_RB_MESH_XO && (e->access & NVN_GPU_ACC_W);
 }
 
 static uint32_t *dp_rewrite(const uint32_t *code, size_t words, const nvn_gpu_layout_ent *ents,

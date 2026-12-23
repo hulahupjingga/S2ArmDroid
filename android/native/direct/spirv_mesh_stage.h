@@ -11,7 +11,7 @@ enum { NVK_MESH_EMU_LOOP_GUARD = 4096 };
 struct mx_info {
     const uint32_t *def, *term;
     uint32_t fn, head, merge, tail;
-    unsigned named_stage : 1, warp : 1, precise : 1, iface : 1, has_phi : 1, has_loop : 1, has_set : 1,
+    unsigned global_id : 1, named_stage : 1, warp : 1, precise : 1, iface : 1, has_loop : 1, has_set : 1,
         has_binding : 1, same_set : 1, same_binding : 1;
 };
 
@@ -112,7 +112,9 @@ static inline int mx_decorate(struct mx_stage* s, const uint32_t* p, uint32_t se
     switch (p[2]) {
     case SpvDecorationBuiltIn:
         if (mx_wc(p) != 4) return 0;
-        if (p[3] == SpvBuiltInWorkgroupId) {
+        if (p[3] == SpvBuiltInGlobalInvocationId) {
+            id->global_id = 1;
+        } else if (p[3] == SpvBuiltInWorkgroupId) {
             if (s->wg) return 0;
             s->wg = p[1];
         } else if (p[3] == SpvBuiltInLocalInvocationIndex) {
@@ -196,6 +198,8 @@ static inline const char* mx_inventory(struct mx_stage* s, const uint32_t* w, si
             break;
         case SpvOpMemberDecorate:
             if (wc < 4 || !mx_ref(s, p[1]) || s->types) return "mesh_member";
+            if (s->m->has_task && wc == 5 && p[3] == SpvDecorationBuiltIn && p[4] == SpvBuiltInGlobalInvocationId)
+                return "mesh_global_invocation_id";
             break;
         case SpvOpTypeVoid:
             if (wc != 2) return "mesh_void";
@@ -252,7 +256,6 @@ static inline const char* mx_inventory(struct mx_stage* s, const uint32_t* w, si
             break;
         case SpvOpPhi:
             if (!label || wc < 5 || !(wc & 1)) return "mesh_phi";
-            s->ids[label].has_phi = 1;
             break;
         case SpvOpBranch:
         case SpvOpBranchConditional:
@@ -338,10 +341,8 @@ static inline const char* mx_identify(struct mx_stage* s) {
             if (!t || !mx_def(s, i, SpvOpLabel) || !mx_def(s, id->merge, SpvOpLabel) ||
                 id->fn != s->ids[id->head].fn || id->fn != s->ids[id->merge].fn)
                 return "mesh_loop_target";
-            if (mx_op(t) == SpvOpBranch) {
-                if (t[1] != id->head || s->ids[id->merge].has_phi) return "mesh_loop_phi";
-            } else if (mx_op(t) != SpvOpBranchConditional ||
-                       !((t[2] == id->head && t[3] == id->merge) || (t[3] == id->head && t[2] == id->merge)))
+            if (mx_op(t) != SpvOpBranchConditional ||
+                !((t[2] == id->head && t[3] == id->merge) || (t[3] == id->head && t[2] == id->merge)))
                 return "mesh_back_edge";
             id->tail = mx_id(&s->b);  // the guard splits the continue block
         }
@@ -405,6 +406,7 @@ static inline const char* mx_check_uses(struct mx_stage* s, const uint32_t* end)
             if (!mx_ref(s, id) || !s->ids[id].def) return "mesh_operand_id";
             const uint32_t* a = s->ids[id].def;
             if (mx_label_operand(op, j) && (mx_op(a) != SpvOpLabel || s->ids[id].fn != fn)) return "mesh_label";
+            if (s->m->has_task && s->ids[id].global_id) return "mesh_global_invocation_id";
             if (id == s->stage || (s->m->has_task && id == s->wg)) {
                 int stage = id == s->stage;
                 if (!stage && op == SpvOpLoad && j == 3 && p[1] == s->vec) continue;
@@ -514,17 +516,15 @@ static inline void mx_guard(struct mx_builder* b, const struct mx_info* block, u
     uint32_t n = mx_plus(b, mx_load(b, counter), 1);
     MX_BODY(b, Store, counter, n);
     uint32_t ok = MX_CMP(b, ULessThan, n, mx_const(b, NVK_MESH_EMU_LOOP_GUARD));
-    uint32_t again = ok, trip = mx_id(b);
+    uint32_t trip = mx_id(b);
     MX_BODY(b, LogicalNot, b->boolean, trip, ok);
-    if (mx_op(t) == SpvOpBranchConditional) {
-        uint32_t cond = t[1];
-        if (t[3] == block->head) {
-            cond = mx_id(b);
-            MX_BODY(b, LogicalNot, b->boolean, cond, t[1]);
-        }
-        again = MX_CMP(b, LogicalAnd, cond, ok);
-        trip = MX_CMP(b, LogicalAnd, cond, trip);
+    uint32_t cond = t[1];
+    if (t[3] == block->head) {
+        cond = mx_id(b);
+        MX_BODY(b, LogicalNot, b->boolean, cond, t[1]);
     }
+    uint32_t again = MX_CMP(b, LogicalAnd, cond, ok);
+    trip = MX_CMP(b, LogicalAnd, cond, trip);
     // Avoid an atomic on healthy iterations. Both original successors now see tail
     // as their predecessor, including any loop-carried OpPhi.
     uint32_t flag = mx_id(b);

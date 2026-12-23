@@ -16673,6 +16673,15 @@ static void t_perf_gate(void) {
 }
 static void t_perf_draw_flags(void) {
     int rp_test_draw_flag(int drv_memo);
+    int rp_test_fast_items_ok(const struct rp_prog *pg);
+    static struct rp_prog pg;
+    pg.nent[0] = 1;
+    pg.ent[0][0].src_kind = NVN_RB_PMARK;
+    CHECK(rp_test_fast_items_ok(&pg));
+    pg.ent[0][0].src_kind = NVN_RB_SPILL;
+    CHECK(!rp_test_fast_items_ok(&pg));
+    pg.ent[0][0].src_kind = NVN_RB_MESH_XO;
+    CHECK(!rp_test_fast_items_ok(&pg));   // dm_xo 的头每笔重写
     g_perf_bind_flag = 1; g_perf_drv_flag = 0;
     for (int i = 0; i < 256; i++) { rp_test_draw_flag(0); rp_test_draw_flag(1); }
     CHECK(rp_test_draw_flag(0) == 1 && rp_test_draw_flag(1) == 0);

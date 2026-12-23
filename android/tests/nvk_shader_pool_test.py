@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / 'android/core-link'))
 import link_symbols
 
 def main():
-    out = ROOT / 'build/nvk-shader-pool-test'
+    sanitizer = sys.argv.pop(1) if sys.argv[1:2] in (['--tsan'], ['--asan']) else ''
+    out = ROOT / ('build/nvk-shader-pool-test' + sanitizer)
     out.mkdir(parents=True, exist_ok=True)
     # host_link's transient objects must also remain in this worktree.
     tempfile.tempdir = str(out)
@@ -53,9 +54,9 @@ def main():
         # 新版 glibc 里 realpath 不算在 _POSIX_C_SOURCE 200809 的可见集里）。宏只加在测试侧、只加给非 macOS：
         # 这两个文件还要给 NDK 和苹果宿主编，在源文件里定义会改变 macOS 上的可见声明。
         base.append('-D_GNU_SOURCE')
-    if sys.argv[1:2] == ['--tsan']:
-        sys.argv.pop(1)
-        base += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-g']
+    if sanitizer:
+        kind = 'thread' if sanitizer == '--tsan' else 'address,undefined'
+        base += ['-fsanitize=' + kind, '-fno-omit-frame-pointer', '-g']
     base += ['-I'+str(p) for p in inc]
     original = native/'gfx_plat/nvk_shader.c'
 
@@ -573,7 +574,7 @@ void main() {{
         return rc
 
     live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--peek-live',
-                  '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-ubo-peek')
+                  '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-ubo-peek', '--mesh')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
         sys.stdout.write(result.stdout)
@@ -1259,7 +1260,7 @@ void main() {{
             ('gs-cap-ignored', 'if ((stages & 4u) && !(caps.caps & NVN_GPU_CAP_GEOMETRY))',
              'if (0 && (stages & 4u) && !(caps.caps & NVN_GPU_CAP_GEOMETRY))', 1, 'disabled GS fails before compiler'),
             ('withdraw-guard', 'if (!shader_texture_pool_ready()) return -1;',
-             'if (0 && !shader_texture_pool_ready()) return -1;', 2, 'expected accounting=texture_pool_over_limit'),
+             'if (0 && !shader_texture_pool_ready()) return -1;', 3, 'expected accounting=texture_pool_over_limit'),
             ('wrong-gfx-length', 'in.texture_array_length = s->tex_pool_n;',
              'in.texture_array_length = 1;', 1, 'gfx n=7 request retains exact capacity'),
             ('wrong-cs-length', 'st_->tex_pool_n = (uint32_t)S->tex_pool_n;',
@@ -1307,8 +1308,9 @@ void main() {{
             # 图形 / 计算共用的快表（#1146）：桶数退回 512，「同一旧桶里的 5 个键共存」必须变红；收尾不释放表，「会话收尾释放」必须变红；
             # 存项时不分配（表永远建不起来），所有访问都落空，同一条必须变红。
             ('last-table-512', 'enum { LAST_BITS = 12,', 'enum { LAST_BITS = 9,', 1, 'coexist in the fast table'),
+            # 只在该生命周期用例撤销释放。全套跑时旧指针会在更早的其他用例引发 ASan UAF，掩盖目标断言。
             ('last-table-kept', 'last_tab_free(g_last_tab); g_last_tab = NULL;',
-             '(void)g_last_tab;', 1, 'released at session retirement'),
+             '(void)g_last_tab;', 1, 'released at session retirement', ('--last-table',)),
             ('last-table-never-built', 'if (posix_memalign(&p, 64, sizeof *t)) return 0;',
              'if (1 || posix_memalign(&p, 64, sizeof *t)) return 0;', 1, 'coexist in the fast table'),
             # 结果合并（#1355）前台路径：每一道判据撤一次，对应的用例必须变红
@@ -1488,7 +1490,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --ubo-len-mutants | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--asan | --tsan] [--mesh | --withdraw | --ubo-len-mutants | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

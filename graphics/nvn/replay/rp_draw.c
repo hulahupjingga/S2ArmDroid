@@ -2167,6 +2167,7 @@ static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int p
         case NVN_RB_FBC: return 0;   // 高级混合的目标快照：视图跟着这笔的颜色附件，后端每笔按需重拍快照
         case NVN_RB_TEXP: case NVN_RB_SAMPP: return 0;   // 池快照不在 b[] 里，每笔在普通绑定之后重发 pool_bind
         case NVN_RB_SPILL: return 0;   // 每次派发一片新的溢出缓冲
+        case NVN_RB_MESH_XO: return 0; // dm_xo 交换缓冲头随本笔网格绘制重建
         case NVN_RB_PMARK: break;      // 整池已读标记：整局同一块（rp_pool_mark_buf）
         case NVN_RB_TEX: case NVN_RB_TEXU: {
             // 这一笔刚解析出来的视图 / 采样器必须与上一组里的逐项相同：视图被轮转重建过就交给完整构造重发。
@@ -2194,6 +2195,12 @@ static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int p
     }
     return 1;
 }
+
+#ifdef S2A_TEST_REPLAY_PERF
+int rp_test_fast_items_ok(const struct rp_prog *pg) {
+    return fast_items_ok(NULL, pg, 0, 0, NULL, NULL);
+}
+#endif
 
 // 这一阶段的布局里有没有 NVN_RB_DRV0：只有它让 base_instance 进这个阶段的内容
 //（对照 iOS nvn_mtl.m:16567 的 sh->rf.drv_read[0] 判据；不读驱动段的阶段，首实例变不变都与它无关）。

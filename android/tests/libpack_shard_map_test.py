@@ -14,7 +14,7 @@ native = root / 'android/native'
 exe = out / 'test'
 subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-D_GNU_SOURCE', '-O2', '-pthread',
                 '-Wall', '-Wextra', '-Werror', '-I' + str(native), '-I' + str(root / 'runtime/include'),
-                str(root / 'android/tests/libpack_shard_map_test.c'), str(native / 'direct/jv.c'),
+                str(root / 'android/tests/libpack_shard_map_test.c'), str(native / 'direct/jv.c'), str(native / 'direct/json.c'),
                 '-o', str(exe)], check=True)
 header = (root / 'graphics/nvn/gfx/nvn/dmsh_chain.h').read_text()
 chain = re.search(r'^#define DMSH_CHAIN "(\w+)"', header, re.MULTILINE)[1].encode()

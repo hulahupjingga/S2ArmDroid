@@ -65,13 +65,13 @@ struct nvk_mesh_meta {
     enum nvk_mesh_kind kind;
     uint32_t threads, payload_bytes, has_task, max_v, max_p;
     uint32_t stage_memory[4], stage_memory_size, own_shared;  // bytes, DshVk mesh reflection
-    uint32_t slice_words;                                     // 0 = round stage_memory_size up to 16 bytes
+    uint32_t slice_words;                                     // 0 = include a clamp word, then align to 16 bytes
     const struct nvk_mesh_component *vertex, *primitive;
     uint32_t nv, np;  // component counts, only pull and host layout need the lists
 };
 
 static inline uint32_t nvk_mesh_words(const struct nvk_mesh_meta* m) {
-    return m->slice_words ? m->slice_words : ((m->stage_memory_size + 15) / 16) * 4;
+    return m->slice_words ? m->slice_words : ((m->stage_memory_size + 4 + 15) / 16) * 4;
 }
 
 // MeshStage.Memory: TS Relay omits the input payload. The TS end marker is a byte
@@ -80,7 +80,7 @@ static inline int nvk_mesh_valid(const struct nvk_mesh_meta* m) {
     if (!m || m->own_shared || !m->threads || m->threads > 1024 || m->payload_bytes > 65535 ||
         m->has_task > 1 || m->stage_memory_size > (1u << 27) || (m->stage_memory_size & 3) ||
         m->stage_memory[0] || m->stage_memory[1] != 16 || m->slice_words > (1u << 25) ||
-        nvk_mesh_words(m) < m->stage_memory_size / 4)
+        nvk_mesh_words(m) <= m->stage_memory_size / 4)
         return 0;
     uint32_t out = 16 + ((m->payload_bytes + 15) & ~15u), prim = m->stage_memory[3];
     if (m->kind == NVK_MESH_TS) {

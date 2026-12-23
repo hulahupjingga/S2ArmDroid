@@ -104,7 +104,7 @@ mutants = (
     # 说不准时集合清零；只读
     ('slots-not-cleared-on-failure', '    if (slots) *slots = 0;\n    if (!lp || !lp->p.idx || !key || !slots) return 1;', '    if (!lp || !lp->p.idx || !key || !slots) return 1;',
      PREFIX + 'sbuf 槽号 16（越界）→ 说不准'),
-    ('counts-a-miss', 'done:\n    free(jb);\n    return out;\n}\n\nint s2a_libpack_program_v1', 'done:\n    free(jb);\n    atomic_fetch_add(&g_misses, 1);\n    return out;\n}\n\nint s2a_libpack_program_v1',
+    ('counts-a-miss', 'done:\n    free(jb);\n    return out;\n}', 'done:\n    free(jb);\n    atomic_fetch_add(&g_misses, 1);\n    return out;\n}',
      PREFIX + '只读，不动命中 / 没有 / 拒收计数'),
 )
 for name, old, new, expected in mutants:

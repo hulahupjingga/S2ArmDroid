@@ -78,7 +78,7 @@ def pull_values(s, expanded):
     xo = re.search(r'OpDecorate (%\d+) NonWritable', s)[1]
     assert f'OpDecorate {xo} Binding 3' in s and f'OpDecorate {xo} DescriptorSet 2' in s
     index = 2 * 105 + 103 if expanded else 2 * 33 + 32
-    base = 128 + 2 * (556 if expanded else 396)
+    base = 128 + 2 * (560 if expanded else 400)
     vb = base + (16 if expanded else 4) + 192
     pb = base + 16 + 384 + 64 + 2
     memory = {23: 128, **{vb + i * 32: 101 + i for i in range(6)}}
@@ -119,16 +119,22 @@ def pull_values(s, expanded):
 
 
 def test(tmp):
+    # Compile the actual backend gate and its log path, including both the repair and the audit.
+    backend = (DIRECT.parent / 'nvn/backend_vulkan.c').read_text()
+    flag = backend.index('nvn_plat_flag("nvk_cs_exit_barrier", 1)')
+    begin = backend.rindex('        if (', 0, flag)
+    end = backend.index('\n        }', flag) + len('\n        }')
+    (tmp / 'mesh_backend_exit.inc').write_text(backend[begin:end] + '\n')
     exe = tmp / 'mesh'
     src = ROOT / 'android/tests/spirv_mesh_stage_test.c'
     subprocess.run([*shlex.split(os.getenv('CC', 'cc')), '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    *shlex.split(os.getenv('MESH_TEST_CFLAGS', '')), '-I', DIRECT, src, '-o', exe], check=True)
+                    *shlex.split(os.getenv('MESH_TEST_CFLAGS', '')), '-I', DIRECT, '-I', tmp, src, '-o', exe], check=True)
 
     def run(mode, path):
         dest = tmp / (path.stem + '-' + mode + '.spv')
         inspect(path)
         subprocess.run([exe, mode, path, dest], check=True, cwd=tmp)
-        if mode != 'reject':
+        if not mode.startswith('reject'):
             return inspect(dest)
 
     stages = [
@@ -143,6 +149,7 @@ def test(tmp):
         uvec3 id = gl_WorkGroupID;
         shared_memory[5] = id.x + id.y + id.z;
         """)),
+        ('ms', raw(tmp, 'taskless-global', 396, body='shared_memory[i] = gl_GlobalInvocationID.x;')),
         ('ms', raw(tmp, 'helper', 396, helpers="""
         uint SharedLoad8(uint i) { return shared_memory[i >> 2] & 255u; }
         void SharedStore8(uint i, uint x) {
@@ -195,7 +202,9 @@ def test(tmp):
         if name == 'plain':
             fp = re.findall(r'(%\d+) = OpF(?:Add|Sub|Mul) ', s)
             assert len(fp) == 3 and all(s.count(f'OpDecorate {i} NoContraction') == 1 for i in fp)
-            assert re.search(r'OpConstant %\d+ 395\b', s)
+            # Last index byte is in word 395. All invalid writes land in padding.
+            pad = re.search(r'(%\d+) = OpConstant %\d+ 399\b', s)[1]
+            assert re.search(r'OpSelect %\d+ %\d+ %\d+ ' + pad + r'\b', s)
         if name == 'no-names':
             assert len(re.findall(r'OpVariable %\d+ Workgroup', s)) == 1
         elif name == 'warp':
@@ -213,6 +222,10 @@ def test(tmp):
         if name == 'helper':
             assert 'OpAtomicCompareExchange' in s
             assert s.count('OpFunctionCall') == 2
+    early = run('exit', raw(tmp, 'early', 396, body='if (i == 0) return; barrier(); shared_memory[i] = i;'))
+    assert early.count('OpReturn\n') == 2 and early.count('OpControlBarrier') >= 3
+    run('reject', raw(tmp, 'unconditional', 396, body='while (i < 16) { shared_memory[i++] = i; }'))
+    run('reject-task', raw(tmp, 'global', 536, body='shared_memory[i] = gl_GlobalInvocationID.x;'))
     run('reject', raw(tmp, 'ambiguous', 396, 'shared uint other[396];', 'other[i] = i;'))
     run('reject', raw(tmp, 'mismatch', 395))
     run('reject', raw(tmp, 'busy', 396, 'layout(set=2,binding=3) buffer Block {uint x;};', 'x = i;'))
@@ -235,7 +248,7 @@ def test(tmp):
         assert 'OpExecutionMode' in s and 'LocalSize 64 1 1' in s
         assert not re.search('GroupNonUniform|Subgroup|OpAtomic|MeshShading', s)
         assert 'OpCapability Shader' in s
-    print('Vulkan 1.1 mesh: 10 wrapped stages, 2 pulls + 4 depth/link variants, 2 helpers passed')
+    print('Vulkan 1.1 mesh: 12 wrapped stages (including EXIT repair/skip), 2 pulls + 4 depth/link variants, 2 helpers passed')
 
 
 if __name__ == '__main__':
