@@ -1425,34 +1425,209 @@ static int g_plc_aux = 1;   // nvk_plc_aux（缺省 1）：后端辅助计算管
 // 这把锁保护的是我们自己的状态：g_plc 的销毁不能和取数据撞上、g_plc_size_saved 的读写要成对。
 static pthread_mutex_t g_plc_mu = PTHREAD_MUTEX_INITIALIZER;
 // 驱动 VkPipelineCache 的宿主访问锁（g_plc_rw）：
-//   建缓存时 flags=0 只约定「修改缓存的命令」（vkCreate*Pipelines）由驱动内部同步，并不覆盖
-//   vkGetPipelineCacheData 与修改并发读取；后台快照 / measure 和前台建管线会同时访问同一份缓存。
-//   Qualcomm Adreno（vendor 0x5143，真机 Adreno 829 / 驱动 0x8034a02b）上并发访问还会让驱动返回 / 留存坏条目：
+//   规范只要求合并 dstCache、销毁缓存外部同步；建缓存 flags=0 时建管线与取数据由实现内部同步。
+//   但 Adreno（vendor 0x5143，真机 Adreno 829 / 驱动 0x8034a02b）上同一缓存并发建管线会留下坏条目：
 //   大德库树 26cb/cfca 同一份 SPIR-V 绕过缓存新建输出 0.035/0.036/0.015、旧缓存条目输出 128/53/11.75，
-//   清掉旧缓存重建后画面恢复；因此 Qualcomm 上建管线 / 取快照 / 合并 / 销毁全部独占，
-//   其它驱动保持建管线共享读锁、快照与销毁独占写锁（建管线之间仍可并行）。
+//   清掉旧缓存重建后画面恢复。因此：
+//     · 合并 / 销毁 / 取快照仍一律独占（前两者是规范要求，取快照避免与探测并发）。
+//     · 支持 VK_EXT_pipeline_creation_cache_control 的 Qualcomm 上，主缓存只做短独占命中探测；
+//       miss 时在线程私有 scratch VkPipelineCache 里编译（不共享，后台预热仍可多线程），
+//       快照/停局时再把空闲 scratch 合并进主缓存；主缓存从不并发修改。
+//     · 其它厂商保持建管线共享读锁并行；没有探测扩展的 Qualcomm 退回建管线独占保正确。
 static pthread_rwlock_t g_plc_rw = PTHREAD_RWLOCK_INITIALIZER;
-static int g_plc_serialize;   // 1 = Qualcomm：管线缓存宿主访问全部独占（plc_open 按 vendorID 设置）
-static void plc_lock_create(void) {
-    if (__atomic_load_n(&g_plc_serialize, __ATOMIC_RELAXED)) pthread_rwlock_wrlock(&g_plc_rw);
-    else pthread_rwlock_rdlock(&g_plc_rw);
-}
+static int g_plc_scratch_on;    // 1 = Qualcomm + 管线缓存控制：主缓存探测 + 线程私有 scratch 编译
+static int g_plc_serialize;     // 1 = Qualcomm 但无探测扩展：建管线退回独占
+static void plc_lock_shared(void) { pthread_rwlock_rdlock(&g_plc_rw); }
 static void plc_lock_exclusive(void) { pthread_rwlock_wrlock(&g_plc_rw); }
 static void plc_unlock(void) { pthread_rwlock_unlock(&g_plc_rw); }
+static int plc_delta_on(void);
+static void plc_logf(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+// 线程私有 scratch 缓存：主缓存 miss 后在这里编译，会话内按线程复用；快照/停局合并回 g_plc。
+// 每个 slot 一把锁，只有持有它的线程（超过槽数则共享 slot 的线程串行）会写这份缓存；
+// 合并方 trylock 拿不到就跳过，等下一轮，不挡正在编译的线程。
+#define PLC_SCRATCH_SLOTS 16
+struct plc_scratch_slot { pthread_mutex_t mu; VkPipelineCache cache; };
+static struct plc_scratch_slot g_plc_scratch_slots[PLC_SCRATCH_SLOTS];
+static pthread_once_t g_plc_scratch_once = PTHREAD_ONCE_INIT;
+static unsigned g_plc_scratch_next;
+static _Thread_local int tl_plc_scratch_slot = -1;
+static void plc_scratch_init(void) {
+    for (int i = 0; i < PLC_SCRATCH_SLOTS; i++) pthread_mutex_init(&g_plc_scratch_slots[i].mu, NULL);
+}
+static int plc_scratch_slot(void) {
+    if (tl_plc_scratch_slot < 0) {
+        const unsigned n = __atomic_fetch_add(&g_plc_scratch_next, 1u, __ATOMIC_RELAXED);
+        tl_plc_scratch_slot = (int)(n % PLC_SCRATCH_SLOTS);
+    }
+    return tl_plc_scratch_slot;
+}
+// 建管线：caller 为 g_plc 且 g_plc_scratch_on。先短锁探测主缓存，miss 再到 scratch 编译。
+static VkResult plc_scratch_gfx(VkDevice dev, const VkGraphicsPipelineCreateInfo *ci,
+                                const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    pthread_once(&g_plc_scratch_once, plc_scratch_init);
+    struct plc_scratch_slot *s = &g_plc_scratch_slots[plc_scratch_slot()];
+    pthread_mutex_lock(&s->mu);
+    VkResult r = VK_SUCCESS;
+    int fallback = 0;
+    if (!s->cache) {
+        VkPipelineCacheCreateInfo sci;
+        memset(&sci, 0, sizeof sci);
+        sci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        r = vkCreatePipelineCache(dev, &sci, NULL, &s->cache);
+        if (r != VK_SUCCESS) { s->cache = VK_NULL_HANDLE; fallback = 1; }
+    }
+    if (!fallback) r = vkCreateGraphicsPipelines(dev, s->cache, 1, ci, alloc, out);
+    pthread_mutex_unlock(&s->mu);
+    if (fallback) {   // scratch 建不出：退回主缓存独占建，别让辅助缓存挡住管线
+        plc_lock_exclusive();
+        r = vkCreateGraphicsPipelines(dev, g_plc, 1, ci, alloc, out);
+        plc_unlock();
+    }
+    return r;
+}
+static VkResult plc_scratch_compute(VkDevice dev, const VkComputePipelineCreateInfo *ci,
+                                    const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    pthread_once(&g_plc_scratch_once, plc_scratch_init);
+    struct plc_scratch_slot *s = &g_plc_scratch_slots[plc_scratch_slot()];
+    pthread_mutex_lock(&s->mu);
+    VkResult r = VK_SUCCESS;
+    int fallback = 0;
+    if (!s->cache) {
+        VkPipelineCacheCreateInfo sci;
+        memset(&sci, 0, sizeof sci);
+        sci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        r = vkCreatePipelineCache(dev, &sci, NULL, &s->cache);
+        if (r != VK_SUCCESS) { s->cache = VK_NULL_HANDLE; fallback = 1; }
+    }
+    if (!fallback) r = vkCreateComputePipelines(dev, s->cache, 1, ci, alloc, out);
+    pthread_mutex_unlock(&s->mu);
+    if (fallback) {
+        plc_lock_exclusive();
+        r = vkCreateComputePipelines(dev, g_plc, 1, ci, alloc, out);
+        plc_unlock();
+    }
+    return r;
+}
+static VkResult plc_gfx_main_scratch(VkDevice dev, const VkGraphicsPipelineCreateInfo *ci,
+                                     const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    const int probe_only = (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) != 0;
+    VkGraphicsPipelineCreateInfo probe = *ci;
+    probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+    plc_lock_exclusive();
+    VkResult r = vkCreateGraphicsPipelines(dev, g_plc, 1, &probe, alloc, out);
+    plc_unlock();
+    if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+    if (probe_only) return r;
+    return plc_scratch_gfx(dev, ci, alloc, out);
+}
+static VkResult plc_compute_main_scratch(VkDevice dev, const VkComputePipelineCreateInfo *ci,
+                                         const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    const int probe_only = (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) != 0;
+    VkComputePipelineCreateInfo probe = *ci;
+    probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+    plc_lock_exclusive();
+    VkResult r = vkCreateComputePipelines(dev, g_plc, 1, &probe, alloc, out);
+    plc_unlock();
+    if (r != VK_PIPELINE_COMPILE_REQUIRED) return r;
+    if (probe_only) return r;
+    return plc_scratch_compute(dev, ci, alloc, out);
+}
+// 持 g_plc_mu：把空闲 scratch 缓存合并进主缓存并销毁（条目已进主缓存，线程下次 miss 再建空 scratch）。
+static void plc_scratch_merge_locked(void) {
+    if (!__atomic_load_n(&g_plc_scratch_on, __ATOMIC_RELAXED) || !g_plc || g.device_lost) return;
+    pthread_once(&g_plc_scratch_once, plc_scratch_init);
+    plc_lock_exclusive();
+    for (int i = 0; i < PLC_SCRATCH_SLOTS; i++) {
+        struct plc_scratch_slot *s = &g_plc_scratch_slots[i];
+        if (pthread_mutex_trylock(&s->mu) != 0) continue;
+        if (s->cache) {
+            VkPipelineCache c = s->cache;
+            const VkResult vr = vkMergePipelineCaches(g.d, g_plc, 1, &c);
+            if (vr != VK_SUCCESS) {
+                static unsigned fails;
+                if (__atomic_fetch_add(&fails, 1u, __ATOMIC_RELAXED) < 4)
+                    plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：线程临时缓存合并不收（VkResult %d），丢弃本批", (int)vr);
+            }
+            vkDestroyPipelineCache(g.d, c, NULL);
+            s->cache = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    plc_unlock();
+}
+static void plc_scratch_destroy_all(void) {
+    pthread_once(&g_plc_scratch_once, plc_scratch_init);
+    for (int i = 0; i < PLC_SCRATCH_SLOTS; i++) {
+        struct plc_scratch_slot *s = &g_plc_scratch_slots[i];
+        pthread_mutex_lock(&s->mu);
+        if (s->cache) {
+            vkDestroyPipelineCache(g.d, s->cache, NULL);
+            s->cache = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+}
+// BC 解码预热/首用直接在别的翻译单元里建一批计算管线（nvn_vk_bcdec.c 传 cache 建），
+// Qualcomm scratch 模式下给它们一份独立的临时缓存，建完并回主缓存再销毁，避免并发写 g_plc。
+static VkPipelineCache plc_scratch_new_cache(VkDevice dev) {
+    VkPipelineCache c = VK_NULL_HANDLE;
+    VkPipelineCacheCreateInfo sci;
+    memset(&sci, 0, sizeof sci);
+    sci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    if (vkCreatePipelineCache(dev, &sci, NULL, &c) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return c;
+}
+static void plc_scratch_merge_and_destroy(VkPipelineCache c) {
+    if (!c) return;
+    pthread_mutex_lock(&g_plc_mu);
+    if (g_plc && !g.device_lost) {
+        plc_lock_exclusive();
+        const VkResult vr = vkMergePipelineCaches(g.d, g_plc, 1, &c);
+        if (vr != VK_SUCCESS) {
+            static unsigned fails;
+            if (__atomic_fetch_add(&fails, 1u, __ATOMIC_RELAXED) < 4)
+                plc_logf(NVN_PLAT_LOG_WARN, "管线缓存：BC 临时缓存合并不收（VkResult %d），丢弃本批", (int)vr);
+        }
+        plc_unlock();
+    }
+    pthread_mutex_unlock(&g_plc_mu);
+    vkDestroyPipelineCache(g.d, c, NULL);
+}
 static VkResult plc_create_gfx(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
                                const VkAllocationCallbacks *alloc, VkPipeline *out) {
-    const int lk = cache != VK_NULL_HANDLE;
-    if (lk) plc_lock_create();
-    VkResult r = vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
-    if (lk) plc_unlock();
+    if (cache == VK_NULL_HANDLE) return vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, n, ci, alloc, out);
+    if (n == 1 && cache == g_plc && __atomic_load_n(&g_plc_scratch_on, __ATOMIC_RELAXED)) {
+        if (!plc_delta_on()) return plc_gfx_main_scratch(dev, ci, alloc, out);
+        plc_lock_exclusive();
+        const VkResult r = vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
+        plc_unlock();
+        return r;
+    }
+    if (__atomic_load_n(&g_plc_serialize, __ATOMIC_RELAXED) ||
+        (cache == g_plc && __atomic_load_n(&g_plc_scratch_on, __ATOMIC_RELAXED)))
+        plc_lock_exclusive();
+    else plc_lock_shared();
+    const VkResult r = vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
+    plc_unlock();
     return r;
 }
 static VkResult plc_create_compute(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci,
                                    const VkAllocationCallbacks *alloc, VkPipeline *out) {
-    const int lk = cache != VK_NULL_HANDLE;
-    if (lk) plc_lock_create();
-    VkResult r = vkCreateComputePipelines(dev, cache, n, ci, alloc, out);
-    if (lk) plc_unlock();
+    if (cache == VK_NULL_HANDLE) return vkCreateComputePipelines(dev, VK_NULL_HANDLE, n, ci, alloc, out);
+    if (n == 1 && cache == g_plc && __atomic_load_n(&g_plc_scratch_on, __ATOMIC_RELAXED)) {
+        if (!plc_delta_on()) return plc_compute_main_scratch(dev, ci, alloc, out);
+        plc_lock_exclusive();
+        const VkResult r = vkCreateComputePipelines(dev, cache, n, ci, alloc, out);
+        plc_unlock();
+        return r;
+    }
+    if (__atomic_load_n(&g_plc_serialize, __ATOMIC_RELAXED) ||
+        (cache == g_plc && __atomic_load_n(&g_plc_scratch_on, __ATOMIC_RELAXED)))
+        plc_lock_exclusive();
+    else plc_lock_shared();
+    const VkResult r = vkCreateComputePipelines(dev, cache, n, ci, alloc, out);
+    plc_unlock();
     return r;
 }
 static VkResult plc_get_cache_data(VkPipelineCache cache, size_t *size, void *data) {
@@ -4310,7 +4485,9 @@ static void plc_open(const char *dir) {
     __atomic_store_n(&g_plc_miss_logged, 0, __ATOMIC_RELAXED);
     memcpy(g_plc_uuid, g.dev->properties.pipelineCacheUUID, sizeof g_plc_uuid);
     const int qcom = g.dev->properties.vendorID == 0x5143u;
-    __atomic_store_n(&g_plc_serialize, qcom, __ATOMIC_RELAXED);
+    const int qcom_scratch = qcom && g.dev->pipeline_creation_cache_control_enabled && !nvn_plat_flag("nvk_plc_delta", 0);
+    __atomic_store_n(&g_plc_scratch_on, qcom_scratch, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_plc_serialize, qcom && !qcom_scratch, __ATOMIC_RELAXED);
     if (g.dynrender || g.gpl_eds) {
         // 动态渲染 / EDS：按 (dynrender, gpl_eds, gpl_stage_sets) 独立隔离管线缓存域（eds-v3 与旧 blob 干净隔离），防止开关切换串用缓存。
         const char *tag = (g.dynrender && g.gpl_eds)
@@ -4376,7 +4553,8 @@ static void plc_open(const char *dir) {
         memcpy(g_plc_uuid, digest, sizeof g_plc_uuid);
     }
     if (qcom) {
-        // Qualcomm 上旧驱动管线缓存可能已含并发访问留下的坏条目（清缓存重建即恢复）：换一个缓存域让旧文件自然淘汰（同驱动旧文件由 prune 清）。
+        // Qualcomm 上旧驱动管线缓存可能已含并发访问留下的坏条目（清缓存重建即恢复）：换一个缓存域让旧域文件不再被读取
+        //   （现有 prune 保留同驱动其它缓存域文件，不删旧文件）。
         static const char tag[] = "s2a:plc:qcom-snapshot-v1";
         s2a_sha256 sha;
         uint8_t digest[32];
@@ -4439,7 +4617,8 @@ static void plc_open(const char *dir) {
     // 规范里「宿主访问 pipelineCache 必须外部同步」这一条以「建缓存时设了该标志」为前提
     // （vkCreateGraphicsPipelines 的 VUID-vkCreateGraphicsPipelines-pipelineCache-02876；参考
     // https://docs.vulkan.org/refpages/latest/refpages/source/vkCreateGraphicsPipelines.html）；
-    // 不设该标志 = 实现自己同步修改缓存的命令；宿主取快照 / Qualcomm 并发仍经 g_plc_rw 独占（见上）。
+    // 不设该标志 = 实现自己同步修改缓存的命令；合并 / 销毁 / 取快照仍经 g_plc_rw 独占（见上）。
+    // Qualcomm 上建管线走 g_plc_scratch_on 路径：主缓存只短锁探测，miss 编进线程私有 scratch 再合并。
     // g_plc_mu 保护缓存数据提取和销毁期间的本地状态。
     ci.initialDataSize = bytes;
     ci.pInitialData = bytes ? blob : NULL;
@@ -4568,6 +4747,7 @@ static void plc_digest(const void *data, size_t bytes, uint8_t out[32]) {
 
 // 1 = 取到数据，0 = 局中大小捷径，-1 = 失败。大小捷径只推进触发节流，不确认代际。
 static int plc_capture_locked(struct plcw_job *job, int midrun) {
+    plc_scratch_merge_locked();
     uint64_t started = now_ns();
     job->made = __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_plc_made_saved, job->made, __ATOMIC_RELAXED);
@@ -5145,6 +5325,7 @@ static int plc_close(uint64_t deadline) {
     if (pc) vkDestroyPipelineCache(g.d, pc, NULL);
     if (seg) vkDestroyPipelineCache(g.d, seg, NULL);
     for (unsigned i = 0; i < n_old; i++) vkDestroyPipelineCache(g.d, old[i], NULL);
+    plc_scratch_destroy_all();
     plc_unlock();
     return 1;
 }
@@ -5161,9 +5342,15 @@ static VkResult plc_create_aux_compute(const VkComputePipelineCreateInfo *info, 
 static void bcdec_build(int background) {
     struct nvn_vk_bcdec *bc = NULL;
     char why[sizeof g.bc_why] = {0};
-    const VkPipelineCache cache = g_plc;
+    VkPipelineCache cache = g_plc;
+    VkPipelineCache tmp = VK_NULL_HANDLE;
+    if (cache && __atomic_load_n(&g_plc_scratch_on, __ATOMIC_RELAXED)) {
+        tmp = plc_scratch_new_cache(g.d);
+        cache = tmp;   // 建不出就不带缓存建，不能拿 g_plc 并发写
+    }
     const uint64_t start = background ? now_ns() : 0;
     const int ready = nvn_vk_bcdec_create_cached(g.dev, cache, &bc, why, sizeof why) == 0;
+    if (tmp) plc_scratch_merge_and_destroy(tmp);
     if (ready) {
         nvn_vk_bcdec_set_suballoc(bc, bc_sub_alloc, bc_sub_free);
         if (cache) __atomic_add_fetch(&g_plc_made, NVN_VK_BCDEC_VARIANTS, __ATOMIC_RELEASE);
@@ -19114,6 +19301,7 @@ void nvn_gpu_vk_test_close_pipe_only(void) {
     pthread_mutex_unlock(&g_plc_mu);
     plc_lock_exclusive();
     if (pc) vkDestroyPipelineCache(g.d, pc, NULL);
+    plc_scratch_destroy_all();
     plc_unlock();
 }
 #endif
