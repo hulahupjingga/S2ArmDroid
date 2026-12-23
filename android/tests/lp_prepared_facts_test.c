@@ -5,6 +5,7 @@
 #define LP_PREPARED_SHADER_SOURCE "../native/gfx_plat/nvk_shader.c"
 #endif
 #include LP_PREPARED_SHADER_SOURCE
+#include "include/nvn.h"
 
 static unsigned failures;
 #define EXPECT(condition, ...) do { if (!(condition)) { \
@@ -64,6 +65,38 @@ static void compute_library_numeric(void) {
     }
 }
 
+// A specialized VS must not leak across draws through any of the three caches.
+// Use location 31 to exercise both high bits, including signed formats.
+static void vertex_input_keys(struct work_snap *s) {
+    static const unsigned formats[] = {NVN_FORMAT_R16F, NVN_FORMAT_R8UI, NVN_FORMAT_R16I};
+    for (unsigned f = NVN_FORMAT_R8_UI2F; f <= NVN_FORMAT_RGBA32_I2F; f++)
+        EXPECT(num_type_code(f, 1) == SH_NUM_FLOAT, "scaled vertex format %u is fetched as Float", f);
+    EXPECT(num_type_code(NVN_FORMAT_RGB10A2_UI2F, 1) == SH_NUM_FLOAT &&
+           num_type_code(NVN_FORMAT_RGB10A2_I2F, 1) == SH_NUM_FLOAT &&
+           num_type_code(NVN_FORMAT_RGBA8, 1) == SH_NUM_FLOAT, "packed scaled and normalized inputs are Float");
+    struct s2a_input_identity id = {.stage_mask=1, .source_present=1, .source_code_bytes={32},
+        .source_control_bytes={32}, .translator_closure="vs", .gfx=&s->f.gfx};
+    uint8_t memo[3][LP_MEMO_KLEN], source[3][32], facts[3][32];
+    for (unsigned i = 0; i < 32; i++) s->f.gfx.attribute_types[i] = "Float";
+    for (unsigned i = 0; i < 3; i++) {
+        s->f.gfx.attribute_types[31] = num_type(formats[i], 1);
+        struct nvk_warm_draw draw = libpack_draw(&s->f);
+        EXPECT(draw.attr_types == (uint64_t)i << 62, "warm draw location 31 class %u", i);
+        struct s2a_libpack_gfx gfx = {.attr_types_valid=1, .attr_types=draw.attr_types};
+        lp_memo_key(memo[i], id.keys, 1, 1, &gfx);
+        struct lp_prepare q = {.snap=s};
+        lp_prepare_source_key(&q, NULL);
+        memcpy(source[i], q.source_key, sizeof source[i]);
+        EXPECT(fact_cache_hash(&id, NULL, facts[i]), "encode vertex input facts");
+        for (unsigned j = 0; j < i; j++) {
+            EXPECT(memcmp(memo[i], memo[j], LP_MEMO_KLEN), "VS input classes split LibPack memo");
+            EXPECT(memcmp(source[i], source[j], 32), "VS input classes split prepared source");
+            EXPECT(memcmp(facts[i], facts[j], 32), "VS input classes split fact cache");
+        }
+    }
+    memset(&s->f.gfx, 0, sizeof s->f.gfx);
+}
+
 int lp_prepared_facts_test(void) {
     // 同一个程序换任意一个池，原来固化的数组长度和上界都不能复用。
     struct lp_memo pool = {.tex_n = 77, .samp_n = 5}, ordinary = {0};
@@ -80,6 +113,7 @@ int lp_prepared_facts_test(void) {
     static const uint8_t c1[256] = {0x12, 0x34}, other_c1[256] = {0x12, 0x56};
     struct work_snap *s = calloc(1, sizeof *s);
     if (!s) return 2;
+    vertex_input_keys(s);
     compute_library_numeric();
     s->nst = 2;
     s->epoch = g_progs_epoch;

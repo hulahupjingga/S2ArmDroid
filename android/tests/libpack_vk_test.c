@@ -393,6 +393,7 @@ static void c0_patch_spv(uint32_t *w, size_t nw, int what) {
 }
 
 #include "libpack_fout_cases.h"
+#include "libpack_vin_cases.h"
 
 // Pin the inode across atomic publication, then shorten that same inode in place.
 static void shard_lifetime(void) {
@@ -2507,74 +2508,7 @@ int main(void) {
         snprintf(g_dir, sizeof g_dir, "%s", tmpl);
     }
 
-    {   // 顶点输入类型闸：SPIR-V 输入类型与本笔顶点格式数值类不一致 → 拒收退回现编（Vulkan 未定义行为）
-        snprintf(g_dir, sizeof g_dir, "%s/vstypes", tmpl);
-        CHECK(mkdir(g_dir, 0700) == 0, "create vs input type pack directory");
-        uint8_t *j = NULL; size_t jl = 0; char w[192] = "";
-        struct s2a_libpack_gfx gfx = { .attr_types_valid = 1 };
-        // 夹具 VS 的 location 1 / 3 是 vec4 float：全 Float 放行
-        CHECK(c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w) == S2A_LIBPACK_HIT && j,
-              "vs input types: all Float formats accept float SPIR-V inputs");
-        free(j); j = NULL; w[0] = 0;
-        gfx.attr_types = 1ull << (2 * 1);   // location 1 = Uint
-        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
-        CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(w, "vertex_input_type") && strstr(w, "location 1") && strstr(w, "float") && strstr(w, "uint"),
-              "vs input types: Uint format vs float input → reject naming location and both classes");
-        j = NULL; w[0] = 0;
-        gfx.attr_types = 2ull << (2 * 3);   // location 3 = Sint
-        rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
-        CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(w, "location 3") && strstr(w, "sint"),
-              "vs input types: Sint format vs float input → reject naming location 3 and sint");
-        j = NULL; w[0] = 0;
-        gfx.attr_types = (1ull << (2 * 1)) | (2ull << (2 * 3)); gfx.attr_types_valid = 0;
-        rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
-        CHECK(rc == S2A_LIBPACK_HIT && j, "vs input types: no attr_types_valid → check skipped");
-        free(j);
-        char p[400];
-        snprintf(p, sizeof p, "%s/lib.idx", g_dir); unlink(p);
-        snprintf(p, sizeof p, "%s/lib.000.pak", g_dir); unlink(p);
-        rmdir(g_dir);
-        snprintf(g_dir, sizeof g_dir, "%s", tmpl);
-    }
-    {   // 顶点输入类型闸的正例：SPIR-V 声明 uvec4 location 0，绑定格式也是 Uint 时放行；同一模块按 Float 绑定则拒收
-        snprintf(g_dir, sizeof g_dir, "%s/vsuint", tmpl);
-        CHECK(mkdir(g_dir, 0700) == 0, "create vs uint input pack directory");
-        static const uint32_t vs_uint_input[] = {
-            0x07230203u, 0x00010300u, 0, 9, 0,
-            0x00020011u, 1u,                                   // OpCapability Shader
-            0x0003000eu, 0u, 1u,                               // OpMemoryModel Logical GLSL450
-            0x0006000fu, 1u, 7u, 0x6e69616du, 0u, 6u,          // OpEntryPoint Vertex %7 "main" %6
-            0x00040005u, 7u, 0x6e69616du, 0u,                  // OpName %7 "main"
-            0x00040047u, 6u, 30u, 0u,                          // OpDecorate %6 Location 0
-            0x00020013u, 1u,                                   // OpTypeVoid %1
-            0x00030021u, 2u, 1u,                               // OpTypeFunction %2 %1
-            0x00040015u, 3u, 32u, 0u,                          // OpTypeInt %3 32 0
-            0x00040017u, 4u, 3u, 4u,                           // OpTypeVector %4 %3 4
-            0x00040020u, 5u, 1u, 4u,                           // OpTypePointer %5 Input %4
-            0x0004003bu, 5u, 6u, 1u,                           // OpVariable %5 %6 Input
-            0x00050036u, 1u, 7u, 0u, 2u,                       // OpFunction %1 %7 None %2
-            0x000200f8u, 8u,                                   // OpLabel %8
-            0x000100fdu,                                       // OpReturn
-            0x00010038u,                                       // OpFunctionEnd
-        };
-        const char *vs_uint_json =
-            "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":[],"
-            "\"vertex_inputs\":[{\"location\":0}]}";
-        uint8_t *j = NULL; size_t jl = 0; char w[192] = "";
-        struct s2a_libpack_gfx gfx = { .attr_types_valid = 1, .attr_types = 1ull };
-        CHECK(c0_program(&gfx, vs_uint_json, vs_uint_input, sizeof vs_uint_input, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w) == S2A_LIBPACK_HIT && j,
-              "vs input types: Uint format accepts uvec4 input");
-        free(j); j = NULL; w[0] = 0;
-        gfx.attr_types = 0;
-        CHECK(c0_program(&gfx, vs_uint_json, vs_uint_input, sizeof vs_uint_input, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w) == S2A_LIBPACK_REJECT && !j &&
-              strstr(w, "vertex_input_type") && strstr(w, "location 0") && strstr(w, "uint") && strstr(w, "float"),
-              "vs input types: Float format rejects uvec4 input naming both classes");
-        char p[400];
-        snprintf(p, sizeof p, "%s/lib.idx", g_dir); unlink(p);
-        snprintf(p, sizeof p, "%s/lib.000.pak", g_dir); unlink(p);
-        rmdir(g_dir);
-        snprintf(g_dir, sizeof g_dir, "%s", tmpl);
-    }
+    vertex_adapt_test(tmpl);
 
     s2a_libpack_close(lp);
     char cleanup[400];

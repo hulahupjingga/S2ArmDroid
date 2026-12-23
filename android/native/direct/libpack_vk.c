@@ -7,6 +7,7 @@
 //   或 0x5A + (reg-128)×2；img 句柄在 0x120 区 → slot = 0x48 + reg×2。
 #include "libpack_vk.h"
 #include "spirv_storage.h"   // s2a_spirv_storage_need：顶点段写存储闸（同后端 spv_vertex_missing 一份判据）
+#include "libpack_vin.h"   // 经 spirv_result.h 在生成头首次引入时启用指令结果布局
 #include "spirv_gmem.h"
 #include "jv.h"   // 跨度式 JSON：_b.json 有长串字段（pos_slice 表 base64），s2a_json 短串上限吃不下
 #include "spirv_workgroup.h"   // s2a_spv_workgroup_bytes：计算出库的设备共享内存上限闸
@@ -1348,6 +1349,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
         if (!refl && nvn == 0 && !compute && gfx && gfx->attr_types_valid) {
             char iw[160] = "";
+            lp_adapt_vertex_inputs(&spv, &sn, gfx->attr_types);
             if (lp_vs_input_types_ok(spv, sn, gfx->attr_types, iw, sizeof iw) != 1) {
                 lp_fail_reflect(why, why_size, "vertex_input_type: %s %s %s", khex, sname, iw[0] ? iw : "input type unreadable");
                 goto done;
