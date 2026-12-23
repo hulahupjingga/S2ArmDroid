@@ -44,6 +44,7 @@ static void test_free(void* p) {
 
 // 直接编译后端的整段分支，记录普通 CS 的改写和网格核的跳过。测试不初始化 Vulkan。
 #include "../native/nvn/nvn_vk_cs_exit_barrier.h"
+#include "../native/nvn/nvn_vk_subgroup64.h"
 enum { NVN_GPU_SH_CS = 5, NVN_PLAT_LOG_INFO, NVN_PLAT_LOG_RED };
 static int exit_checks, exit_logs;
 static int nvn_plat_flag(const char* name, int fallback) {
@@ -131,11 +132,57 @@ static void save(const char* name, const uint32_t* w, size_t bytes) {
     assert(f && fwrite(w, 1, bytes, f) == bytes && !fclose(f));
 }
 
-static void refuse(const uint32_t* w, size_t nw, const struct nvk_mesh_meta* m) {
+static const char* refuse(const uint32_t* w, size_t nw, const struct nvk_mesh_meta* m) {
     size_t n = 1;
     uint32_t* out = (uint32_t*)w;
     const char* why = s2a_spirv_mesh_stage(w, nw, m, 2, 3, &out, &n);
     assert(why && !out && !n && !live);
+    return why;
+}
+
+// Mutate one word at a time in the validated native shader.
+static void subgroup_refusals(uint32_t* w, size_t nw, const struct nvk_mesh_meta* m) {
+    uint32_t wg = 0, input = 0, lane = 0, count = 0;
+    for (uint32_t* p = w + 5; p < w + nw; p += mx_wc(p)) {
+        if (mx_op(p) == SpvOpCapability && p[1] == SpvCapabilityGroupNonUniformVote) {
+            p[1] = SpvCapabilityGroupNonUniformArithmetic;
+            assert(!strcmp(refuse(w, nw, m), "mesh_capability"));
+            p[1] = SpvCapabilityGroupNonUniformVote;
+        }
+        if (mx_op(p) == SpvOpDecorate && p[2] == SpvDecorationBuiltIn && p[3] == SpvBuiltInSubgroupLocalInvocationId)
+            input = p[1];
+        if (mx_op(p) == SpvOpControlBarrier) wg = p[1];
+        if (mx_op(p) == SpvOpLoad && p[3] == input) lane = p[2];
+        if (mx_op(p) < SpvOpGroupNonUniformAll || mx_op(p) > SpvOpGroupNonUniformShuffle) continue;
+        uint32_t scope = p[3];
+        assert(wg && lane);
+        if (!count) {
+            uint32_t* def = w + 5;
+            while (def < p && !(mx_op(def) == SpvOpConstant && def[2] == scope)) def += mx_wc(def);
+            assert(def < p && def[3] == SpvScopeSubgroup);
+            *def = (4u << 16) | SpvOpSpecConstant;
+            assert(!strcmp(refuse(w, nw, m), "mesh_subgroup_scope"));
+            *def = (4u << 16) | SpvOpConstant;
+        }
+        p[3] = wg;
+        assert(!strcmp(refuse(w, nw, m), "mesh_subgroup_scope"));
+        p[3] = lane;  // dynamic, even when a lane happens to be 3
+        assert(!strcmp(refuse(w, nw, m), "mesh_subgroup_scope"));
+        p[3] = scope;
+        ++count;
+        if (mx_op(p) == SpvOpGroupNonUniformShuffle) {
+            const SpvOp denied[] = {SpvOpGroupNonUniformShuffleXor, SpvOpGroupNonUniformShuffleUp,
+                                    SpvOpGroupNonUniformShuffleDown, SpvOpGroupNonUniformBroadcast,
+                                    SpvOpGroupNonUniformIAdd};
+            uint32_t original = *p;
+            for (unsigned i = 0; i < sizeof denied / sizeof *denied; ++i) {
+                *p = (6u << 16) | denied[i];
+                assert(!strcmp(refuse(w, nw, m), "mesh_instruction"));
+            }
+            *p = original;
+        }
+    }
+    assert(count == 5);
 }
 
 static void malformed(uint32_t* w, size_t nw, struct nvk_mesh_meta m) {
@@ -165,7 +212,7 @@ static void malformed(uint32_t* w, size_t nw, struct nvk_mesh_meta m) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 5);
     layout_test();
     uint32_t input[65536], copy[65536], *out = NULL;
     FILE* src = fopen(argv[2], "rb");
@@ -228,6 +275,15 @@ int main(int argc, char** argv) {
         assert(!why && out && n && live == 1);
         attempts = allocations;
         save(argv[3], out, n * 4);
+        if (argc == 5) {
+            uint32_t *lowered = NULL, words = 0, count = 0;
+            int status;
+            assert(!nvn_vk_subgroup_stage(out, (uint32_t)n, 1u << SpvExecutionModelGLCompute, &words, &count, &status));
+            assert(status == NVK_SG_UNCHANGED && words == n && !count);
+            assert(nvn_vk_subgroup64(out, (uint32_t)n, 0x1b, &lowered, &words) == 1);
+            save(argv[4], lowered, words * 4);
+            free(lowered);
+        }
         if (pull) {
             uint32_t *z, *padded;
             size_t zb, pb;
@@ -243,6 +299,8 @@ int main(int argc, char** argv) {
         test_free(out);
         assert(!live && attempts);
     }
+    fail_at = 0;
+    if (argc == 5) subgroup_refusals(input, nw, &m);
     save("schedule.spv", nvk_mesh_schedule_spv, sizeof nvk_mesh_schedule_spv);
     save("expand.spv", nvk_mesh_expand_spv, sizeof nvk_mesh_expand_spv);
     printf("%s: %zu allocation failures rejected\n", argv[3], attempts);

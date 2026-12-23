@@ -76,6 +76,7 @@ void nvn_vk_pd_non_replay_submit(void) {
 #include "nvn_vk_float_blend_nan.h"
 #include "nvn_vk_late_depth_spv.h"
 #include "nvn_vk_subgroup64.h"
+#include "nvn_vk_warp_lanes.h"
 #include "nvn_vk_shuffle_guard.h"
 #include "nvn_vk_dref_arr.h"       // 显式 LOD 2D 阵列深度比较 → Gather + 双线性（Mali 缺省开）
 #include "nvn_pipe_flight.h"   // 配方级在途表（纯逻辑）：同配方合并成一份创建，不同配方不互相排队
@@ -7987,6 +7988,13 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
         return fail(err, NVN_GPU_E_UNSUPPORTED, "细分着色器未启用或设备不支持 tessellationShader");
     if (s->kind != NVN_GPU_BLOB_SPIRV) return fail(err, NVN_GPU_E_UNSUPPORTED, "只收 SPIR-V blob（kind=%d）", s->kind);
     if (s->bytes & 3) return fail(err, NVN_GPU_E_ARG, "SPIR-V 字节数不是 4 的倍数");
+    // TS/MS 的原生交换按 32 道翻译，不能交给单道降级或在其它宽度原样执行。
+    // 仅声明子组能力的 Workgroup 模拟核不依赖宿主宽度。
+    const int mesh_native = s->mesh_wrapped && nvn_vk_spirv_native_lanes_ex(s->blob, s->bytes, 1);
+    if (mesh_native && (!(g.subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+                        (g.subgroup_size != 32 && !shader_uses_subgroup64(s))))
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "mesh subgroup: 需要原生 32 道或可改写的 64 道（宽度 %u，阶段 %#x）",
+                    g.subgroup_size, g.subgroup_stages);
     uint8_t blob_sha[32], content[32];
     {
         s2a_sha256 hash;
@@ -8229,7 +8237,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
         }
         // Only the portable library assumes a 32-lane host. Device-profile
         // shaders (including disk hits) already translate for the physical size.
-        if (shader_uses_subgroup64(s)) {
+        if (shader_uses_subgroup64(s) && (!s->mesh_wrapped || mesh_native)) {
             uint32_t *code = NULL, words = 0;
             int r = ci.codeSize / 4 > UINT32_MAX ? -1 :
                 nvn_vk_subgroup64(ci.pCode, (uint32_t)(ci.codeSize / 4), g.subgroup_ops, &code, &words);
@@ -8237,6 +8245,12 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 free(array_code);
                 destroy_shader_objects(g.d, sh);
                 return fail(err, NVN_GPU_E_OOM, "32-lane subgroup lowering: out of memory (stage %d)", s->stage);
+            }
+            if (mesh_native && r != 1) {
+                free(array_code);
+                destroy_shader_objects(g.d, sh);
+                return fail(err, NVN_GPU_E_UNSUPPORTED, "mesh subgroup64: 32 道改写失败（结果 %d，能力 %#x）",
+                            r, g.subgroup_ops);
             }
             if (r < 0) {   // 认不得的形状：原样交驱动（同没有这段改写时），只报红；不因为改不了就把这支着色器的绘制整个跳过
                 static unsigned unsupported;

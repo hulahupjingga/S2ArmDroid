@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-"""Device-free Vulkan 1.1 mesh wrapper tests. MESH_TEST_CFLAGS enables sanitizers."""
+"""Vulkan 1.1 mesh wrapper tests. --backend uses a Vulkan loader with stubbed module
+creation. --gpu also runs a real draw. MESH_TEST_CFLAGS enables sanitizers."""
 import os
 from pathlib import Path
 import re
@@ -63,12 +64,113 @@ def stage_checks(s):
     assert f'OpDecorate {xo} Binding 3' in s and f'OpDecorate {xo} DescriptorSet 2' in s
     assert 'OpULessThan' in s and 'OpSelect' in s, 'missing unsigned index clamp'
     constants = dict(re.findall(r'(%\d+) = OpConstant %\d+ (\d+)', s))
-    barriers = re.findall(r'OpControlBarrier %\d+ %\d+ (%\d+)', s)
-    assert len(barriers) >= 3 and all(int(constants[k]) & 0x148 == 0x148 for k in barriers)
+    barriers = re.findall(r'OpControlBarrier (%\d+) (%\d+) (%\d+)', s)
+    assert len(barriers) >= 3
+    assert all(constants[e] == constants[m] == '2' and int(constants[k]) & 0x148 == 0x148 for e, m, k in barriers)
 
 
 def builtin(s, name):
     return re.search(r'OpDecorate (%\d+) BuiltIn ' + name + r'\b', s)[1]
+
+
+SUBGROUP = """
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+"""
+
+
+def native_stage(tmp, name, words, body):
+    return compile_shader(tmp, name + '.comp', SUBGROUP + f"""
+    layout(local_size_x=32) in;
+    shared uint shared_memory[{words}];
+    void main() {{
+        uint i = gl_LocalInvocationIndex;
+        shared_memory[i] = gl_WorkGroupID.x;
+        barrier();
+        {body}
+    }}
+    """)
+
+
+def subgroup_checks(tmp, exe, mode, words):
+    path = native_stage(tmp, 'native-' + mode, words, """
+        uint lane = gl_SubgroupInvocationID;
+        if ((lane & 1u) == 0u) {
+            bool p = i < 16u;
+            bool a = subgroupAll(p), b = subgroupAny(p), c = subgroupAllEqual(p);
+            uint votes = subgroupBallot(p).x;
+            uint masks = gl_SubgroupEqMask.x ^ gl_SubgroupGeMask.x ^ gl_SubgroupGtMask.x ^
+                         gl_SubgroupLeMask.x ^ gl_SubgroupLtMask.x;
+            shared_memory[i] = subgroupShuffle(i, lane ^ 2u) + votes + masks + gl_SubgroupSize +
+                               uint(a) + uint(b) + uint(c);
+        }
+    """)
+    before = inspect(path)
+    wrapped, lowered = tmp / (mode + '-32.spv'), tmp / (mode + '-64.spv')
+    subprocess.run([exe, mode, path, wrapped, lowered], cwd=tmp, check=True)
+    s, wide = inspect(wrapped), inspect(lowered)
+    stage_checks(s)
+    ops = ['All', 'Any', 'AllEqual', 'Ballot', 'Shuffle']
+    assert re.findall(r'OpGroupNonUniform(\w+)', s) == ops
+    for name in ('Size', 'LocalInvocationId', 'EqMask', 'GeMask', 'GtMask', 'LeMask', 'LtMask'):
+        assert builtin(before, 'Subgroup' + name) == builtin(s, 'Subgroup' + name)
+    assert re.findall(r'OpCapability GroupNonUniform\w*', s) == re.findall(r'OpCapability GroupNonUniform\w*', before)
+    assert 'OpGroupNonUniformAll' not in wide and 'OpGroupNonUniformAny' not in wide
+    assert wide.count('OpGroupNonUniformBallot') > 1 and wide.count('OpGroupNonUniformShuffle') == 2
+
+    # Only the WorkgroupId.x < header cap branch exits. Strided fills and the
+    # leader store reconverge at workgroup barriers before the original body.
+    wg = builtin(s, 'WorkgroupId')
+    vec = re.search(r'(%\d+) = OpLoad %\d+ ' + wg + r'\b', s)[1]
+    tg = re.search(r'(%\d+) = OpCompositeExtract %\d+ ' + vec + r' 0\b', s)[1]
+    cond, cap = re.search(r'(%\d+) = OpULessThan %\d+ ' + tg + r' (%\d+)', s).groups()
+    ptr = re.search(cap + r' = OpLoad %\d+ (%\d+)', s)[1]
+    xo = re.search(r'OpDecorate (%\d+) Coherent', s)[1]
+    index = re.search(ptr + r' = OpAccessChain %\d+ ' + xo + r' %\d+ (%\d+)', s)[1]
+    assert re.search(index + r' = OpConstant %\d+ ' + ('3' if mode == 'ts' else '4') + r'\b', s)
+    first, start, skip = re.search(r'OpBranchConditional (%\d+) (%\d+) (%\d+)', s).groups()
+    assert first == cond
+    assert re.search(skip + r' = OpLabel\s+OpReturn\s+' + start + r' = OpLabel', s)
+    prefix = s.split('OpGroupNonUniformAll ', 1)[0]
+    merges = re.findall(r'Op(?:Loop|Selection)Merge (%\d+)', prefix)
+    fills = 1 if mode == 'ts' else 2
+    assert prefix.count('OpReturn\n') == 1 and prefix.count('OpLoopMerge') == fills and len(merges) == fills + 3
+    for merge in merges[1:-1]:  # exclude cap and the original divergent selection
+        assert re.search(merge + r' = OpLabel\s+OpControlBarrier ', prefix)
+
+
+def backend_checks(tmp):
+    exe = tmp / 'backend'
+    prefix = Path(os.environ.get('HOMEBREW_PREFIX', '/opt/homebrew'))
+    inc = ['android/native/nvn', 'android/native/direct', 'android/native', 'graphics/nvn/gfx/nvn',
+           'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex', 'graphics/nvn/replay', 'runtime/include']
+    flags = ['-Wl,--gc-sections']
+    ndk_hdr = ROOT / 'build/c883-ndk'
+    if (ndk_hdr / 'vulkan/vulkan_core.h').is_file():
+        flags = ['-I', str(ndk_hdr), *flags]
+    if sys.platform == 'darwin':
+        flags = ['-Wl,-dead_strip', '-I', prefix / 'include', '-L', prefix / 'lib', f'-Wl,-rpath,{prefix}/lib']
+    subprocess.run([*shlex.split(os.getenv('CC', 'cc')), '-std=c11', '-D_DEFAULT_SOURCE', '-O1', '-pthread',
+                    '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-ffunction-sections', '-fdata-sections',
+                    '-DS2A_ANDROID_VK_BACKEND_NVN_VK=1', *shlex.split(os.getenv('MESH_TEST_CFLAGS', '')),
+                    *('-I' + p for p in inc), *flags, 'android/tests/vk/t_mesh_subgroup.c', 'runtime/src/s2a_sha256.c',
+                    '-lvulkan', '-lm', '-o', exe], cwd=ROOT, check=True)
+    for name, kind in [('ts-32', 'native'), ('task-32', 'native'), ('size-ms', 'size'), ('vote-ms', 'vote'),
+                       ('warp-ms', 'plain'), ('declared-ms', 'plain')]:
+        path = tmp / (name + '.spv')
+        subprocess.run([exe, path, kind], cwd=tmp, check=True)
+        narrow, wide = inspect(tmp / 'driver-32.spv'), inspect(tmp / 'driver-64.spv')
+        if kind in ('native', 'vote'):
+            assert 'OpGroupNonUniformAll ' in narrow and 'OpGroupNonUniformAll ' not in wide
+            assert wide.count('OpGroupNonUniformBallot') > 1
+            if kind == 'native':
+                assert 'OpGroupNonUniformShuffle ' in wide
+        elif kind == 'size':
+            assert 'BuiltIn SubgroupLocalInvocationId' not in narrow and 'BuiltIn SubgroupLocalInvocationId' in wide
+        else:
+            assert narrow == wide == inspect(path)
 
 
 def pull_values(s, expanded):
@@ -230,6 +332,24 @@ def test(tmp):
     run('reject', raw(tmp, 'ambiguous', 396, 'shared uint other[396];', 'other[i] = i;'))
     run('reject', raw(tmp, 'mismatch', 395))
     run('reject', raw(tmp, 'busy', 396, 'layout(set=2,binding=3) buffer Block {uint x;};', 'x = i;'))
+    for mode, words in [('ts', 25), ('task', 536)]:
+        subgroup_checks(tmp, exe, mode, words)
+    for name, body in [('sg-barrier', 'subgroupBarrier();'),
+                       ('broadcast-first', 'shared_memory[i] = subgroupBroadcastFirst(i);'),
+                       ('sg-id', 'shared_memory[i] = gl_SubgroupID;')]:
+        run('reject', native_stage(tmp, name, 396, body))
+    run('ms', native_stage(tmp, 'size', 396, 'shared_memory[i] = gl_SubgroupSize;'))
+    vote = run('ms', native_stage(tmp, 'vote', 396, 'shared_memory[i] = uint(subgroupAll(i < 7u));'))
+    assert 'BuiltIn Subgroup' not in vote and 'OpGroupNonUniformAll ' in vote
+    # SpirvGenerator declares these even when Workgroup memory implements every exchange.
+    caps = ''.join('OpCapability GroupNonUniform' + name + '\n' for name in ('Ballot', 'Shuffle', 'Vote', 'Arithmetic'))
+    asm = inspect(tmp / 'warp.spv').replace('OpCapability Shader', 'OpCapability Shader\n' + caps)
+    declared = tmp / 'declared.spv'
+    subprocess.run([tool('spirv-as'), *ENV, '-o', declared, '-'], input=asm, text=True, check=True)
+    result = run('ms', declared)
+    assert 'GroupNonUniformArithmetic' not in result and result.count('OpCapability GroupNonUniform') == 3
+    if '--backend' in sys.argv or '--gpu' in sys.argv:
+        backend_checks(tmp)
     fs = compile_shader(tmp, 'link.frag', """
     layout(location=9) in vec4 value;
     layout(location=0) out vec4 color;
@@ -249,7 +369,7 @@ def test(tmp):
         assert 'OpExecutionMode' in s and 'LocalSize 64 1 1' in s
         assert not re.search('GroupNonUniform|Subgroup|OpAtomic|MeshShading', s)
         assert 'OpCapability Shader' in s
-    print('Vulkan 1.1 mesh: 12 wrapped stages (including EXIT repair/skip), 2 pulls + 4 depth/link variants, 2 helpers passed')
+    print('Vulkan 1.1 mesh: 17 wrapped stages, 2 subgroup64 rewrites, 2 pulls + 4 depth/link variants, 2 helpers passed')
 
 
 def gpu(tmp):

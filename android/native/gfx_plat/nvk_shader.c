@@ -4967,7 +4967,9 @@ static struct entry *build_compute_table(const uint8_t *bytes, size_t len, const
         e->failed = 1; return e;
     }
     e->prog.support_bytes = cp.support_bytes; e->prog.spill_bytes = cp.spill_bytes;
-    const uint32_t host_lanes = nvn_vk_subgroup_size ? nvn_vk_subgroup_size() : 0;
+    // 普通 CS 在窄子组上可退回现编。TS/MS 由后端一次判定宽度与改写能力，
+    // UNSUPPORTED 经 mesh_load_retry 作为永久拒收发布，OOM 仍可重试。
+    const uint32_t host_lanes = table == NVK_TABLE_CS && nvn_vk_subgroup_size ? nvn_vk_subgroup_size() : 0;
     if (host_lanes && host_lanes < 32 && nvn_vk_spirv_native_lanes(cp.stage.spirv, cp.stage.spirv_bytes)) {
         if (lib) e->failed = 1;   // 便携库件按 32 道编、在窄子组上算错：不用，改由本机翻译器按本机宽度编（那边会模拟 32 道）
         else warp_narrow_note(bytes, len, identity, "计算");

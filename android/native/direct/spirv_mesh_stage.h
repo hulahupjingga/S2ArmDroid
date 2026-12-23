@@ -12,7 +12,7 @@ struct mx_info {
     const uint32_t *def, *term;
     uint32_t fn, head, merge, tail;
     unsigned global_id : 1, named_stage : 1, warp : 1, precise : 1, iface : 1, has_loop : 1, has_set : 1,
-        has_binding : 1, same_set : 1, same_binding : 1;
+        has_binding : 1, same_set : 1, same_binding : 1, subgroup : 1, mask : 1;
 };
 
 struct mx_stage {
@@ -20,6 +20,7 @@ struct mx_stage {
     struct mx_info* ids;
     const uint32_t *entry, *types, *functions;
     uint32_t bound, stage, wg, lid, vec, base, local_wg, private_u32, counter_ptr;
+    unsigned subgroup_caps;
     struct mx_builder b;
 };
 
@@ -29,9 +30,29 @@ static inline unsigned mx_op(const uint32_t* p) {
 static inline unsigned mx_wc(const uint32_t* p) {
     return *p >> 16;
 }
-// Supported Vulkan 1.1 shader grammar. Reject unknown opcodes, pointer arithmetic,
-// decoration groups and native subgroup operations. Keep independent of the optional
-// spirv.h utility functions: libpack may already have included spirv.h via vs_depth.
+static inline unsigned mx_subgroup_bit(unsigned cap) {
+    return 1u << (cap - SpvCapabilityGroupNonUniform);
+}
+// Broadcast and BroadcastFirst sit between AllEqual and Ballot. List only
+// the five native warp exchanges supported by portable TS/MS.
+static inline unsigned mx_subgroup_requirement(unsigned op) {
+    switch (op) {
+    case SpvOpGroupNonUniformAll:
+    case SpvOpGroupNonUniformAny:
+    case SpvOpGroupNonUniformAllEqual:
+        return mx_subgroup_bit(SpvCapabilityGroupNonUniformVote);
+    case SpvOpGroupNonUniformBallot:
+        return mx_subgroup_bit(SpvCapabilityGroupNonUniformBallot);
+    case SpvOpGroupNonUniformShuffle:
+        return mx_subgroup_bit(SpvCapabilityGroupNonUniformShuffle);
+    default:
+        return 0;
+    }
+}
+
+// Supported Vulkan 1.1 shader grammar. Reject unknown opcodes, pointer arithmetic
+// and decoration groups. Keep independent of optional spirv.h utility functions:
+// libpack may already have included spirv.h via vs_depth.
 static inline unsigned mx_result(unsigned op) {
     if ((op >= SpvOpTypeVoid && op <= SpvOpTypeFunction) || op == SpvOpString || op == SpvOpExtInstImport ||
         op == SpvOpLabel)
@@ -47,7 +68,7 @@ static inline unsigned mx_result(unsigned op) {
         (op >= SpvOpSNegate && op <= SpvOpSMulExtended) ||
         (op >= SpvOpAny && op <= SpvOpFUnordGreaterThanEqual) ||
         (op >= SpvOpShiftRightLogical && op <= SpvOpBitCount) || op == SpvOpAtomicLoad ||
-        (op >= SpvOpAtomicExchange && op <= SpvOpAtomicXor) || op == SpvOpPhi)
+        (op >= SpvOpAtomicExchange && op <= SpvOpAtomicXor) || op == SpvOpPhi || mx_subgroup_requirement(op))
         return 2;
     switch (op) {
     case SpvOpNop:
@@ -106,6 +127,11 @@ static inline int mx_literal(const struct mx_stage* s, uint32_t id, uint32_t* v)
     return 1;
 }
 
+static inline int mx_subgroup_builtin(unsigned builtin) {
+    return (builtin >= SpvBuiltInSubgroupSize && builtin <= SpvBuiltInSubgroupLocalInvocationId) ||
+           (builtin >= SpvBuiltInSubgroupEqMask && builtin <= SpvBuiltInSubgroupLtMask);
+}
+
 static inline int mx_decorate(struct mx_stage* s, const uint32_t* p, uint32_t set, uint32_t binding) {
     if (mx_wc(p) < 3 || !mx_ref(s, p[1])) return 0;
     struct mx_info* id = &s->ids[p[1]];
@@ -120,6 +146,12 @@ static inline int mx_decorate(struct mx_stage* s, const uint32_t* p, uint32_t se
         } else if (p[3] == SpvBuiltInLocalInvocationIndex) {
             if (s->lid) return 0;
             s->lid = p[1];
+        } else if (mx_subgroup_builtin(p[3])) {
+            if (id->subgroup) return 0;
+            id->subgroup = 1;
+            id->mask = p[3] >= SpvBuiltInSubgroupEqMask;
+            if (!id->mask && p[3] != SpvBuiltInSubgroupSize && p[3] != SpvBuiltInSubgroupLocalInvocationId)
+                return 0;
         }
         break;
     case SpvDecorationDescriptorSet:
@@ -165,6 +197,11 @@ static inline const char* mx_inventory(struct mx_stage* s, const uint32_t* w, si
         case SpvOpCapability:
             if (wc != 2) return "mesh_capability";
             shader |= p[1] == SpvCapabilityShader;
+            if (p[1] >= SpvCapabilityGroupNonUniform && p[1] <= SpvCapabilityGroupNonUniformQuad) {
+                if (p[1] == SpvCapabilityGroupNonUniformArithmetic) break;  // dropped in mx_globals
+                if (p[1] > SpvCapabilityGroupNonUniformShuffle) return "mesh_capability";
+                s->subgroup_caps |= mx_subgroup_bit(p[1]);
+            }
             break;
         case SpvOpMemoryModel:
             if (wc != 3 || model++ || p[1] != SpvAddressingModelLogical || p[2] != SpvMemoryModelGLSL450)
@@ -198,6 +235,7 @@ static inline const char* mx_inventory(struct mx_stage* s, const uint32_t* w, si
             break;
         case SpvOpMemberDecorate:
             if (wc < 4 || !mx_ref(s, p[1]) || s->types) return "mesh_member";
+            if (p[3] == SpvDecorationBuiltIn && (wc != 5 || mx_subgroup_builtin(p[4]))) return "mesh_member";
             if (s->m->has_task && wc == 5 && p[3] == SpvDecorationBuiltIn && p[4] == SpvBuiltInGlobalInvocationId)
                 return "mesh_global_invocation_id";
             break;
@@ -293,9 +331,23 @@ static inline const char* mx_inventory(struct mx_stage* s, const uint32_t* w, si
             if (!label || (op == SpvOpLoad && wc < 4) || (op == SpvOpStore && wc < 3) ||
                 (op == SpvOpControlBarrier && wc != 4) || (op == SpvOpMemoryBarrier && wc != 3))
                 return "mesh_memory_op";
+            if (op == SpvOpControlBarrier) {
+                uint32_t exec, memory;
+                if (!mx_literal(s, p[1], &exec) || exec != SpvScopeWorkgroup ||
+                    !mx_literal(s, p[2], &memory) || memory == SpvScopeSubgroup)
+                    return "mesh_barrier";
+            }
             break;
-        default:
+        default: {
             if (fn && !label) return "mesh_block";
+            unsigned required = mx_subgroup_requirement(op);
+            if (required) {
+                uint32_t scope;
+                if (!label || wc != (op == SpvOpGroupNonUniformShuffle ? 6u : 5u) ||
+                    !mx_literal(s, p[3], &scope) || scope != SpvScopeSubgroup)
+                    return "mesh_subgroup_scope";
+                if (!(s->subgroup_caps & required)) return "mesh_capability";
+            }
             if ((op >= SpvOpIAdd && op <= SpvOpSMulExtended) ||
                 (op >= SpvOpIEqual && op <= SpvOpFUnordGreaterThanEqual) ||
                 (op >= SpvOpShiftRightLogical && op <= SpvOpBitwiseAnd)) {
@@ -304,6 +356,7 @@ static inline const char* mx_inventory(struct mx_stage* s, const uint32_t* w, si
             if (op == SpvOpBitcast && (!label || wc != 4)) return "mesh_bitcast";
             if (op == SpvOpSelect && (!label || wc != 6)) return "mesh_select";
             break;
+        }
         }
     }
     if (fn || !shader || !local || !s->functions || !s->b.u32) return "mesh_incomplete";
@@ -332,6 +385,19 @@ static inline const char* mx_identify(struct mx_stage* s) {
         if (id->has_set != id->has_binding || (id->has_set && !v)) return "mesh_descriptor";
         if (id->same_set && id->same_binding) return "mesh_binding_busy";
         if (id->iface && (!v || v[3] != SpvStorageClassInput)) return "mesh_interface";
+        if (id->subgroup) {
+            if (!id->iface || !s->subgroup_caps) return "mesh_builtin";
+            const uint32_t* ptr = mx_def(s, v[1], SpvOpTypePointer);
+            uint32_t type = ptr[3];
+            if (id->mask) {
+                const uint32_t* vec = mx_def(s, type, SpvOpTypeVector);
+                if (!vec || vec[3] != 4 || !(s->subgroup_caps & mx_subgroup_bit(SpvCapabilityGroupNonUniformBallot)))
+                    return "mesh_builtin";
+                type = vec[2];
+            }
+            const uint32_t* scalar = mx_def(s, type, SpvOpTypeInt);
+            if (!scalar || scalar[2] != 32) return "mesh_builtin";
+        }
         if (i == s->wg || i == s->lid) {
             uint32_t type = i == s->wg ? s->vec : s->b.u32;
             if (!type || !id->iface || !mx_pointer(s, v[1], SpvStorageClassInput, type)) return "mesh_builtin";
@@ -440,6 +506,8 @@ static inline void mx_barrier(struct mx_builder* b) {
 
 // A strided clear (src == 0) or copy. The structured loop uses SSA, so no additional
 // Function variables and no interaction with the translated shader's loop budget.
+// Lanes can take different trip counts. All reach the merge barrier before the
+// next fill or leader store, which also reconverges before the original body.
 static inline uint32_t mx_fill(struct mx_stage* s, uint32_t from, uint32_t lid, uint32_t dst, uint32_t src,
                                uint32_t words) {
     struct mx_builder* b = &s->b;
@@ -571,6 +639,9 @@ static inline void mx_globals(struct mx_stage* s, const uint32_t* w, uint32_t se
     }
     for (const uint32_t* p = w + 5; p < s->types; p += mx_wc(p)) {
         if ((mx_op(p) == SpvOpName || mx_op(p) == SpvOpDecorate) && p[1] == s->stage) continue;
+        // Ryujinx declares Arithmetic for vertex lane emulation even on compute.
+        // No arithmetic subgroup opcode can pass mx_result above.
+        if (mx_op(p) == SpvOpCapability && p[1] == SpvCapabilityGroupNonUniformArithmetic) continue;
         if (p == s->entry) {
             uint32_t op = *p + (n << 16);
             mx_append(&b->pre, &op, 1);

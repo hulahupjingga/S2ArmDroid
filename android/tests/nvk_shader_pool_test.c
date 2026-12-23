@@ -510,7 +510,7 @@ static int32_t fake_peek_compile(uint64_t session, uint64_t gen, s2a_direct_byte
     return fake_parallel_compile(session, gen, req, emit, sink);
 }
 s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_peek ? fake_peek_compile : fixture_parallel_compile ? fake_parallel_compile : fake_compile; }
-static int fixture_mesh, fixture_mesh_error;
+static int fixture_mesh, fixture_mesh_error, fixture_mesh_refusals;
 static nvn_gpu_stage fixture_mesh_fail_stage;
 uint32_t nvn_vk_lp_dynset_limit(void) { return fixture_mesh ? 8u : 0u; }
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, nvn_gpu_err *e) {
@@ -539,7 +539,10 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
             if (s->stage == NVN_GPU_SH_FS && s->layout && s->layout->nent >= 2)
                 CHECK(s->bytes == sizeof libpack_support_v2_frag_spv && !memcmp(s->blob, libpack_support_v2_frag_spv, s->bytes),
                       "mesh FS descriptor decorations remain unchanged");
-            if (s->stage == fixture_mesh_fail_stage && fixture_mesh_error) return (nvn_gpu_rc){fixture_mesh_error};
+            if (s->stage == fixture_mesh_fail_stage && fixture_mesh_error) {
+                fixture_mesh_refusals++;
+                return (nvn_gpu_rc){fixture_mesh_error};
+            }
         }
 #ifdef S2A_TEST_WARM_FOUT
         if (warm_fout_mode && s->stage == NVN_GPU_SH_FS) {
@@ -3648,8 +3651,14 @@ static int mesh_pool_test(void) {
     s2a_source_clear(); gs_source(1, 0, k[0]);
     CHECK(!mesh_source(3, 1, 0, again) && !mesh_source(4, 1, 0, again), "restore snapshots");
     int before = shader_load_count;
-    fixture_mesh_fail_stage = NVN_GPU_SH_FS;
+    fixture_mesh_fail_stage = NVN_GPU_SH_CS;
     fixture_mesh_error = NVN_GPU_E_UNSUPPORTED;
+    for (int i = 0; i < 200; ++i)
+        CHECK(rp_shader_resolve(&q, &p) < 0 && !p && !compiler_calls, "unsupported TS stays rejected");
+    CHECK(fixture_mesh_refusals == 1 && shader_load_count == before,
+          "cache deterministic TS refusal, backend attempts=%d", fixture_mesh_refusals);
+    rp_shader_reset();
+    fixture_mesh_fail_stage = NVN_GPU_SH_FS;
     for (int i = 0; i < 200; i++)
         CHECK(rp_shader_resolve(&q, &p) < 0 && !p && !compiler_calls, "unsupported FS stays rejected");
     CHECK(shader_load_count == before + 3 && shader_release_count == shader_load_count,
