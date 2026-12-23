@@ -270,8 +270,8 @@ static int mesh_prepare(nvn_gpu_cmd *cmd, const struct rp_prog *gp, const p_draw
         !m->ms_prog->is_compute || (m->ts && (!m->ts_prog || !m->ts_sh || m->ts_sh != m->ts_prog->sh[0] ||
                                               !m->ts_prog->is_compute))) return skip("mesh_program_incomplete", rec);
     struct nvk_mesh_xo_hdr h;
-    struct mesh_need need;
-    uint32_t tag;
+    struct mesh_need need = {0};
+    uint32_t tag = 0;
     if (!mesh_lookup(m, &tag, &need, rec)) return 0;
     const uint32_t bytes = mesh_layout(m, dr, need, &h);
     if (!bytes) return skip("mesh_exchange_capacity", rec);

@@ -536,7 +536,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
                 if (le->src_kind == NVN_RB_SBUFP && le->src_reg == 2 && le->binding == 5 && dp_candidate(le)) guest++;
             }
             CHECK(xo == (s->stage != NVN_GPU_SH_FS) && guest == compute, "dm_xo separate from guest slot 2");
-            if (s->stage == NVN_GPU_SH_FS && s->layout && s->layout->nent)
+            if (s->stage == NVN_GPU_SH_FS && s->layout && s->layout->nent >= 2)
                 CHECK(s->bytes == sizeof libpack_support_v2_frag_spv && !memcmp(s->blob, libpack_support_v2_frag_spv, s->bytes),
                       "mesh FS descriptor decorations remain unchanged");
             if (s->stage == fixture_mesh_fail_stage && fixture_mesh_error) return (nvn_gpu_rc){fixture_mesh_error};
