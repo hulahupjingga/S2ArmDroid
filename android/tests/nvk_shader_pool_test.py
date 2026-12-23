@@ -558,6 +558,71 @@ void main() {{
         print(f'PASS: {len(cases)} warm save/load cases and {len(mutants)} targeted mutations')
         return 0
 
+    if sys.argv[1:2] == ['--lp-alpha']:
+        flags = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if 'asan' in sys.argv else []
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/'alpha.frag'
+            src.write_text('''#version 450
+layout(location=0) out vec4 c;
+float coverage(float x) { return clamp(x * 0.5, 0.0, 1.0); }
+vec4 shade(vec3 rgb) { return vec4(rgb, coverage(rgb.g)); }
+void main() { c = shade(gl_FragCoord.xyz); }
+''')
+            spv, adapted = Path(tmp)/'raw.spv', Path(tmp)/'adapted.spv'
+            cmd = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else ['glslangValidator', '-V', '--target-env', 'vulkan1.1']
+            subprocess.run([*cmd, str(src), '-o', str(spv)], check=True)
+            subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spv)], check=True)
+            original_fs = subprocess.check_output(['spirv-dis', str(spv)])
+            assert original_fs.count(b'OpReturnValue') == 2 and original_fs.count(b'OpFunctionCall') == 2
+            vert, vs = Path(tmp)/'alpha.vert', Path(tmp)/'vs.spv'
+            vert.write_text('#version 450\nlayout(set=0,binding=0) uniform VS {vec4 p;} vp_c0; '
+                            'layout(location=0) in vec4 vin; void main(){gl_Position=vp_c0.p + vin;}')
+            subprocess.run([*cmd, str(vert), '-o', str(vs)], check=True)
+            early = Path(tmp)/'early.spv'
+            src.write_text(src.read_text().replace('layout(location', 'layout(early_fragment_tests) in; layout(location'))
+            subprocess.run([*cmd, str(src), '-o', str(early)], check=True)
+            subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(early)], check=True)
+            # 只在此夹具的 alpha 改写器里注入分配失败，覆盖 ID 表、路径栈、输出模块。
+            wrapped = Path(tmp)/'alpha_lib.c'
+            wrapped.write_text('''#include <stdlib.h>
+extern int alpha_oom;
+#define calloc(n, s) (alpha_oom && !--alpha_oom ? NULL : calloc((n), (s)))
+#define malloc(n) (alpha_oom && !--alpha_oom ? NULL : malloc(n))
+#include "libpack_alpha.h"
+#undef malloc
+#undef calloc
+#include "libpack_vk.c"
+''')
+            args = ('--lp-alpha', str(spv), str(adapted), str(vs), str(early))
+            env = {**os.environ, 'TMPDIR': tmp}
+            result = run('alpha', original, [*libs, wrapped], args=args, env=env,
+                         extra_flags=[*flags, '-DS2A_TEST_LP_ALPHA'])
+            rc = result.returncode
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            # 推演线程池只在首次使用时启动。每档独立进程，拒收测试也各从空缓存开始。
+            # 单函数出口能走整数附件改写，含 helper 的原模块会更早退出该改写。
+            simple = Path(tmp)/'simple.spv'
+            src.write_text('#version 450\nlayout(location=0) out vec4 c; void main(){c=vec4(0.5);}')
+            subprocess.run([*cmd, str(src), '-o', str(simple)], check=True)
+            subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(simple)], check=True)
+            for case in ('1', '2', '3', 'vin', 'int-rt', 'oom1', 'oom2', 'oom3', 'io'):
+                result = subprocess.run([str(out/'alpha'), '--lp-alpha', str(simple), str(Path(tmp)/case),
+                                         str(vs), str(early), case], env=env, timeout=30)
+                rc |= result.returncode
+            if rc:
+                return rc
+            assert not list(Path(tmp).rglob('*.program')), 'alpha wrote a disk program'
+            outputs = list(Path(tmp).glob('adapted.spv.*'))
+            assert len(outputs) == 5, 'expected first use, warm rebuild, and three depth/window combinations'
+            for module in outputs:
+                subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(module)], check=True)
+                rewritten = subprocess.check_output(['spirv-dis', str(module)])
+                assert rewritten.count(b'OpReturnValue') == 2 and rewritten.count(b'OpFunctionCall') == 2
+                assert rewritten.count(b'OpKill') == 1 and b'OpFOrdNotEqual' in rewritten
+            assert len({module.read_bytes() for module in outputs}) == 1, 'all runtime fragment modules must match'
+        return 0
+
     if sys.argv[1:] == ['--lp-output']:
         shader = ROOT/'android/tests/vk/shaders/libpack_mrt_outputs.frag'
         compiler = shutil.which('glslc')
@@ -859,7 +924,7 @@ void main() {{
             #   红不红看栈上垃圾（12-17 #3290 把 draw.attr_types 送进库件准入后，垃圾类型被拒收，变异体漏网）
             ('tf-uses-lib', (('if (!bytes && !s->tf_on && libpack_fetch(', 'if (!bytes && libpack_fetch('),
                              ('    if (!bytes && !s->tf_on) {\n        draw = libpack_draw(&s->f);', '    if (!bytes) {\n        draw = libpack_draw(&s->f);'),
-                             ('    if (tf_on) return LIBPACK_OTHER_STATE;\n', '')), None,
+                             ('if (tf_on || (gate & ~', 'if ((void)tf_on, (gate & ~')), None,
              'transform feedback on bypasses the library'),
             ('memo-off', 'const int memo_ok = stages != 0x7u;', 'const int memo_ok = 0;',
              'libpack memo: the same stage keys are served from the memo'),
@@ -891,19 +956,19 @@ void main() {{
 
     if sys.argv[1:] == ['--lp-gate-mutants']:
         # 负对照：出包预编库状态闸（libpack_gate_mask）与读数各撤一处，--lp-gate 必红。
-        #   五条闸各撤一位：被撤的那一条不再挡下，库里明明有的程序被取走，「库没被查」的断言红；
+        #   五条闸各撤一位：透明测试丢失支撑缓冲，其余错误放行；
         #   直方图的两处累加、闸位集合落到快照上、并列时取位集合小的在前，各撤 / 改一处：读数那一行红。
         code = original.read_text()
         gate_lines = (
             ('depth', '    if (g->depth_mode && !depth_clip_cap()) m |= LPG_DEPTH;\n', "gate case 'depth mode' #0: library not used"),
-            ('alpha', '    if (g->alpha_test_compare && strcmp(g->alpha_test_compare, "Always")) m |= LPG_ALPHA;\n', "gate case 'alpha test' #0: library not used"),
+            ('alpha', '    if (g->alpha_test_compare && strcmp(g->alpha_test_compare, "Always")) m |= LPG_ALPHA;\n', "gate case 'alpha test' #0: alpha support is bound"),
             ('a2c', '    if (g->alpha_to_coverage_enable) m |= LPG_A2C;\n', "gate case 'alpha to coverage' #0: library not used"),
             ('dual', '    if (g->dual_source_blend) m |= LPG_DUAL;\n', "gate case 'dual source blend' #0: library not used"),
             ('unaligned', '    if (g->has_unaligned_ssbo && g->unaligned_ssbo) m |= LPG_UNALIGNED;', "gate case 'unaligned storage, slot the program uses (fs)' #0: library not used"),
         )
         cases = [(f'gate-{n}-dropped', old, ('    (void)0;' if n == 'unaligned' else ''), exp) for n, old, exp in gate_lines]
         cases += [
-            ('snap-not-counted', '    atomic_fetch_add_explicit(&g_lp_gate_snap[s->lp_gate], 1, memory_order_relaxed);\n', '', 'gate readout line'),
+            ('snap-not-counted', '        atomic_fetch_add_explicit(&g_lp_gate_snap[s->lp_gate], 1, memory_order_relaxed);\n', '', 'gate readout line'),
             ('live-not-counted', '        atomic_fetch_add_explicit(&g_lp_gate_live[s->lp_gate], 1, memory_order_relaxed);\n', '', 'gate readout line'),
             ('gate-not-on-snapshot', '    s->lp_gate = libpack_gate_mask(&s->f.gfx);',
              '    s->lp_gate = 0;', "library not used"),
@@ -1312,7 +1377,7 @@ void main() {{
             ('last-table-never-built', 'if (posix_memalign(&p, 64, sizeof *t)) return 0;',
              'if (1 || posix_memalign(&p, 64, sizeof *t)) return 0;', 1, 'coexist in the fast table'),
             # 结果合并（#1355）前台路径：每一道判据撤一次，对应的用例必须变红
-            ('alias-fg-disabled', '    if (alias_on()) {\n        int a_adopted = 0;', '    if (0 && alias_on()) {\n        int a_adopted = 0;', 1,
+            ('alias-fg-disabled', '    if (!runtime_alpha && alias_on()) {\n        int a_adopted = 0;', '    if (0 && !runtime_alpha && alias_on()) {\n        int a_adopted = 0;', 1,
              'same result -> same program object'),
             ('alias-result-ignored', 'memcpy(head, res, 32); n += 32;', 'memset(head, 0, 32); n += 32;', 1,
              'different result is not merged'),

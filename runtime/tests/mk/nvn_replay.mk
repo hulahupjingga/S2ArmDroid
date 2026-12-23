@@ -45,6 +45,7 @@ native-test-nvn_replay:
 	timeout 30 $(BUILD)/tests/t_nvn_replay --land-missing-write
 	T_VIEW_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --ubo-dirty-split   # 数的是每笔绘制向后端取视图 / 采样器的次数：固定备忘关档（缺省开后备忘会接住一部分取用，次数不再是脏位拆分本身的读数）；备忘对不对由下面 T_VIEW_REUSE=2 整套逐次比对管
 	timeout 30 $(BUILD)/tests/t_nvn_replay --bind-only
+	T_BIND_PART=1 timeout 30 $(BUILD)/tests/t_nvn_replay --alpha-support
 	timeout 30 $(BUILD)/tests/t_nvn_replay --bindless-inc
 	@out=$$(mktemp); trap 'rm -f "$$out"' EXIT; rc=0; \
 	  S2A_TEST_WITHDRAW_BINDLESS_INC=1 timeout 30 $(BUILD)/tests/t_nvn_replay --bindless-inc > "$$out" 2>&1 || rc=$$?; \

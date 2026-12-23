@@ -514,9 +514,11 @@ struct lp_spv_bindings {
     int count, overflow, support, support_is_ubo, uses_nonzero_set;
 };
 struct lp_stage_contract {
+    enum s2a_libpack_alpha_failure alpha_failure;
     struct lp_emitted_bindings emitted;
     struct lp_spv_bindings declared;
     char key[17], json_name[12], spv_name[12];
+    int zero_busy;   // VS 已占用绑定 0，新增 FS 支撑缓冲须走本阶段空槽
     int window_fixed;   // 本段的存储缓冲窗口掩码已按设备对齐固化（程序按「基址可能不对齐」的语义翻译）
 };
 
@@ -1257,6 +1259,7 @@ static int lp_stage_ssbo_window(struct s2a_jv top, const struct s2a_libpack_gfx 
 }
 
 #include "libpack_fout.h"
+#include "libpack_alpha.h"
 #include "libpack_c0_reads.h"
 #include "spirv_vs_depth.h"
 
@@ -1298,8 +1301,10 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
     uint8_t *jb = NULL, *spv = NULL; size_t jn = 0, sn = 0;
     char gw[192] = "";
     int rc = s2a_libpack_get(lp, key, kjson, &jb, &jn, gw, sizeof gw);
+    if (rc == S2A_LIBPACK_MISS) contract->alpha_failure = S2A_LIBPACK_ALPHA_ABSENT;
     if (rc != S2A_LIBPACK_HIT) { if (why && why_size) snprintf(why, why_size, "%s %s: %s", khex, jname, gw[0] ? gw : "absent"); free(jb); return rc; }
     rc = s2a_libpack_get(lp, key, kspv, &spv, &sn, gw, sizeof gw);
+    if (rc == S2A_LIBPACK_MISS) contract->alpha_failure = S2A_LIBPACK_ALPHA_ABSENT;
     if (rc != S2A_LIBPACK_HIT) { if (why && why_size) snprintf(why, why_size, "%s %s: %s", khex, sname, gw[0] ? gw : "absent"); free(jb); free(spv); return rc; }
     struct s2a_jv top = { (const char *)jb, jn };
     int out = -1;
@@ -1454,14 +1459,55 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             }
             if (gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 1;
         }
+        // 窗口掩码已固化，整数输出和整池改写也已完成。只在最终的浮点出口插入测试。
+        int alpha = 0;
+        if (nvn == 1 && gfx && gfx->runtime_alpha) {
+            alpha = lp_adapt_alpha(&spv, &sn, contract->zero_busy);
+            if (alpha <= 0) {
+                // 整数附件及整池特化会改变被分析的模块，不能据此否定同阶段键的其他绘制。
+                if (alpha == LP_ALPHA_REJECT_STRUCTURAL && !gfx->color_outputs && !any_pool)
+                    contract->alpha_failure = S2A_LIBPACK_ALPHA_STRUCTURAL;
+                if (alpha == LP_ALPHA_OOM) lp_fail(why, why_size, "%s %s runtime alpha out of memory", khex, sname);
+                else lp_fail_reflect(why, why_size, "%s %s unsupported runtime alpha test", khex, sname);
+                goto done;
+            }
+            // 解析器要求完整编译器 ABI，不能用 16 字节截断同程序其他阶段的支撑缓冲。
+            if (*support_bytes < SUPPORT_DEFAULT_BYTES) *support_bytes = SUPPORT_DEFAULT_BYTES;
+        }
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;
+        }
+        if (alpha) {
+            // 新建或未命名的 (0,0) 没有 OpName。改写已经核实 Block、偏移和向量类型。
+            declared->support = alpha - 1;
+            declared->support_is_ubo = 1;
+            if (declared->overflow || emitted->count > LP_STAGE_BINDINGS) {
+                lp_fail_reflect(why, why_size, "%s alpha binding overflow", khex); goto done;
+            }
+            int has_support = 0;
+            for (int j = 0; j < emitted->count; j++) {
+                const struct lp_emitted_binding *b = &emitted->entry[j];
+                if ((b->number == (uint32_t)declared->support) != (b->owner == LP_BINDING_SUPPORT) ||
+                    (b->owner == LP_BINDING_SUPPORT && has_support)) {
+                    lp_fail_reflect(why, why_size, "%s conflicting alpha binding", khex); goto done;
+                }
+                if (b->owner == LP_BINDING_SUPPORT) has_support = 1;
+            }
+            // 按实际发出的条目补齐。被跳过的 Metal 反射行不能代替 Vulkan 支撑缓冲。
+            if (!has_support) {
+                if (emitted->count == LP_STAGE_BINDINGS) {
+                    lp_fail_reflect(why, why_size, "%s no free alpha binding", khex); goto done;
+                }
+                lp_emit_support(binds, bind_sep, declared->support, 0);
+                lp_record_binding(emitted, declared->support, LP_BINDING_SUPPORT);
+            }
         }
         if (!emitted->uses_v2) {
             // v1 沿用按反射核对和补写。若另一段选了 v2，整份合成时会重新核对实际发出记录。
             for (int i = 0; i < declared->count; i++) {
                 uint32_t binding = declared->number[i];
+                if (alpha && binding == (uint32_t)declared->support) continue;
                 int skipped = 0;
                 if (lp_json_has_binding(top, stage_no, binding, &skipped)) continue;
                 if (pool_binding >= 0 && !skipped && !emitted->c0_count && lp_pool_c0(spv, sn, stage_no, binding)) {
@@ -1614,6 +1660,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
                            uint8_t **json, size_t *json_len, char *why, size_t why_size) {
     struct s2a_libpack *lp = (struct s2a_libpack *)lp_c;
     g_lp_why = S2A_LIBPACK_WHY_NONE;
+    if (gfx && gfx->alpha_failure) *gfx->alpha_failure = S2A_LIBPACK_ALPHA_NONE;
     if (!lp || !lp->p.idx || !keys || !json || !json_len || !stages) return S2A_LIBPACK_INVALID;
     if (gfx && gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 0;
     *json = NULL; *json_len = 0;
@@ -1625,6 +1672,10 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         if (why && why_size) snprintf(why, why_size, "stages=0x%x is not a vs, vs+fs or vs+gs+fs program", stages);
         if (count) atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
+    }
+    if (gfx && gfx->runtime_alpha && !(stages & 2u)) {
+        if (count) atomic_fetch_add(&g_rejects, 1);
+        return lp_fail(why, why_size, "alpha_program_without_fs");
     }
     if (gfx && gfx->zremap && stages != 0x1 && stages != 0x3) {   // 叠存储窗口可以：两段改写互不相干（顶点段 Position.z / 具名窗口掩码常量）
         if (count) atomic_fetch_add(&g_rejects, 1);
@@ -1647,6 +1698,8 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         }
     }
     int worst = S2A_LIBPACK_HIT;
+    enum s2a_libpack_alpha_failure alpha_failure = S2A_LIBPACK_ALPHA_NONE;
+    int intrinsic = 1;
     struct jw st = {0}, bd = {0};
     int sep = 0, uses_v2 = 0; uint32_t got = 0, support = 0;
     // 按 NVN 阶段号（vs=0 fs=1 gs=2 tcs=3 tes=4 cs=5）定长取下标：keys[] 与 contracts[] 同为全部阶段号一份，
@@ -1655,10 +1708,24 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     for (unsigned nvn = 0, idx = 0; nvn < sizeof contracts / sizeof contracts[0] && idx < LP_NVN_STAGES; nvn++) {
         if (!(stages & (1u << nvn))) continue;
         char sw[192] = "";
+        if (nvn == 1 && gfx && gfx->runtime_alpha) {
+            const struct lp_stage_contract *vs = &contracts[0];
+            if (vs->declared.overflow || vs->emitted.count > LP_STAGE_BINDINGS) {
+                worst = lp_fail_reflect(why, why_size, "VS bindings too numerous for alpha");
+                goto out;
+            }
+            for (int j = 0; j < vs->declared.count; ++j)
+                contracts[1].zero_busy |= vs->declared.number[j] == 0;
+            for (int j = 0; j < vs->emitted.count; ++j)
+                contracts[1].zero_busy |= vs->emitted.entry[j].number == 0;
+        }
         int rc = lp_stage_emit(lp, keys[idx], nvn, 0, gs_topology, 0, gfx, &st, &bd, &sep, &got, &support, &uses_v2,
                                &contracts[nvn], sw, sizeof sw);
         idx++;
         if (rc == 0) continue;
+        // 多段同时失败时，任何一个状态或临时错误都禁止按阶段键缓存这次结论。
+        if (!contracts[nvn].alpha_failure) intrinsic = 0;
+        else alpha_failure = contracts[nvn].alpha_failure;
         // 半程序不命中：任一所需阶段拿不到，整个程序按该段的 miss/reject 计
         //   （reject 优先于 miss：有一个坏段就说明库有问题，不是“库没有”）
         if (why && why_size) snprintf(why, why_size, "%s", sw);
@@ -1674,6 +1741,8 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         }
     }
     if (worst != S2A_LIBPACK_HIT || got != stages) {
+        if (gfx && gfx->runtime_alpha && gfx->alpha_failure && intrinsic && !st.oom && !bd.oom)
+            *gfx->alpha_failure = alpha_failure;
         if (worst == S2A_LIBPACK_HIT) worst = S2A_LIBPACK_MISS;   // 阶段位图对不上 = 库没有，miss
         goto out;
     }

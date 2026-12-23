@@ -135,7 +135,18 @@ const char *nvn_plat_dir(int which) {
 }
 static int fixture_warm_nowindow, fixture_warm_capture, fixture_no_libpack;
 static int fixture_no_disk_cache;   // 只关程序盘缓存（句柄坐标缓存不看这个开关）
+#ifdef S2A_TEST_LP_ALPHA
+static const char *alpha_case;
+static pthread_t alpha_submit;
+static _Atomic int alpha_hold;
+int alpha_oom;
+#endif
 int nvn_plat_flag(const char *name, int dflt) {
+#ifdef S2A_TEST_LP_ALPHA
+    // 后台取库在持有库锁之前停住，确保所有订阅都发生在第一次查库完成之前。
+    if (atomic_load(&alpha_hold) && !pthread_equal(pthread_self(), alpha_submit) && !strcmp(name, "no_libpack"))
+        while (atomic_load(&alpha_hold)) usleep(100);
+#endif
     if (!strcmp(name, "no_disk_cache") && fixture_no_disk_cache) return 1;
     if (!strcmp(name, "nvk_prog_warm_fast") && fixture_note_off) return 0;
     if (!strcmp(name, "nvk_prog_canon_key") && fixture_canon_off) return 0;
@@ -506,10 +517,43 @@ static int32_t fake_peek_compile(uint64_t session, uint64_t gen, s2a_direct_byte
     }
     return fake_parallel_compile(session, gen, req, emit, sink);
 }
-s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_peek ? fake_peek_compile : fixture_parallel_compile ? fake_parallel_compile : fake_compile; }
+#ifdef S2A_TEST_LP_ALPHA
+static const unsigned alpha_ops[] = {2, 5, 6};
+static const char *const alpha_names[] = {"Less", "Greater", "NotEqual"};
+static int alpha_fg, alpha_bg, alpha_seen[3];
+static int32_t alpha_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req, s2a_direct_emit_fn emit, void *sink) {
+    // fake_compile 共用请求和结果缓冲。只串行化替身记录，生产捕获、排队、发布照常并发。
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    int32_t rc = fake_compile(session, gen, req, emit, sink);
+    if (pthread_equal(pthread_self(), alpha_submit)) alpha_fg++; else alpha_bg++;
+    for (int i = 0; i < 3; ++i) {
+        char cmp[64], ref[64];
+        snprintf(cmp, sizeof cmp, "\"alphaTestCompare\":\"%s\"", alpha_names[i]);
+        snprintf(ref, sizeof ref, "\"alphaTestReference\":%.9g", (i + 1) * 0.25);
+        if (strstr(captured, cmp) && strstr(captured, ref)) alpha_seen[i]++;
+    }
+    pthread_mutex_unlock(&mu);
+    return rc;
+}
+#endif
+s2a_direct_compile_fn s2a_direct_bound_compile_any(void) {
+#ifdef S2A_TEST_LP_ALPHA
+    if (fixture_peek_threads) return alpha_compile;
+#endif
+    return fixture_peek ? fake_peek_compile : fixture_parallel_compile ? fake_parallel_compile : fake_compile;
+}
+static const char *alpha_spv, *alpha_vs, *alpha_early, *alpha_out;
+static unsigned alpha_kills;
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, nvn_gpu_err *e) {
     (void)e;
     if (fake_gs_success && (unsigned)s->stage < 6) {
+#ifdef S2A_TEST_LP_ALPHA
+        if (fixture_peek_threads) {   // 并发用例不写串行夹具的装载计数和模块文件
+            *o = (nvn_gpu_shader)(uintptr_t)(s->stage + 1);
+            return (nvn_gpu_rc){NVN_GPU_OK};
+        }
+#endif
 #ifdef S2A_TEST_WARM_FOUT
         if (warm_fout_mode && s->stage == NVN_GPU_SH_FS) {
             struct s2a_frag_outputs out = {0};
@@ -517,6 +561,19 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
             fixture_fragment_outputs = out;
         }
 #endif
+        if (alpha_out && s->stage == NVN_GPU_SH_FS) {
+            alpha_kills = 0;
+            const uint32_t *w = s->blob;
+            for (size_t i = 5; i < s->bytes / 4 && w[i] >> 16; i += w[i] >> 16)
+                alpha_kills += (w[i] & 65535) == 252;
+            if (alpha_kills) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s.%d", alpha_out, gs_loads[NVN_GPU_SH_FS]);
+                FILE *f = fopen(path, "wb");
+                CHECK(f && fwrite(w, 1, s->bytes, f) == s->bytes, "save actual backend module");
+                if (f) fclose(f);
+            }
+        }
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
         if (s->stage == NVN_GPU_SH_CS && s->layout) { vc_layout_n = s->layout->nent < 16 ? s->layout->nent : 16; memcpy(vc_layout, s->layout->ent, vc_layout_n * sizeof *vc_layout); }
         *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : (int)s->stage + 1);
@@ -4329,7 +4386,237 @@ static void ssbo_cost_counts(unsigned long long *reads, unsigned long long *hits
     *reads = *hits = 0;
     if (p) sscanf(p, "判定读库 %llu 次、命中缓存 %llu 次", reads, hits);
 }
-static int lp_gate_test(void) {
+// 从冷键开始，连首次拒收 / 缺件也要在推演线程以真实比较和阈值现编。逐次等回调后才读编译替身。
+static void alpha_peek_fallback(const struct rp_shader_req *q, const uint8_t fs[8], int missing) {
+    const char *kind = missing ? "missing" : "early";
+    const uint64_t misses = s2a_libpack_misses(), rejects = s2a_libpack_rejects();
+    const int calls = compiler_calls;
+    int bg = 0, fg = 0;
+    memcpy(rp_S.skey[1], fs, 8);
+    for (int i = 0; i < 3; i++) {
+        rp_S.color.alpha_func = i ? 5 : 2;
+        rp_S.alpha_ref = (i + 1) * 0.25f;
+        static struct rp_state local;
+        local = rp_S;
+        struct pk_done d = {0};
+        const struct rp_prog *p = NULL;
+        captured[0] = 0;
+        CHECK(rp_shader_peek(&local, q, &p) == 1, "%s peek %d is cold", kind, i);
+        CHECK(!rp_shader_peek_fetch(&local, q, pk_cb, &d) && pk_wait(&d, 3000), "%s peek %d completed", kind, i);
+        CHECK(!rp_shader_peek(&local, q, &p) && p && p == d.p, "%s peek %d hits before submit", kind, i);
+        CHECK(!rp_shader_resolve(q, &p) && p && !p->lib_sourced && d.p == p, "%s peek %d published exact program", kind, i);
+        CHECK(compiler_calls == calls + i + 1, "%s ref %d compiles once", kind, i);
+        if (pthread_equal(last_compiler_thread, pthread_self())) fg++; else bg++;
+        char ref[80];
+        snprintf(ref, sizeof ref, "\"alphaTestReference\":%.9g", (double)local.alpha_ref);
+        CHECK(strstr(captured, i ? "\"alphaTestCompare\":\"Greater\"" : "\"alphaTestCompare\":\"Less\"") &&
+              strstr(captured, ref), "%s peek %d preserves compare and ref", kind, i);
+    }
+    const uint64_t nm = s2a_libpack_misses() - misses, nr = s2a_libpack_rejects() - rejects;
+    printf("alpha peek %s bg=%d fg=%d misses=%llu rejects=%llu\n", kind, bg, fg, (unsigned long long)nm, (unsigned long long)nr);
+    CHECK(bg == 3 && !fg, "%s compiles all three refs in background", kind);
+    CHECK(nm == (unsigned)missing && nr == (unsigned)!missing, "%s probes LibPack only once", kind);
+}
+
+#ifdef S2A_TEST_LP_ALPHA
+static void alpha_batch(const struct rp_shader_req *q, const uint8_t fs[8], const char *kind, int count, int hit) {
+    struct pk_done d[130] = {0};
+    const struct rp_prog *p = NULL;
+    const uint64_t hits = s2a_libpack_hits(), misses = s2a_libpack_misses(), rejects = s2a_libpack_rejects();
+    alpha_bg = alpha_fg = 0;
+    memset(alpha_seen, 0, sizeof alpha_seen);
+    memcpy(rp_S.skey[1], fs, 8);
+    atomic_store(&alpha_hold, 1);
+    for (int i = 0; i < count; ++i) {
+        static struct rp_state local;
+        local = rp_S;
+        local.color.alpha_func = alpha_ops[i % 3];
+        local.alpha_ref = (i % 3 + 1) * 0.25f;
+        CHECK(rp_shader_peek(&local, q, &p) == 1, "%s cold peek %d", kind, i);
+        CHECK(!rp_shader_peek_fetch(&local, q, pk_cb, &d[i]), "%s enqueue %d", kind, i);
+    }
+    if (count == 129)
+        CHECK(rp_shader_peek_fetch(&rp_S, q, pk_cb, &d[count]) < 0, "%s full subscriber table", kind);
+    atomic_store(&alpha_hold, 0);
+    for (int i = 0; i < count; ++i) CHECK(pk_wait(&d[i], 3000), "%s callback %d", kind, i);
+    for (int i = 0; i < 3; ++i) {
+        rp_S.color.alpha_func = alpha_ops[i];
+        rp_S.alpha_ref = (i + 1) * 0.25f;
+        CHECK(!rp_shader_peek(&rp_S, q, &p) && p && p == d[i].p, "%s published before submit %d", kind, i);
+        CHECK(!rp_shader_resolve(q, &p) && p && p->lib_sourced == hit && p == d[i].p, "%s exact callback %d", kind, i);
+        CHECK(alpha_seen[i] == !hit, "%s exact compare and reference %d", kind, i);
+    }
+    for (int i = 3; i < count; ++i) CHECK(d[i].p && d[i].p == d[i % 3].p, "%s duplicate %d", kind, i);
+    CHECK(!d[count].done, "%s rejected subscription has no callback", kind);
+    printf("alpha batch threads=%d %s jobs=%d bg=%d fg=%d exact=%d/%d/%d\n", fixture_peek_threads, kind,
+           count, alpha_bg, alpha_fg, alpha_seen[0], alpha_seen[1], alpha_seen[2]);
+    CHECK(alpha_bg == (hit ? 0 : 3) && !alpha_fg, "%s background compiles only", kind);
+    CHECK(s2a_libpack_hits() - hits == (unsigned)hit &&
+          s2a_libpack_misses() - misses == (unsigned)(!hit && fs != gate_key_fssb) &&
+          s2a_libpack_rejects() - rejects == (unsigned)(fs == gate_key_fssb), "%s probes only once", kind);
+}
+static void alpha_regression(const char *dir) {
+    struct rp_shader_req q = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
+    const struct rp_prog *p = NULL;
+    fixture_peek_threads = atoi(alpha_case);
+    fixture_used_slots = 0;
+    fake_reg_changes = 0;
+    alpha_submit = pthread_self();
+    CHECK(!nvk_shader_open(), "open alpha regression session");
+    if (fixture_peek_threads) {
+        uint8_t absent[8];
+        gs_source(1, 4, absent);
+        CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced, "prime profile before alpha batch");
+        rp_S.color.alpha_func = alpha_ops[0];
+        alpha_batch(&q, gate_key_fssb, "early", 3, 0);
+        alpha_batch(&q, absent, "missing", 3, 0);
+        alpha_batch(&q, gate_key_fsjson, "missing-spv", 129, 0);
+        alpha_batch(&q, gate_key_fs, "success", 129, 1);
+        rp_shader_reset();
+        char threads[64];
+        snprintf(threads, sizeof threads, "推演取库线程 %d 条", fixture_peek_threads);
+        CHECK(strstr(last_fupar, threads), "actual peek thread count %d", fixture_peek_threads);
+        return;
+    }
+    rp_S.nattr = 1;
+    rp_S.attr[0].fmt = !strcmp(alpha_case, "vin") ? NVN_FORMAT_R32UI : NVN_FORMAT_RGBA8;
+    if (!strcmp(alpha_case, "int-rt")) q.rt_format[0] = NVN_FORMAT_RGBA8UI;
+    if (!strncmp(alpha_case, "oom", 3)) alpha_oom = atoi(alpha_case + 3);
+    char shard[640], held[640];
+    int io = !strcmp(alpha_case, "io");
+    if (io) {
+        snprintf(shard, sizeof shard, "%s/lib.000.pak", dir);
+        snprintf(held, sizeof held, "%s/held.pak", dir);
+        CHECK(!rename(shard, held), "keep the index but temporarily withhold the shard");
+    }
+    rp_S.color.alpha_func = 2;
+    rp_S.alpha_ref = 0.875f;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 1 &&
+          s2a_libpack_rejects() == 1 && !alpha_oom, "%s first request rejected once", alpha_case);
+    if (io) CHECK(!rename(held, shard), "restore the shard in the same session");
+    rp_S.attr[0].fmt = NVN_FORMAT_RGBA8;
+    q.rt_format[0] = NVN_FORMAT_RGBA8;
+    int hits = 0, calls = compiler_calls;
+    for (int i = 0; i < 8; ++i) {
+        rp_S.alpha_ref = (i + 1) / 16.0f;
+        if (!rp_shader_resolve(&q, &p) && p && p->lib_sourced && alpha_kills == 1) hits++;
+    }
+    printf("alpha recovery %s hits=%d/8 live=%d\n", alpha_case, hits, compiler_calls - calls);
+    CHECK(hits == 8 && compiler_calls == calls, "%s does not poison later draws", alpha_case);
+    rp_shader_reset();
+}
+#endif
+
+// 真容器、收编、发布与缓存，后端替身逐次记录收到的片元字节。
+static void alpha_cache_test(const char *root) {
+    struct rp_shader_req q = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
+    const struct rp_prog *first = NULL, *p = NULL;
+    compiler_calls = 0;
+    setenv("S2A_DIRECT_CACHE_DIR", root, 1);
+    setenv("S2A_PW_TEST_DIR", root, 1);
+    fake_reg_changes = 0;
+    fixture_used_slots = 0;   // 用整阶段地址判断，另测有窗口 ABI 的空槽变体
+    CHECK(!nvk_shader_open(), "alpha session opens");
+    const uint64_t hits = s2a_libpack_hits(), fast = nvk_shader_gfx_fast_hits();
+    for (int i = 0; i < 47; i++) {
+        rp_S.color.alpha_func = 1 + i % 7;
+        rp_S.alpha_ref = i == 0 ? 0.917953014f : i == 1 ? 0.775084615f : i / 48.0f;
+        CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced, "alpha frame %d uses LibPack", i);
+        if (!i) first = p;
+        CHECK(p == first && gs_loads[NVN_GPU_SH_FS] == 1 && !compiler_calls, "shared alpha program frame %d", i);
+        CHECK(!rp_shader_peek(&rp_S, &q, &p) && p == first, "alpha peek agrees at frame %d", i);
+    }
+    CHECK(nvk_shader_gfx_fast_hits() == fast + 46, "46 alpha changes hit the fast table");
+    CHECK(s2a_libpack_hits() == hits + 1 && alpha_kills == 1, "one adaptation with discard");
+    CHECK(first && first->support_bytes >= 16 && first->nent[1] == 1 &&
+          first->ent[1][0].src_kind == NVN_RB_SUPPORT && first->ent[1][0].binding == 4,
+          "alpha binding reaches fragment layout without aliasing vertex c0");
+    if (!first) return;
+    uint8_t identity[32];
+    memcpy(identity, first->identity, sizeof identity);
+    CHECK(!s2a_program_cache_drain(5000), "alpha disk queue drained");
+    nvk_prog_warm_save();
+    rp_S.color.alpha_func = 8;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p != first && p->lib_sourced &&
+          !alpha_kills && gs_loads[NVN_GPU_SH_FS] == 2 && !compiler_calls, "Always stays unmodified");
+    rp_S.color.alpha_func = 6; rp_S.alpha_ref = 0.125f;
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && !compiler_calls, "return to alpha after Always");
+    unsetenv("S2A_DIRECT_CACHE_DIR");
+    uint8_t absent[8];
+    gs_source(1, 4, absent);
+    alpha_peek_fallback(&q, gate_key_fssb, 0);
+    alpha_peek_fallback(&q, absent, 1);
+    compiler_calls = 0;
+    // 换到 EarlyFragmentTests 模块，反复切换比较方式和阈值。不能命中成功的运行时变体或前一次现编。
+    memcpy(rp_S.skey[1], gate_key_fssb, 8);
+    const struct rp_prog *live[3] = {0};
+    const char *names[] = {"Less", "Greater", "Greater"};
+    for (int i = 0; i < 3; ++i) {
+        rp_S.color.alpha_func = i ? 5 : 2;
+        rp_S.alpha_ref = i < 2 ? 0.125f : 0.625f;
+        captured[0] = 0;
+        CHECK(!rp_shader_resolve(&q, &live[i]) && live[i] && !live[i]->lib_sourced &&
+              compiler_calls == i + 1, "alpha refusal compiles exact request %d", i);
+        char name[80], ref[80];
+        snprintf(name, sizeof name, "\"alphaTestCompare\":\"%s\"", names[i]);
+        snprintf(ref, sizeof ref, "\"alphaTestReference\":%.9g", (double)rp_S.alpha_ref);
+        CHECK(strstr(captured, name) && strstr(captured, ref), "fallback preserves compare and ref %d", i);
+    }
+    rp_S.alpha_ref = 0.125f;
+    CHECK(!rp_shader_resolve(&q, &p) && p == live[1] && compiler_calls == 3, "fallback identity is reusable");
+    memcpy(rp_S.skey[1], gate_key_fs, 8);
+    CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 3, "refusal cannot poison other stages");
+    rp_shader_reset();
+    struct nvk_prog_rec rec = {0};
+    CHECK(nvk_prog_warm_load() == 1 && nvk_prog_warm_take(&rec) && !memcmp(identity, rec.identity, 32),
+          "one canonical runtime alpha identity survives save and load");
+    alpha_kills = 0;
+    CHECK(!nvk_prog_warm_build(&rec) && alpha_kills == 1, "warm build retains discard");
+    const int loads = gs_loads[NVN_GPU_SH_FS];
+    rp_S.color.alpha_func = 4; rp_S.alpha_ref = 0.9375f;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !memcmp(identity, p->identity, 32) &&
+          gs_loads[NVN_GPU_SH_FS] == loads && compiler_calls == 3, "warm alpha adopted without rebuild");
+    // 取库状态键也要区分深度、窗口及组合。开窗用无存储访问但带窗口 ABI 的两段。
+    const struct rp_prog *variants[4] = {p};
+    for (int mask = 1; mask <= 3; mask++) {
+        fixture_depth_zero = !(mask & 1);
+        gc_ssbo_set(1, 0, mask & 2 ? 0x10001 : 0);
+        CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && alpha_kills == 1 &&
+              p->z_raw == !(mask & 1) && compiler_calls == 3, "alpha + depth/window mask %d", mask);
+        for (int j = 0; j < mask; j++)
+            CHECK(p != variants[j], "alpha mask %d distinct from %d", mask, j);
+        variants[mask] = p;
+        rp_S.alpha_ref += 0.01f;
+        CHECK(!rp_shader_resolve(&q, &p) && p == variants[mask], "alpha mask %d reuses program", mask);
+    }
+    gc_depth_off(); gc_ssbo_off();
+    // 换局后同键重新查；换深度状态也必须重新查，回到原状态不能又查一次。
+    alpha_peek_fallback(&q, gate_key_fssb, 0);
+    alpha_peek_fallback(&q, absent, 1);
+    uint64_t misses = s2a_libpack_misses();
+    gc_depth_on();
+    rp_S.alpha_ref = 0.125f;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && s2a_libpack_misses() == misses + 1,
+          "alpha negative cache separates depth state");
+    gc_depth_off();
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && s2a_libpack_misses() == misses + 1,
+          "alpha negative cache survives another depth state");
+    gc_ssbo_on();
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && s2a_libpack_misses() == misses + 2,
+          "alpha negative cache separates SSBO window state");
+    gc_ssbo_off();
+    // 用另一条路径重开同一份库，避免改变库内容和阶段键。
+    char other[512];
+    snprintf(other, sizeof other, "%s/.", root);
+    setenv("S2A_SHADER_REVISION_ROOT", other, 1);
+    rp_S.alpha_ref = 0.875f;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && s2a_libpack_misses() == misses + 3,
+          "alpha negative cache invalidated by library change");
+    setenv("S2A_SHADER_REVISION_ROOT", root, 1);
+    unsetenv("S2A_PW_TEST_DIR");
+}
+
+static int lp_gate_test(int peek_only) {
     extern void nvk_shader_test_gate_line(char *out, size_t n);
     extern void nvk_shader_test_gate_probe_line(char *out, size_t n);
     extern void nvk_shader_test_ssbo_line(char *out, size_t n);
@@ -4357,12 +4644,18 @@ static int lp_gate_test(void) {
     snprintf(dir, sizeof dir, "%s/shaders/direct", root); mkdir(dir, 0700);
     snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN); mkdir(dir, 0700);
     static const uint32_t spv0[5] = {0x07230203u, 0x00010300u, 0, 1, 0};
+    // 完整的无颜色输出 FS，透明测试只在 Never 时丢弃。
+    static const uint32_t fs[] = {
+        0x07230203, 0x00010300, 0, 5, 0, 0x20011, 1, 0x3000e, 0, 1,
+        0x5000f, 4, 1, 0x6e69616d, 0, 0x30010, 1, 7,
+        0x20013, 2, 0x30021, 3, 2, 0x50036, 2, 1, 0, 3, 0x200f8, 4, 0x100fd, 0x10038
+    };
     static const uint32_t spv_psb[7] = {0x07230203u, 0x00010300u, 0, 1, 0, 0x00020011u, 5347u};   // 头 + OpCapability PhysicalStorageBufferAddresses
     char hx[2][17]; for (int st = 0; st < 2; st++) for (int b = 0; b < 8; b++) snprintf(hx[st] + 2 * b, 3, "%02x", k[st][b]);
     char hxj[17]; for (int b = 0; b < 8; b++) snprintf(hxj + 2 * b, 3, "%02x", gate_key_fsjson[b]);
     char hxvsb[17], hxfsb[17], hxfpsb[17];
     for (int b = 0; b < 8; b++) { snprintf(hxvsb + 2 * b, 3, "%02x", gate_key_vssb[b]); snprintf(hxfsb + 2 * b, 3, "%02x", gate_key_fssb[b]); snprintf(hxfpsb + 2 * b, 3, "%02x", gate_key_fspsb[b]); }
-    char jvs[160], jfs[160], jfj[160], jvsb[320], jfsb[320], jfpsb[160];
+    char jvs[320], jfs[160], jfj[160], jvsb[320], jfsb[320], jfpsb[160];
     snprintf(jfpsb, sizeof jfpsb, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hxfpsb);   // 绑定表里一个存储槽也没有；存储访问全靠地址
     snprintf(jvs, sizeof jvs, "{\"stage\":\"vs\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx[0]);
     snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx[1]);
@@ -4371,30 +4664,62 @@ static int lp_gate_test(void) {
     snprintf(jfsb, sizeof jfsb, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[{\"msl_name\":\"fp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":0,\"rw\":true,\"arg_id\":0}]}", hxfsb);   // 片元段用存储槽 0
     struct { uint64_t key; uint8_t kind; const uint8_t *d; size_t n; } rec[11] = {
         {lp_key(k[0]), 1, (const uint8_t *)jvs, strlen(jvs)}, {lp_key(k[0]), 52, (const uint8_t *)spv0, sizeof spv0},
-        {lp_key(k[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {lp_key(k[1]), 52, (const uint8_t *)spv0, sizeof spv0},
+        {lp_key(k[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {lp_key(k[1]), 52, (const uint8_t *)fs, sizeof fs},
         {lp_key(gate_key_fsjson), 1, (const uint8_t *)jfj, strlen(jfj)},   // 只有 json、没有 spv：探测要两样都在才算「库里有」
         {lp_key(gate_key_vssb), 1, (const uint8_t *)jvsb, strlen(jvsb)}, {lp_key(gate_key_vssb), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(gate_key_fssb), 1, (const uint8_t *)jfsb, strlen(jfsb)}, {lp_key(gate_key_fssb), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(gate_key_fspsb), 1, (const uint8_t *)jfpsb, strlen(jfpsb)}, {lp_key(gate_key_fspsb), 52, (const uint8_t *)spv_psb, sizeof spv_psb},   // 绑定表里没有存储槽、SPIR-V 带 PhysicalStorageBufferAddresses
     };
+    uint32_t modules[3][4096];
+    if (alpha_spv) {
+        snprintf(jvs, sizeof jvs, "{\"stage\":\"vs\",\"dm_ctl\":\"%s\",\"ssbo_window_abi\":1,\"bindings\":["
+                 "{\"msl_name\":\"vp_c0\",\"kind\":\"drvcb\",\"bank\":0,\"arg_id\":0}]}", hx[0]);
+        snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"ssbo_window_abi\":1,\"bindings\":[]}", hx[1]);
+        snprintf(jfsb, sizeof jfsb, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hxfsb);
+        const char *paths[] = {alpha_vs, alpha_spv, alpha_early};
+        const unsigned slots[] = {1, 3, 8};
+        for (unsigned i = 0; i < 3; i++) {
+            const unsigned slot = slots[i];
+            rec[slot - 1].n = strlen((const char *)rec[slot - 1].d);
+            FILE *f = fopen(paths[i], "rb");
+            if (!f) return 1;
+            rec[slot].n = fread(modules[i], 1, sizeof modules[i], f);
+            rec[slot].d = (const uint8_t *)modules[i];
+            fclose(f);
+        }
+    }
     for (int i = 0; i < 11; i++) for (int j = i + 1; j < 11; j++)   // (键, 种类) 升序
         if (rec[j].key < rec[i].key || (rec[j].key == rec[i].key && rec[j].kind < rec[i].kind)) { __typeof__(rec[0]) t = rec[i]; rec[i] = rec[j]; rec[j] = t; }
     uint64_t keys[11]; uint8_t kinds[11]; const uint8_t *data[11]; size_t lens[11];
     for (int i = 0; i < 11; i++) { keys[i] = rec[i].key; kinds[i] = rec[i].kind; data[i] = rec[i].d; lens[i] = rec[i].n; }
     CHECK(lp_write(dir, keys, kinds, data, lens, 11) == 0, "gate container written");
     setenv("S2A_SHADER_REVISION_ROOT", root, 1); unsetenv("S2A_DIRECT_CACHE_DIR");
-    static const char prof_on[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"supportsGeometryShader\":true}}";
+    static const char prof_on[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"reduceShaderPrecision\":false,\"supportsGeometryShader\":true}}";
     snprintf(external_profile, sizeof external_profile, "%s", prof_on);
     fake_gs_success = 1; fake_gs_result_mode = 1;   // 现编结果只含 vs + fs，与两段程序对得上
+    if (peek_only) {
+        struct rp_shader_req q = {.prim = 4};
+        const struct rp_prog *p = NULL;
+        CHECK(!nvk_shader_open() && !rp_shader_resolve(&q, &p) && p && p->lib_sourced, "peek alpha primes profile");
+        alpha_peek_fallback(&q, gate_key_fsjson, 1);   // 库有反射、缺片元 SPIR-V
+        goto cleanup;
+    }
+    if (alpha_spv) {
+#ifdef S2A_TEST_LP_ALPHA
+        if (alpha_case) { alpha_regression(dir); goto cleanup; }
+#endif
+        alpha_cache_test(root);
+        goto cleanup;
+    }
     // 每行：状态（设置 / 还原）、份数、期望是否从库里取、这一行是否开只读探测（nvk_gate_probe）、现编时请求里 hasUnalignedStorageBuffer 的期望值（-1 = 命中库、没有现编请求，不核）。
     //   份数是手算的，直方图的期望从这张表算出（见下面 want）。
     static const struct { const char *name; void (*on)(void); void (*off)(void); int n, hit, probe, un; } cases[] = {
         {"allowed, in library",   gc_none,         gc_none,          1, 1, 1, -1},
         {"allowed, not in library", gc_miss_on,    gc_miss_off,      2, 0, 1, 0},
-        {"alpha test, probe off", gc_alpha_on,     gc_alpha_off,     1, 0, 0, 0},   // 探测缺省关：被挡下、照样现编，但不探
+        {"alpha test + coverage, probe off", gc_alpha_a2c_on, gc_alpha_a2c_off,     1, 0, 0, 0},   // 探测缺省关：被挡下、照样现编，但不探
         {"depth mode",            gc_depth_on,     gc_depth_off,     2, 0, 1, 0},
         {"origin lower-left",     gc_origin_on,    gc_origin_off,    1, 1, 1, -1},   // 片元坐标两条路都不翻：照常取库
-        {"alpha test",            gc_alpha_on,     gc_alpha_off,     2, 0, 1, 0},
+        {"alpha test",            gc_alpha_on,     gc_alpha_off,     2, 1, 1, -1},
         {"alpha test, not in library", gc_alpha_miss_on, gc_alpha_miss_off, 1, 0, 1, 0},   // 被挡下、库里本来也没有
         {"alpha test, library has only the json", gc_alpha_fsjson_on, gc_alpha_fsjson_off, 1, 0, 1, 0},   // 被挡下、片元键在库里只有 _b.json
         {"alpha to coverage",     gc_a2c_on,       gc_a2c_off,       1, 0, 1, 0},
@@ -4411,7 +4736,7 @@ static int lp_gate_test(void) {
         {"unaligned storage, program not in library", gc_miss_vsun_on, gc_miss_vsun_off, 1, 0, 1, 1},   // 非对齐绑定在顶点段、顶点键库里没有 → 读不出用到哪几个槽 → 不猜，照旧按非对齐：挡下，现编也按非对齐编（探测：库里本来也没有）
         {"unaligned storage, switch off", gc_flagoff_ssbo_on, gc_flagoff_ssbo_off, 1, 0, 1, 1},   // debug.s2a.nvk_lp_used_slots=0：退回旧口径，基准程序也被挡下、按非对齐编
         {"unaligned storage, property not set (production default)", gc_default_ssbo_on, gc_default_ssbo_off, 1, 1, 1, -1},  // 属性没设也按证明放行
-        {"alpha test, unaligned slot the program does not use", gc_alpha_ssbo_on, gc_alpha_ssbo_off, 1, 0, 1, 0},   // 被别的闸挡下、现编；没用到的槽非对齐不改变现编结果（同一份现编结果不再因旧绑定分成两份）
+        {"alpha test, unaligned slot the program does not use", gc_alpha_ssbo_on, gc_alpha_ssbo_off, 1, 1, 1, -1},   // 未用的非对齐槽不影响运行时透明测试
         {"unaligned storage, stage without unaligned binding is not in library", gc_miss_ssbo_on, gc_miss_ssbo_off, 1, 0, 1, 0},   // 顶点键库里没有，但顶点段的绑定全对齐（只有片元段有非对齐、且片元程序没用）→ 不必读顶点段：按对齐，现编也按对齐编
         {"unaligned storage, program declares physical addresses", gc_fspsb_un_on, gc_fspsb_un_off, 1, 0, 1, 1},   // 片元 SPIR-V 带 PhysicalStorageBufferAddresses：绑定表不代表它碰得到的全部存储 → 退回旧口径：挡下，现编按非对齐编（探测：库里有）
         {"aligned storage, program declares physical addresses", gc_fspsb_al_on, gc_fspsb_un_off, 1, 1, 1, -1},   // 同一份程序、绑定全对齐：没有非对齐可言，照常取库（负对照：这条能力本身不挡库）
@@ -4421,6 +4746,9 @@ static int lp_gate_test(void) {
         cases[c].on(); fixture_gate_probe = cases[c].probe;
         struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
         int rc = rp_shader_resolve(&q, &p);
+        if (cases[c].hit && rp_S.color.alpha_func == 2)
+            CHECK(p && p->nent[1] == 1 && p->ent[1][0].src_kind == NVN_RB_SUPPORT,
+                  "gate case '%s' #%d: alpha support is bound", cases[c].name, i);
         cases[c].off(); fixture_gate_probe = 0;
         CHECK(rc == 0 && p, "gate case '%s' #%d: program resolves (rc=%d)", cases[c].name, i, rc);
         if (cases[c].hit) CHECK(compiler_calls == 0 && p && p->lib_sourced, "gate case '%s': hit from the library, compiler not called (calls=%d)", cases[c].name, compiler_calls);
@@ -4429,14 +4757,14 @@ static int lp_gate_test(void) {
             CHECK(strstr(captured, cases[c].un ? "\"hasUnalignedStorageBuffer\":true" : "\"hasUnalignedStorageBuffer\":false") != NULL,
                   "gate case '%s' #%d: live compile request carries hasUnalignedStorageBuffer=%s", cases[c].name, i, cases[c].un ? "true" : "false");
     }
-    // 手算：30 份新程序中 13 放行（含缺省档命中），17 挡下。现场编 20 份，放行 3、挡下 17。
-    static const char want[] = "出包预编库状态闸：新程序 放行 13、挡下 17（最多的：透明测试 6、存储缓冲不对齐 6、深度模式 2、透明转覆盖 1、透明测试+透明转覆盖 1）"
-                               "；现场编 放行 3、挡下 17（最多的：透明测试 6、存储缓冲不对齐 6、深度模式 2、透明转覆盖 1、透明测试+透明转覆盖 1）";
+    // 手算：30 份新程序中 16 放行（含 3 份动态透明测试），14 挡下。现场编 17 份，放行 3、挡下 14。
+    static const char want[] = "出包预编库状态闸：新程序 放行 16、挡下 14（最多的：存储缓冲不对齐 6、深度模式 2、透明测试 2、透明测试+透明转覆盖 2、透明转覆盖 1）"
+                               "；现场编 放行 3、挡下 14（最多的：存储缓冲不对齐 6、深度模式 2、透明测试 2、透明测试+透明转覆盖 2、透明转覆盖 1）";
     char got[640]; nvk_shader_test_gate_line(got, sizeof got);
     CHECK(!strcmp(got, want), "gate readout line\n  got : %s\n  want: %s", got, want);
-    // 17 份挡下，扣去探测关闭的 1 份，探 16 份；其中 3 份没有完整库件，有 13 份。
-    static const char wantp[] = "出包预编库放开状态闸会怎样（只读探测）：被挡下又现场编的 16 份里，库里有这几段记录的 13 份"
-                                "（按闸 有/共：存储缓冲不对齐 5/6、透明测试 3/5、深度模式 2/2、透明转覆盖 1/1、透明测试+透明转覆盖 1/1）";
+    // 14 份挡下，扣去探测关闭的 1 份，探 13 份；其中 3 份没有完整库件，有 10 份。
+    static const char wantp[] = "出包预编库放开状态闸会怎样（只读探测）：被挡下又现场编的 13 份里，库里有这几段记录的 10 份"
+                                "（按闸 有/共：存储缓冲不对齐 5/6、深度模式 2/2、透明测试 0/2、透明转覆盖 1/1、透明测试+透明转覆盖 1/1）";
     char gotp[640]; nvk_shader_test_gate_probe_line(gotp, sizeof gotp);
     CHECK(!strcmp(gotp, wantp), "gate probe line\n  got : %s\n  want: %s", gotp, wantp);
     // 只有开关开着且绑定含非对齐才记：8 份不用该槽、3 份用到、2 份无法证明。
@@ -4453,14 +4781,14 @@ static int lp_gate_test(void) {
         CHECK(hits >= 13, "ssbo readout line: cache hits cover every new program (hits=%llu)", hits);
         CHECK(ms * 1000 + us > 0, "ssbo readout line: library read time is recorded (%llu.%03llu ms)", ms, us);
     }
-    // 10 次命中（含备忘）和 9 次 miss 来自真实取库。两个深度请求身份相同，
+    // 13 次命中（含备忘）和 11 次 miss 来自真实取库。两个深度请求身份相同，
     // 合成只拒一次（夹具 profile 缺精度字段），记坏后直接现编。只读探测不改计数。
     {
         extern void nvk_shader_test_tally_line(char *out, size_t n);
         char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
         const char *mh = strstr(tl, "库件备忘 命中 ");
         const unsigned long long memo = mh ? strtoull(mh + strlen("库件备忘 命中 "), NULL, 10) : 0;
-        CHECK(mh && s2a_libpack_hits() + memo == 10 && s2a_libpack_misses() == 9 && s2a_libpack_rejects() == 1,
+        CHECK(mh && s2a_libpack_hits() + memo == 13 && s2a_libpack_misses() == 11 && s2a_libpack_rejects() == 1,
               "gate probe leaves the library counters alone (hits=%llu + memo=%llu, misses=%llu rejects=%llu)",
               (unsigned long long)s2a_libpack_hits(), memo, (unsigned long long)s2a_libpack_misses(), (unsigned long long)s2a_libpack_rejects());
     }
@@ -4470,7 +4798,7 @@ static int lp_gate_test(void) {
         rp_shader_reset(); compiler_calls = 0;
         CHECK(rp_shader_resolve(&q, &p) == 0 && p && compiler_calls == 0, "gate: one more baseline program comes from the library (calls=%d)", compiler_calls);
         char once[640]; nvk_shader_test_gate_line(once, sizeof once);
-        CHECK(strstr(once, "新程序 放行 14、挡下 17（") && strstr(once, "；现场编 放行 3、挡下 17（"),
+        CHECK(strstr(once, "新程序 放行 17、挡下 14（") && strstr(once, "；现场编 放行 3、挡下 14（"),
               "gate readout: one more allowed snapshot, no more live compiles\n  %s", once);
         CHECK(rp_shader_resolve(&q, &p) == 0 && p, "gate: a published program resolves again");
         char again[640]; nvk_shader_test_gate_line(again, sizeof again);
@@ -4517,6 +4845,7 @@ static int lp_gate_test(void) {
         }
         gc_fssb_un_off();
     }
+cleanup:
     fake_gs_success = 0; fake_gs_result_mode = 0; external_profile[0] = 0; unsetenv("S2A_SHADER_REVISION_ROOT");
     fixture_used_slots = -1;
     char path[700];
@@ -4581,10 +4910,23 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--tess-request")) return tess_request_test(NULL, NULL, NULL, 0);
     if (argc == 5 && (!strcmp(argv[1], "--emit-tess") || !strcmp(argv[1], "--execute-tess")))
         return tess_request_test(argv[2], argv[3], argv[4], !strcmp(argv[1], "--execute-tess"));
-    if (argc == 2 && !strcmp(argv[1], "--lp-gate")) return lp_gate_test();
+#ifdef S2A_TEST_LP_ALPHA
+    if (argc == 7 && !strcmp(argv[1], "--lp-alpha")) {
+        alpha_case = argv[6]; alpha_spv = argv[2]; alpha_out = argv[3]; alpha_vs = argv[4]; alpha_early = argv[5];
+        return lp_gate_test(0);
+    }
+#endif
+    if (argc == 6 && !strcmp(argv[1], "--lp-alpha")) {
+        alpha_spv = argv[2]; alpha_out = argv[3]; alpha_vs = argv[4]; alpha_early = argv[5]; return lp_gate_test(0);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--lp-gate")) return lp_gate_test(0);
     if (argc == 2 && !strcmp(argv[1], "--live-compile-default")) return live_compile_thread_test(0);
     if (argc == 2 && !strcmp(argv[1], "--live-compile-thread")) return live_compile_thread_test(1);
-    if (argc == 2 && !strcmp(argv[1], "--peek-live")) return peek_live_test();
+    if (argc == 2 && !strcmp(argv[1], "--peek-live")) {
+        if (peek_live_test()) return 1;
+        fixture_peek = 0; fake_array_count = 0;
+        return lp_gate_test(1);
+    }
     if (argc == 2 && !strcmp(argv[1], "--diag-compile")) return diag_compile_test();
 #ifdef S2A_TEST_WARM_FOUT
     if (argc == 5 && !strcmp(argv[1], "--warm-fout")) {

@@ -223,7 +223,13 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
             switch (b.kind) {
                 case 0: { blend_st bs; memcpy(&bs, b.bytes, sizeof bs);
                     changed = state_copy_changed(&S->blend[bs.target], b.bytes, sizeof bs); break; }
-                case 1: changed = state_copy_changed(&S->color, b.bytes, sizeof S->color); break;
+                case 1: {
+                    const unsigned prev = S->color.alpha_func;
+                    changed = state_copy_changed(&S->color, b.bytes, sizeof S->color);
+                    // 支撑缓冲是 program 绑定，各图形阶段都有一份。ARGS_ALL 同时否掉整组和部分沿用。
+                    if (prev != S->color.alpha_func) ARGS_ALL();
+                    break;
+                }
                 case 2: changed = state_copy_changed(&S->chmask, b.bytes, sizeof S->chmask); break;
                 case 3: changed = state_copy_changed(&S->ms, b.bytes, sizeof S->ms); break;
                 case 4: changed = state_copy_changed(&S->poly, b.bytes, sizeof S->poly); break;
@@ -328,8 +334,13 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
         case OP_PRIM_RESTART: { const p_prim_restart *r = a;
             if ((r->on != 0) != (S->restart.on != 0)) PSO_DIRTY();
             S->restart = *r; return 1; }
-        case OP_ALPHA_REF: { float r = ((const p_alpha_ref *)a)->ref;   // 透明测试开着时参考值是着色器编译事实：变了要重新取程序
-            if (r != S->alpha_ref) { S->alpha_ref = r; if (S->color.alpha_func >= 1 && S->color.alpha_func <= 7) PSO_DIRTY(); }
+        case OP_ALPHA_REF: {
+            const float *ref = &((const p_alpha_ref *)a)->ref;
+            if (memcmp(ref, &S->alpha_ref, sizeof *ref)) {
+                memcpy(&S->alpha_ref, ref, sizeof *ref);
+                // 现编按原值选程序，出库版读支撑缓冲。same_tex / same_dyn 各自只管贴图和动态状态。
+                if (S->color.alpha_func >= 1 && S->color.alpha_func <= 7) { PSO_DIRTY(); ARGS_ALL(); }
+            }
             return 1; }
         case OP_SET_PATCH_SIZE: { int sz = ((const p_set_patch_size *)a)->size;
             if (sz > 0 && sz <= 32 && sz != S->patch_size) { S->patch_size = sz; PSO_DIRTY(); } return 1; }

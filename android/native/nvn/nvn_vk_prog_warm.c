@@ -200,8 +200,10 @@ static int rec_well_formed(const struct nvk_prog_rec *r) {
     if (!r || identity_zero(r->identity)) return 0;
     const uint32_t slots = r->stage_mask == 32u ? 1u : r->stage_mask;   // CS 仍用记录槽 0
     if ((r->stage_mask != 32u && !s2a_direct_graphics_stage_span(slots)) || (r->c1_ok & ~slots)) return 0;
-    if (r->lp_ssbo_window && (r->lp_ssbo_window != 1 || r->lp_ok != 2)) return 0;
-    if (r->lp_zremap && (r->lp_zremap != 1 || r->lp_ok != 2 || r->lp_ssbo_window ||
+    const int alpha = r->lp_ok == NVK_LP_ALPHA_RECORD;
+    if (alpha && r->stage_mask != 3u && r->stage_mask != 7u) return 0;
+    if (r->lp_ssbo_window && (r->lp_ssbo_window != 1 || (!alpha && r->lp_ok != 2))) return 0;
+    if (r->lp_zremap && (r->lp_zremap != 1 || (!alpha && (r->lp_ok != 2 || r->lp_ssbo_window)) ||
                          (r->stage_mask != 0x1u && r->stage_mask != 0x3u))) return 0;
     for (int st = 0; st < NVK_PROG_REC_STAGES; st++)
         if ((r->c1_ok & (1u << st)) && (!r->c1[st] || r->c1_len[st] < NVK_PROG_REC_C1_MIN || r->c1_len[st] > NVK_PROG_REC_C1_MAX)) return 0;
@@ -643,7 +645,7 @@ int nvk_prog_warm_load(void) {
         s.rec.stage_mask = get_u32(e + 32);
         memcpy(s.rec.keys, e + REC_KEYS, sizeof s.rec.keys);
         s.rec.c1_ok = e[REC_C1_OK];
-        s.rec.lp_ok = e[REC_LP_OK];   // 2 = 按含「存储缓冲不对齐」的规则判可用；旧清单里的 1 当不可用
+        s.rec.lp_ok = e[REC_LP_OK];   // 3 = 运行时透明测试，2 = 含存储对齐判据，旧清单里的 1 当不可用
         s.rec.lp_ssbo_window = e[REC_LP_SSBO_WINDOW];
         const uint8_t flags = e[REC_FLAGS];
         s.rec.alias = (flags & REC_FLAG_ALIAS) != 0;
@@ -662,6 +664,10 @@ int nvk_prog_warm_load(void) {
         size_t encoded_len = 0;
         reident_n++;
         if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id, &encoded_len)) { input_bad++; continue; }
+        const int alpha = dec->id.gfx && dec->gfx.alpha_test_compare && !strcmp(dec->gfx.alpha_test_compare, NVK_LP_ALPHA_COMPARE);
+        if (alpha != (s.rec.lp_ok == NVK_LP_ALPHA_RECORD) || (alpha && dec->id.transform_feedback_enabled)) {
+            input_bad++; continue;
+        }
         s.rec.depth_neg1 = dec->id.gfx && dec->id.gfx->has_depth_mode && dec->id.gfx->depth_mode;
         // v6 深度重映射只能来自没有 Xfb 的 near=-w 程序。
         if (s.rec.lp_zremap && (dec->id.transform_feedback_enabled || !s.rec.depth_neg1)) { input_bad++; continue; }

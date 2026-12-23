@@ -98,7 +98,7 @@ int rp_buf_cpu_snapshot(uint64_t addr, uint64_t len, void *dst) __attribute__((w
 
 
 // SupportBuffer 里现在要填的字段（翻译器产物的布局；其余保持 0）
-enum { SB_RENDER_SCALE = 192, SB_S2A_FLAGS = 1392, SB_S2A_POINT = 1408, SB_RENDER_SCALE_Y = 1440, SB_RENDER_SCALE_COUNT = 73 };
+enum { SB_ALPHA_TEST = 0, SB_RENDER_SCALE = 192, SB_S2A_FLAGS = 1392, SB_S2A_POINT = 1408, SB_RENDER_SCALE_Y = 1440, SB_RENDER_SCALE_COUNT = 73 };
 // 驱动常量段 c0 的合成布局（着色器从它读存储缓冲描述符表、最大点径、base instance）
 enum { DRV0_BYTES = 0xA00 };
 static const int k_drv0_base[5] = {0x110, 0x510, 0x410, 0x210, 0x310};   // 各图形阶段的存储缓冲表起点
@@ -2521,12 +2521,22 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 const float rsc = st == 5 || !rp_rs_on() ? 1.0f : rp_pass_rscale();
                 uint64_t tsm[2] = {0, 0}; float tsv = 1.0f;   // 取图倍率：倍率表精确的项按所绑贴图的存储比例写（rs_tex_scales）；关着时恒为空
                 if (rp_rs_on()) (void)rs_tex_scales(pg, st, tsm, &tsv);
-                // 这块内容只取决于长度、这两位与比例：同一次提交的同一段里填过一份就接着用（每笔每阶段新建一份 2.6 KB 是回放里的固定开销）
-                static struct { nvn_gpu_cmd c; uint64_t sub; uint32_t bytes, flags; float rs, tsv; uint64_t tsm[2]; nvn_gpu_slice sl; } sup[4]; static int sup_next;
+                // NVNalphaFunc 与 AlphaTestOp.cs 同序（Never=1 到 Always=8）。
+                const unsigned func = rp_S.color.alpha_func;
+                const uint32_t alpha_op = func >= 1 && func <= 7 ? func : NVN_ALPHA_FUNC_ALWAYS;
+                uint32_t alpha_ref_bits = 0;
+                if (alpha_op != NVN_ALPHA_FUNC_ALWAYS) memcpy(&alpha_ref_bits, &rp_S.alpha_ref, 4);
+                // 透明测试、长度、标志与比例全部相同：同一次提交的同一段里填过一份就接着用（每笔每阶段新建一份 2.6 KB 是回放里的固定开销）
+                static struct { nvn_gpu_cmd c; uint64_t sub; uint32_t bytes, flags, alpha_op, alpha_ref_bits; float rs, tsv; uint64_t tsm[2]; nvn_gpu_slice sl; } sup[4]; static int sup_next;
                 { int hit = -1; uint64_t sub = rp_seg_serial();
-                  for (int k = 0; k < 4; k++) if (sup[k].c == c && sup[k].sub == sub && sup[k].bytes == pg->support_bytes && sup[k].flags == flags && sup[k].rs == rsc && sup[k].tsv == tsv && sup[k].tsm[0] == tsm[0] && sup[k].tsm[1] == tsm[1]) hit = k;
+                  for (int k = 0; k < 4; k++) if (sup[k].c == c && sup[k].sub == sub && sup[k].bytes == pg->support_bytes && sup[k].flags == flags &&
+                      sup[k].alpha_op == alpha_op && sup[k].alpha_ref_bits == alpha_ref_bits && sup[k].rs == rsc && sup[k].tsv == tsv && sup[k].tsm[0] == tsm[0] && sup[k].tsm[1] == tsm[1]) hit = k;
                   if (hit >= 0) { o->u.b.buf = sup[hit].sl.buf; o->u.b.off = sup[hit].sl.off; o->u.b.len = pg->support_bytes; break; } }
                 if (!alloc_copy(c, pg->support_bytes, NULL, &sl)) return skip("arena_alloc_failed", rec);
+                if (SB_ALPHA_TEST + 16 <= pg->support_bytes) {
+                    const uint32_t alpha[4] = {alpha_op, alpha_ref_bits, 0, 0};
+                    memcpy(sl.cpu + SB_ALPHA_TEST, alpha, sizeof alpha);
+                }
                 if (SB_S2A_FLAGS + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_S2A_FLAGS, &flags, 4);
                 float one = 1.0f;
                 if (SB_S2A_POINT + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_S2A_POINT, &one, 4);
@@ -2535,6 +2545,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                     if (SB_RENDER_SCALE + k * 16 + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_RENDER_SCALE + k * 16, v, 4);
                     if (SB_RENDER_SCALE_Y + k * 16 + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_RENDER_SCALE_Y + k * 16, v, 4);
                 }
+                sup[sup_next].alpha_op = alpha_op; sup[sup_next].alpha_ref_bits = alpha_ref_bits;
                 sup[sup_next].c = c; sup[sup_next].sub = rp_seg_serial(); sup[sup_next].bytes = pg->support_bytes; sup[sup_next].flags = flags; sup[sup_next].rs = rsc; sup[sup_next].tsv = tsv; sup[sup_next].tsm[0] = tsm[0]; sup[sup_next].tsm[1] = tsm[1]; sup[sup_next].sl = sl; sup_next = (sup_next + 1) & 3;
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = pg->support_bytes; break; }
             case NVN_RB_DRV0:
@@ -3069,6 +3080,9 @@ static nvn_gpu_pipe_desc replay_pipe_desc(const struct rp_state *S, const struct
     pd.samples = c0 ? (uint32_t)c0->d.samples : rt->depth ? (uint32_t)rt->depth->d.samples : 0;
     pd.prim = prim; pd.patch_size = (uint32_t)S->patch_size; pd.prim_restart = (uint8_t)(S->restart.on != 0 && !quads);   // 要展开的图元，重启在展开时已经处理掉
     memcpy(pd.blend, S->blend, sizeof pd.blend); pd.color = S->color; pd.chmask = S->chmask; pd.ms = S->ms;
+    // 出库版由 FS 对象区分开关，具体比较方式只进支撑缓冲，不再分裂管线键。
+    if (pg->lib_sourced && pd.color.alpha_func >= 1 && pd.color.alpha_func <= 7)
+        pd.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS;
     // 归一化（对照 nvn_mtl.m pso_key_norm / pso_desc，docs/对照_iOS回放层语义.md 第 1 段）：
     //   · 片元着色器没写的输出分量不落帧缓冲：写掩码与着色器的输出映射相与（硬件只写着色器输出表里的；宿主上没写的输出是未定义值）；
     //   · 一个分量都不写的目标、没有图的槽：不混合；高级混合位只为查询保真，不进管线。

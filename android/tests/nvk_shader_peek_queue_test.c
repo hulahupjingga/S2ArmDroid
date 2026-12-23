@@ -5,6 +5,18 @@
 
 #define CAP 1024   // 宏而非匿名枚举：与 nvk_shader.c 的匿名枚举比较，gcc -Wenum-compare 会报错（门禁 Linux）
 static _Atomic int callbacks;
+static void cancelled(void *ctx, const struct rp_prog *p) {
+    assert(!p);
+    ++*(int *)ctx;
+}
+static struct work_snap *alpha_snap(void) {
+    struct work_snap *s = calloc(1, sizeof *s);
+    assert(s);
+    s->epoch = g_progs_epoch;
+    s->exact_alpha.compare = "Less";
+    s->exact_alpha.identity[0] = 1;
+    return s;
+}
 static void queue_done(void *ctx, const struct rp_prog *p) {
     const int i = atomic_load(&callbacks);
     assert(!p && (uintptr_t)ctx == (uintptr_t)i);   // 通知优先，各自 FIFO
@@ -18,10 +30,15 @@ int shader_peek_queue_test(void) {
     assert(sizeof g_pf_used / sizeof g_pf_used[0] == CAP / 64);
     assert(!rp_shader_peek_fetch_busy());
     uint8_t id[32] = {0};
+    int cancelled_count = 0;
+    assert(!peek_sub_add_locked(id, g_progs_epoch, cancelled, &cancelled_count, alpha_snap()));
+    nvk_shader_stop();
+    rp_shader_reset();
+    assert(cancelled_count == 1 && !nvk_shader_open());
     const uint64_t old = g_progs_epoch + 1;   // 模拟已失效的作业，不访问编译器
     struct peek_sub detached[128];
-    for (int i = 0; i < 128; i++) assert(!peek_sub_add_locked(id, old, queue_done, NULL));
-    assert(peek_sub_add_locked(id, old, queue_done, NULL) < 0);
+    for (int i = 0; i < 128; i++) assert(!peek_sub_add_locked(id, old, queue_done, NULL, NULL));
+    assert(peek_sub_add_locked(id, old, queue_done, NULL, NULL) < 0);
     assert(peek_subs_detach_locked(id, detached, 128) == 128);
 
     g_pf_started = 1;   // 暂缓自动起线程，容量与出队顺序不受调度影响
@@ -48,6 +65,15 @@ int shader_peek_queue_test(void) {
     assert(pf_queued_find_locked(id, old) == last);
     assert(pf_queued_add_locked(id, old) < 0);
     assert(pf_push((struct peek_fetch_job){0}, &g_pf_full) < 0 && atomic_load(&g_pf_full) == 1);
+    // 出队时别人已认领：把原作业的快照交给订阅槽。撤销时精确身份无处入队，只回调一次。
+    struct work_snap *s = alpha_snap();
+    uint8_t canonical[32] = {0};
+    int transferred = 0;
+    assert(inflight_claim_locked(canonical, 1) == 1);
+    assert(!peek_fetch_one(&s, g_progs_epoch, -1, cancelled, &cancelled_count, &transferred));
+    assert(transferred && !s);
+    inflight_abort(canonical);
+    assert(cancelled_count == 2 && atomic_load(&g_pf_full) == 2);
     pthread_t t;
     assert(!pthread_create(&t, NULL, peek_fetch_main, NULL));
     pthread_detach(t);

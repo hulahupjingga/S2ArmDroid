@@ -39,12 +39,15 @@ extern "C" {
 //   · uses：本机真实使用次数（note 命中同一身份时 +1）。清单落盘按 uses 降序、同 uses 按使用顺序
 //     从新到旧，预热带照这个顺序做：热点先准备好（真机 45 秒里出现了 4430 个不同身份，全量预热
 //     不现实，热点优先才让常见路线先安全）。
+// 单独的身份与 lp_ok 取值。旧读取器不会把运行时透明测试程序按普通 FS 预热。
+#define NVK_LP_ALPHA_COMPARE "RuntimeAlpha"
+#define NVK_LP_ALPHA_RECORD 3
 struct nvk_prog_rec {
     uint8_t identity[32];                   // = SHA-256(input)（note 时由模块核对，不符不记）
     uint32_t stage_mask;                    // 图形阶段掩码，或 32 = 计算阶段
     uint8_t keys[NVK_PROG_REC_STAGES][8];
     uint8_t c1_ok;                          // 位 i = 阶段 i 的 c1 完整（口径同 views[st].c1_bytes >= 0x100）
-    uint8_t lp_ok;                          // 2 = 记录时可用出包预编库；旧的 0/1 保守走现编
+    uint8_t lp_ok;                          // 2 = 普通出包库，3 = 运行时透明测试，旧的 0/1 保守走现编
     uint8_t lp_ssbo_window;                 // 非对齐程序已用过带窗口补偿的库，预热也必须核对补偿合同
     uint8_t alias;                          // 1 = 同内容组的变体（不是代表）：代表与管线之后再预热发布（省真实绘制首遇时的读盘 + 建程序）
     uint8_t lp_zremap;                      // 本次命中经过 VS 深度重映射；预热按同一合同取件

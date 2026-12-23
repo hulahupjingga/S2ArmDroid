@@ -14048,6 +14048,59 @@ static __attribute__((unused)) void t_bind_part(void) {   // 同上
     if (mode == 2) CHECK(st1[2] - st0[2] >= 10 && st1[3] == st0[3]);   // 逐项比对：不等 0
 }
 
+static __attribute__((unused)) void t_alpha_support(void) {
+    extern int rp_draw_same_force;
+    rp_draw_same_force = 1;
+    pass_fresh();
+    g_gdraws = g_resolve_rc = g_ndd = 0;
+    g_arena_used = 0;
+    memset(&g_fprog, 0, sizeof g_fprog);
+    g_fprog.support_bytes = 16;
+    g_fprog.lib_sourced = 1;
+    g_fprog.color_out_mask = 15;
+    for (int st = 0; st < 2; st++) {
+        g_fprog.sh[st] = &g_fsh[st];
+        g_fprog.nent[st] = 1;
+        g_fprog.ent[st][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .src_kind = NVN_RB_SUPPORT, .count = 1};
+    }
+    tex_t rt = mk_tex(91, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0};
+    put_set_rt(&s, &rt, NULL);
+    const uint32_t ops[] = {2, 2, 2, 5, 5, 5, 6, 8, 8, 1, 1};
+    const uint32_t refs[] = {0x3f600000, 0x3f400000, 0x3f400000, 0x3f400000, 0, 0x80000000,
+                             0x80000000, 0x80000000, 0x3f000000, 0x3f000000, 0x7fc01234};
+    const int count = sizeof ops / sizeof ops[0];
+    for (int i = 0; i < count; i++) {
+        if (!i || ops[i] != ops[i - 1]) {
+            p_bind_state *b = put(&s, OP_BIND_STATE, sizeof *b);
+            color_st color = {.alpha_func = ops[i], .logic_op = NVN_LOGIC_OP_COPY};
+            b->kind = 1; memcpy(b->bytes, &color, sizeof color);
+        }
+        if (!i || refs[i] != refs[i - 1]) {
+            p_alpha_ref *ref = put(&s, OP_ALPHA_REF, sizeof *ref);
+            memcpy(&ref->ref, &refs[i], 4);
+        }
+        // 只换 UBO 地址可部分沿用，和改 alpha 同笔发生时必须重绑。
+        p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub);
+        ub->stage = 1; ub->index = 2; ub->addr = (uintptr_t)g_pmem + 128 * i; ub->size = 64;
+        p_draw *draw = put(&s, OP_DRAW, sizeof *draw); draw->prim = 4; draw->count = 3;
+    }
+    end(&s);
+    int pipes = g_pipe_gets;
+    g_dd_on = 1; submit1(&s); fake_complete(NVN_GPU_DONE_OK); g_dd_on = 0;
+    CHECK(g_ndd == count);
+    CHECK(g_pipe_gets - pipes == 1);   // 替身固定交回同一程序，比较方式不能再分管线
+    for (int i = 0; i < count; i++) {
+        const uint32_t want[] = {ops[i], ops[i] == 8 ? 0 : refs[i], 0, 0};
+        for (int st = 0; st < 2; st++) {
+            CHECK(g_dd[i].b[st] == &g_arena_buf);
+            CHECK(!memcmp(g_arena + g_dd[i].off[st], want, 16));
+        }
+    }
+    CHECK(g_dd[2].off[1] == g_dd[1].off[1]);
+    CHECK(g_dd[8].off[1] == g_dd[7].off[1]);
+}
+
 // ADPF 帧负载上报接在新层出图点：出图前对本帧报 frame_end（目标 = 游戏周期），出图后对下一帧开 work_begin；没有显示面时关会话、不报。
 //   期望（手算）：无显示面出图 → invisible 1 次、frame_end / work_begin 0 次；有显示面、周期 1/30 s：
 //   第 1 次 → frame_end(33333333, 1)、work_begin(2)；第 2 次 → frame_end(33333333, 2)、work_begin(3)。
@@ -16951,6 +17004,12 @@ int main(int argc, char **argv) {
     // 常量缓冲「只换地址」（鸿蒙 bind_only）这条路只在 nvk_ubo_dirty_split = 0 时走到（安卓缺省 1 先走 rp_args_ubo，rp_state.c OP_BIND_UBO）；
     //   开关在核心里读一次就缓存，所以单独一个进程按 0 跑
 #ifdef S2A_TEST_TREG_SCRUB   // 开关钩子 g_ubo_split_flag 只在这套编法里有
+    if (argc == 2 && !strcmp(argv[1], "--alpha-support")) {
+        g_ubo_split_flag = 0; g_flag_pipe_memo = 1;
+        t_alpha_support();
+        printf("alpha support: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bind-only")) {
         g_ubo_split_flag = 0;
         t_bind_dirty_split(0); t_bind_dirty_split(1); t_bind_dirty_split(2);
