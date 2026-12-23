@@ -174,6 +174,7 @@ static uint32_t g_test_gpl_fs_ri_fmt[2];       // snapshot of last GPL_FS part_r
 #endif
 static uint64_t gpl_age;
 static _Atomic int gpl_retry_logged;
+static _Atomic int gpl_fallback_off;   // 本次会话已经因 GPL 建库/链接失败退回普通图形管线：后续管线不再反复试 GPL
 static _Atomic int gpl_pre_seen;
 static _Atomic int gpl_pre_clip_neg1;
 static _Atomic uint64_t gpl_periodic_log_ns;
@@ -611,6 +612,7 @@ static void gpl_close(void) {
     atomic_store_explicit(&gpl_ubo_dyn_fallback, 0, memory_order_relaxed);
     atomic_store_explicit(&gpl_shared_ubo_dup, 0, memory_order_relaxed);
     atomic_store_explicit(&gpl_retry_logged, 0, memory_order_relaxed);
+    atomic_store_explicit(&gpl_fallback_off, 0, memory_order_relaxed);
     memset(gpl_seen, 0, sizeof gpl_seen);
     gpl_seen_count = 0;
     atomic_store_explicit(&gpl_seen_full, 0, memory_order_relaxed);

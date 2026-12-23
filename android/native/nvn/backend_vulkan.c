@@ -5163,7 +5163,9 @@ static void bcdec_build(int background) {
     char why[sizeof g.bc_why] = {0};
     const VkPipelineCache cache = g_plc;
     const uint64_t start = background ? now_ns() : 0;
+    if (cache) plc_lock_create();   // 与游戏管线共用驱动缓存：Qualcomm 独占、其它厂商共享读锁（调用点原先绕过这把锁）
     const int ready = nvn_vk_bcdec_create_cached(g.dev, cache, &bc, why, sizeof why) == 0;
+    if (cache) plc_unlock();
     if (ready) {
         nvn_vk_bcdec_set_suballoc(bc, bc_sub_alloc, bc_sub_free);
         if (cache) __atomic_add_fetch(&g_plc_made, NVN_VK_BCDEC_VARIANTS, __ATOMIC_RELEASE);
@@ -10208,7 +10210,9 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     memcpy(p->ndyn, lay.ndyn, sizeof p->ndyn);
     { const char *limit = pool_pipeline_preflight(p, d, NULL); if (limit) { free(p); return fail(err, NVN_GPU_E_UNSUPPORTED, "%s", limit); } }
     // Never compile libraries during the foreground fail-on-compile probe.
-    int use_gpl = g.dev->graphics_pipeline_library_enabled && !extra_flags && !d->rast_discard && !has_mesh;
+    int use_gpl = g.dev->graphics_pipeline_library_enabled &&
+                  !atomic_load_explicit(&gpl_fallback_off, memory_order_relaxed) &&
+                  !extra_flags && !d->rast_discard && !has_mesh;
     if (use_gpl) lay.pli.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
     { VkResult vr = VK_SUCCESS;
       if (g.playout_dedup) {
@@ -10512,6 +10516,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             if (fs_layout)  vkDestroyPipelineLayout(g.d, fs_layout, NULL);
         }
         if (gpl_can_retry_full(gvr)) {
+            atomic_store_explicit(&gpl_fallback_off, 1, memory_order_relaxed);
             if (!atomic_exchange_explicit(&gpl_retry_logged, 1, memory_order_relaxed)) {
                 char message[160];
                 snprintf(message, sizeof message, "GPL 建库或链接返回 %s (%d)，改用普通图形管线", pipe_vk_res_name(gvr), (int)gvr);
@@ -10661,7 +10666,9 @@ static nvn_gpu_rc pipe_build(const nvn_gpu_pipe_desc *d, struct nvn_gpu_pipe_s *
 
 int nvn_gpu_vk_gfx_warm_supported(void) {
     if (!pipe_call_enter(NULL)) return 0;
-    const int ok = g_plc && !g.device_lost && !g.dev->graphics_pipeline_library_enabled;
+    // Qualcomm 上建管线被独占串行：再把整包几万条规范配方交给预热池只会长期占着驱动编译并抢绘制线程的锁，跳过。
+    const int ok = g_plc && !g.device_lost && !g.dev->graphics_pipeline_library_enabled &&
+                   !__atomic_load_n(&g_plc_serialize, __ATOMIC_RELAXED);
     pipe_call_leave();
     return ok;
 }
@@ -10669,7 +10676,8 @@ int nvn_gpu_vk_gfx_warm_supported(void) {
 int nvn_gpu_vk_gpl_warm_supported(void) {
     if (!pipe_call_enter(NULL)) return 0;
     const int ok = !g.device_lost && g.dev && g.dev->graphics_pipeline_library_enabled &&
-                   g.gpl_stage_sets && g.dynrender && g.gpl_eds;
+                   g.gpl_stage_sets && g.dynrender && g.gpl_eds &&
+                   !__atomic_load_n(&g_plc_serialize, __ATOMIC_RELAXED);
     pipe_call_leave();
     return ok;
 }
