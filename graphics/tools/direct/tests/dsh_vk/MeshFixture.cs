@@ -7,19 +7,40 @@ using System.Security.Cryptography;
 // 手排 sm_86 指令（字段同 tests/ampere_isa/cases.py）。VOTE 结果同时写阶段输出和 c0 表的存储缓冲，避免被消去。
 static class MeshFixture
 {
+    public enum Warp { None, Vote, DivergentVote, DivergentMatch, DivergentHmma }
+
     public static (byte[] Code, byte[] Ctl) Make(string stage, bool task = false, bool primitive = false,
-        bool ownShared = false, bool divergent = false, bool textures = false)
+        bool ownShared = false, Warp warp = Warp.Vote, bool textures = false, bool outputOnly = false)
     {
         bool ms = stage == "ms", cs = stage == "cs";
         int offset = ms ? 0x770 : cs ? 0x10 : 0x670;
         var ops = new List<(ulong Lo, ulong Hi)>();
         void Op(ulong lo, ulong hi) => ops.Add((lo, 0x000fc20000000000UL | hi));
-        Op(0x7919, 0);                                       // S2R R0, SR_LANEID
-        Op(0xff00ff720c, 0x03f25200);                        // ISETP.NE P1, R0, RZ
-        if (divergent) Op(0x194d, 0x03800000);                // @P1 EXIT，后面的 VOTE 不能插工作组屏障
-        Op(0x57806, 0x008e0100);                             // VOTE.ANY R5, PT, P1
-        Op(0xff087b82 | ((ulong)offset << 38), 0xa00);        // LDC.64 R8, c0[offset]
-        Op(0x0508007386, 0x900);                             // STG.E [R8], R5
+        if (warp == Warp.None) Op(0x2aff057802, 0xf00);      // MOV R5, 42
+        else
+        {
+            Op(0x7919, 0);                                   // S2R R0, SR_LANEID
+            Op(0xff00ff720c, 0x03f25200);                    // ISETP.NE P1, R0, RZ
+            if (warp != Warp.Vote) Op(0x194d, 0x03800000);   // @P1 EXIT，后面的交换不能插工作组屏障
+            if (warp == Warp.DivergentMatch)
+                Op(0x573a1, 0x8000);                         // MATCH.ANY R5, R0（ballot + 32 次 shuffle）
+            else if (warp == Warp.DivergentHmma)
+                Op(0xffff05723c, 0x8ff);                     // HMMA.16816.F16 R5, RZ, RZ, RZ（原生版含子组屏障）
+            else if (warp == Warp.DivergentVote)
+            {
+                // 串起三个谓词，避免只留下最后写 R5 的 ballot。
+                Op(0xff7806, 0x00840000);                    // VOTE.ALL RZ, P2, P1
+                Op(0xff7806, 0x01060100);                    // VOTE.ANY RZ, P3, P2
+                Op(0xff7806, 0x01880200);                    // VOTE.EQ RZ, P4, P3
+                Op(0x57806, 0x020e0100);                     // VOTE.ANY R5, PT, P4
+            }
+            else Op(0x57806, 0x008e0100);                    // VOTE.ANY R5, PT, P1
+        }
+        if (!outputOnly)
+        {
+            Op(0xff087b82 | ((ulong)offset << 38), 0xa00);    // LDC.64 R8, c0[offset]
+            Op(0x0508007386, 0x900);                         // STG.E [R8], R5
+        }
         if (!cs) Op(0x1005ff007927, ms ? 0xf800u : 0xb800u); // AST 输出 + 16
         if (ownShared) Op(0x05ff007388, 0x800);              // STS [RZ], R5
         if (textures)

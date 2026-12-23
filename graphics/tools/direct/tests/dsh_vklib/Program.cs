@@ -92,15 +92,17 @@ static class Program
         string mix = Path.Combine(root, "mix"), output = Path.Combine(root, "mixed-out");
         Directory.CreateDirectory(mix);
         foreach (string f in Directory.GetFiles(prof)) File.Copy(f, Path.Combine(mix, Path.GetFileName(f)));
-        string Add(string stage, bool divergent = false)
+        string Add(string stage, MeshFixture.Warp warp = MeshFixture.Warp.Vote)
         {
-            var (code, ctl) = MeshFixture.Make(stage, divergent: divergent);
+            var (code, ctl) = MeshFixture.Make(stage, warp: warp);
             string k = MeshFixture.Key(code, ctl), name = stage + "_" + k + ".bin";
             File.WriteAllBytes(Path.Combine(pkg, name), Record(code, ctl));
             File.AppendAllText(Path.Combine(mix, "shader_map.tsv"), $"{name}\t0\t-\t{k}\t-\n");
             return k;
         }
-        string cs = Add("cs"), ts = Add("ts"), ms = Add("ms"), fail = Add("ts", true);
+        string cs = Add("cs"), ts = Add("ts"), ms = Add("ms");
+        string vote = Add("ts", MeshFixture.Warp.DivergentVote), match = Add("ms", MeshFixture.Warp.DivergentMatch);
+        string fail = Add("ts", MeshFixture.Warp.DivergentHmma);
         File.AppendAllText(Path.Combine(mix, "shader_map.tsv"), "hs_a.bin\t0\t-\t0123456789abcdef\t-\nds_a.bin\t0\t-\t123456789abcdef0\t-\n");
         foreach (var st in new[] { "hs", "ds" }) File.Copy(Path.Combine(pkg, "vs_0.bin"), Path.Combine(pkg, st + "_a.bin"));
         string single = Path.Combine(root, "mixed-single");
@@ -112,10 +114,11 @@ static class Program
             DshVk.CompileWithSpv(cs, "cs", code, ctl, single, xc, mix, true, work);
             var rows = VkLib.Build(pkg, mix, output, xc, work, true, jobs: 4);
             var table = File.ReadAllLines(Path.Combine(output, "vk_build.tsv"));
-            Check("混合批保留键序和阶段，发散 VOTE 记 failed 和 subgroup 原因，其余正常",
-                rows.Count == 12 && rows.Count(r => r.Status == "ok") == 7 && rows.Count(r => r.Status == "skipped") == 3 &&
+            Check("混合批保留键序和阶段，发散 VOTE / MATCH 成功，带子组屏障的 HMMA 拒绝",
+                rows.Count == 14 && rows.Count(r => r.Status == "ok") == 9 && rows.Count(r => r.Status == "skipped") == 3 &&
                 table.SequenceEqual(rows.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => $"{r.Key}\t{r.Stage}\t{r.Status}\t{r.Why}")) &&
-                table.Any(l => l.StartsWith($"{fail}\tts\tfailed\t") && l.Contains("subgroup")) &&
+                table.Contains($"{vote}\tts\tok\t") && table.Contains($"{match}\tms\tok\t") &&
+                table.Any(l => l.StartsWith($"{fail}\tts\tfailed\t") && l.Contains("OpControlBarrier")) &&
                 !Directory.GetFiles(output, fail + "*").Any(), string.Join(" | ", table));
             bool Same(string f) => File.ReadAllBytes(f).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(output, Path.GetFileName(f))));
             Check("原有四阶段全部产物与独立编译的 VOTE CS 逐字节相同，HS/DS 照旧跳过",
@@ -129,9 +132,9 @@ static class Program
             var (badRows, _) = VkLib.Pack(output, lib, "0123456789ab");
             Check("混合库打包", badRows.Count == 0);
             var idx = File.ReadAllBytes(Path.Combine(lib, "lib.idx")); var pak = File.ReadAllBytes(Path.Combine(lib, "lib.000.pak"));
-            Check("发散键旧件未进库，仅有原 12 段及 CS/TS/MS 各两段", BitConverter.ToUInt32(idx, 12) == 18 &&
-                Enumerable.Range(0, 18).All(i => BitConverter.ToUInt64(idx, 64 + 24 * i) != Convert.ToUInt64(fail, 16)));
-            foreach (var (stage, key) in new[] { ("ts", ts), ("ms", ms) })
+            Check("拒绝键旧件未进库，仅有原 12 段及 5 个计算核各两段", BitConverter.ToUInt32(idx, 12) == 22 &&
+                Enumerable.Range(0, 22).All(i => BitConverter.ToUInt64(idx, 64 + 24 * i) != Convert.ToUInt64(fail, 16)));
+            foreach (var (stage, key) in new[] { ("ts", ts), ("ms", ms), ("ts", vote), ("ms", match) })
             {
                 byte[] Segment(int kind)
                 {
@@ -141,7 +144,7 @@ static class Program
                     return null;
                 }
                 var json = Segment(1); var spv = Segment(52);
-                Check($"{stage} 容器种类 1/52 原样保留 mesh 与 SPIR-V",
+                Check($"{stage} {key} 容器种类 1/52 原样保留 mesh 与 SPIR-V",
                     json != null && spv != null && (string)JsonNode.Parse(json)["mesh"]?["kind"] == stage &&
                     json.AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(output, key + "_b.json"))) &&
                     spv.AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(output, key + "_b.spv"))));

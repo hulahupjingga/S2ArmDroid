@@ -394,7 +394,7 @@ static class Program
         Check("HMMA: Vulkan 1.1 SPIR-V validation", process.ExitCode == 0, error.Trim());
     }
 
-    static (int Native, int Barriers) WarpFacts(byte[] spv, int size = 0, int threads = 0, int output = 0)
+    static (int Native, int Barriers) WarpFacts(byte[] spv, int size = 0, int threads = 0, int output = 0, List<uint> groups = null)
     {
         var w = MemoryMarshal.Cast<byte, uint>(spv.AsSpan());
         var constants = new Dictionary<uint, uint>();
@@ -414,7 +414,13 @@ static class Program
             if (op == 59 && pointers.Contains(w[i + 1])) stages.Add(w[i + 2]);
             if (op == 65 && stages.Contains(w[i + 3]) && constants.GetValueOrDefault(w[i + 4]) * 4 == output + 16) targets.Add(w[i + 2]);
             if (op == 62 && targets.Contains(w[i + 1])) stored = true;
-            if (op is >= 333 and <= 366 || op == 71 && w[i + 2] == 11 && w[i + 3] is 41 or >= 4416 and <= 4420) native++;
+            if (op is >= 333 and <= 366)
+            {
+                native++;
+                if (constants.GetValueOrDefault(w[i + 3]) != 3) throw new InvalidDataException("non-subgroup scope");
+                groups?.Add(op);
+            }
+            if (op == 71 && w[i + 2] == 11 && w[i + 3] is >= 36 and <= 41 or >= 4416 and <= 4420) native++;
             if (op == 224)
             {
                 if (constants[w[i + 1]] == 2) barriers++;
@@ -423,6 +429,82 @@ static class Program
         }
         if (size > 0) Check($"mesh GLCompute {threads}×1×1，阶段数组 {size} 字节，写入输出区 +16", compute && local && stored);
         return (native, barriers);
+    }
+
+    // 基于过了 spirv-val 的 MATCH 模块，每次只改重译结果，验证两遍的开关、反射和拒绝边界。
+    static void CheckMeshRetry(byte[] spv)
+    {
+        var w = MemoryMarshal.Cast<byte, uint>(spv).ToArray();
+        int shuffle = 0, ballot = 0, builtin = 0, shuffleCap = 0;
+        var constants = new Dictionary<uint, int>();
+        uint workgroup = 0, lane = 0;
+        for (int i = 5; i < w.Length; i += (int)(w[i] >> 16))
+        {
+            uint op = w[i] & 0xffff;
+            if (op == 17 && w[i + 1] == 65) shuffleCap = i;
+            if (op == 43)
+            {
+                constants[w[i + 2]] = i;
+                if (w[i + 3] == 2) workgroup = w[i + 2];
+            }
+            if (op == 71 && w[i + 2] == 11 && w[i + 3] == 41) builtin = i;
+            if (op == 61 && builtin != 0 && w[i + 3] == w[builtin + 1]) lane = w[i + 2];
+            if (op == 339) ballot = i;
+            if (op == 345) shuffle = i;
+        }
+        if (shuffle == 0 || ballot == 0 || lane == 0 || workgroup == 0 || shuffleCap == 0)
+            throw new InvalidDataException("missing MATCH operands");
+        uint subgroup = w[shuffle + 3];
+        bool Accept(int at, params uint[] patch)
+        {
+            byte[] candidate = spv.ToArray();
+            patch.AsSpan().CopyTo(MemoryMarshal.Cast<byte, uint>(candidate.AsSpan())[at..]);
+            var modes = new List<bool>();
+            var res = new JsonObject();
+            bool initial = TranslatorContext.S2AWarp32Emulate;
+            try
+            {
+                var result = DshVk.MeshTranslation("ms", () =>
+                {
+                    modes.Add(TranslatorContext.S2AWarp32Emulate);
+                    return modes.Count == 1 ? (spv, null) : (candidate, res);
+                });
+                if (result.Spv != candidate || result.Res != res) throw new InvalidDataException("stale translation");
+                return true;
+            }
+            catch (DshError e) when (e.Status == "mesh stage failed" && e.Detail.Contains("subgroup")) { return false; }
+            finally
+            {
+                if (!modes.SequenceEqual(new[] { true, false }) || TranslatorContext.S2AWarp32Emulate != initial)
+                    throw new InvalidOperationException("wrong warp retry or restore");
+            }
+        }
+        Check("原生残留只重译一次，SPIR-V 和反射均来自第二遍", Accept(shuffle, w[shuffle]));
+        var denied = Enumerable.Range(333, 34).Except(new[] { 334, 335, 336, 339, 345 });
+        Check("拒绝其余 29 个子组操作（含 Broadcast、BroadcastFirst、IAdd）",
+            denied.All(op => !Accept(shuffle, (6u << 16) | (uint)op)) && !Accept(ballot, (5u << 16) | 338));
+        Check("拒绝扩展子组操作和缺少 Shuffle 能力的模块",
+            new uint[] { 4431, 5110, 5111, 5296 }.All(op => !Accept(shuffle, (6u << 16) | op)) && !Accept(shuffleCap + 1, 61));
+        Check("拒绝非 Subgroup、动态执行范围和默认值 3 的特化常量",
+            !Accept(shuffle + 3, workgroup) && !Accept(ballot + 3, lane) && !Accept(constants[subgroup], (4u << 16) | 50));
+        Check("子组 BuiltIn 只允许 Size、LocalInvocationId 和五种掩码",
+            new uint[] { 36, 41, 4416, 4417, 4418, 4419, 4420 }.All(id => Accept(builtin + 3, id)) &&
+            new uint[] { 37, 38, 39, 40 }.All(id => !Accept(builtin + 3, id)));
+        // 用一条 4 字的 OpControlBarrier 和两条 OpNop 补齐原 Shuffle 的 6 字。
+        bool Barrier(uint exec, uint memory) => Accept(shuffle, (4u << 16) | 224, exec, memory, workgroup, 1u << 16, 1u << 16);
+        Check("只允许工作组执行屏障，内存范围也不能是 Subgroup",
+            Barrier(workgroup, workgroup) && !Barrier(subgroup, workgroup) && !Barrier(workgroup, subgroup));
+        bool before = TranslatorContext.S2AWarp32Emulate;
+        int calls = 0;
+        try
+        {
+            DshVk.MeshTranslation("ms", () => { calls++; throw new NotSupportedException("unrelated"); });
+            Check("无关异常原样传播", false);
+        }
+        catch (NotSupportedException e)
+        {
+            Check("无关异常不重试并恢复开关", calls == 1 && e.Message == "unrelated" && TranslatorContext.S2AWarp32Emulate == before);
+        }
     }
 
     static void CheckMesh(string root, string tables, string val)
@@ -513,24 +595,67 @@ static class Program
                 Check("TS 不接受 MS 的 c0 存储表", Reject(() => DshVk.CompileWithSpv(key, "ts", code, ctl, dir, null, tables, false, root))
                     && Reject(() => DshVk.CompileMeshXgs(key, "ts", code, ctl, root)));
             }
-            foreach (bool initial in new[] { false, true })
+            // 只写阶段输出，不引入存储窗口。独立调用翻译器，按相同绑定约定比较整个模块。
+            foreach (string stage in new[] { "ts", "ms" })
+            foreach (var warp in new[] { MeshFixture.Warp.None, MeshFixture.Warp.Vote })
             {
-                TranslatorContext.S2AWarp32Emulate = initial;
-                var (code, ctl) = MeshFixture.Make("ts", divergent: true);
+                var (code, ctl) = MeshFixture.Make(stage, warp: warp, outputOnly: true);
+                string key = MeshFixture.Key(code, ctl);
                 var full = new byte[0x880]; ctl.CopyTo(full, 0);
-                if (initial)
+                TranslatorContext.S2AWarp32Emulate = true;
+                byte[] raw = DshCompiler.TranslateForVulkan(stage, code, full, root).Spv;
+                TranslatorContext.S2AWarp32Emulate = false;
+                DshVk.CompileWithSpv(key, stage, code, ctl, dir, null, tables, false, root);
+                string path = Path.Combine(dir, key + "_b.spv");
+                var spv = File.ReadAllBytes(path);
+                Check($"{stage} {warp} 和开启模拟的首译逐字节一致，无原生子组操作",
+                    WarpFacts(spv).Native == 0 && spv.AsSpan().SequenceEqual(DshVk.BindToArgIds(raw, new JsonArray(), stage)));
+                Validate(path);
+            }
+            foreach (var (stage, warp) in new[] { ("ts", MeshFixture.Warp.DivergentVote), ("ms", MeshFixture.Warp.DivergentMatch) })
+            {
+                var (code, ctl) = MeshFixture.Make(stage, warp: warp);
+                string key = MeshFixture.Key(code, ctl);
+                var full = new byte[0x880]; ctl.CopyTo(full, 0);
+                TranslatorContext.S2AWarp32Emulate = true;
+                bool match = warp == MeshFixture.Warp.DivergentMatch;
+                try
                 {
-                    var raw = DshCompiler.TranslateForVulkan("ts", code, full, root);
-                    Check("发散 VOTE 开模拟仍翻译成功且保留原生子组操作", WarpFacts(raw.Spv).Native > 0);
+                    var raw = DshCompiler.TranslateForVulkan(stage, code, full, root);
+                    Check($"{warp} 首译留下原生子组操作", !match && WarpFacts(raw.Spv).Native > 0);
                 }
-                string why = "";
-                try { DshVk.CompileWithSpv(MeshFixture.Key(code, ctl), "ts", code, ctl, dir, null, tables, false, root); }
-                catch (DshError ex) { why = ex.Message; }
-                Check($"发散 VOTE 具名拒绝并恢复开关 {initial}", why.Contains("subgroup") && TranslatorContext.S2AWarp32Emulate == initial, why);
-                why = "";
-                try { DshVk.CompileMeshXgs(MeshFixture.Key(code, ctl), "ts", code, full, root); }
-                catch (DshError ex) { why = ex.Message; }
-                Check($"XGS1 同样拒绝发散 VOTE 并恢复开关 {initial}", why.Contains("subgroup") && TranslatorContext.S2AWarp32Emulate == initial, why);
+                catch (DshError e)
+                {
+                    Check($"{warp} 首译触发 16 道发散异常", match && e.Status == "translation failed" &&
+                        e.Detail.Contains("host subgroup of 16 lanes") && e.Detail.Contains("divergent control flow"), e.Message);
+                }
+                foreach (bool initial in new[] { false, true })
+                {
+                    TranslatorContext.S2AWarp32Emulate = initial;
+                    try
+                    {
+                        DshVk.CompileWithSpv(key, stage, code, ctl, dir, null, tables, false, root);
+                        string path = Path.Combine(dir, key + "_b.spv");
+                        var groups = new List<uint>();
+                        var spv = File.ReadAllBytes(path);
+                        var facts = WarpFacts(spv, groups: groups);
+                        uint[] expected = match ? [339, .. Enumerable.Repeat(345u, 32)] : [334, 335, 336, 339];
+                        Check($"{warp} 原生重译只含 {(match ? "Ballot + 32×Shuffle" : "All / Any / AllEqual / Ballot")}，恢复开关 {initial}",
+                            facts.Barriers == 0 && groups.SequenceEqual(expected) && TranslatorContext.S2AWarp32Emulate == initial, string.Join(",", groups));
+                        Validate(path);
+                        if (match && initial) CheckMeshRetry(spv);
+                        var xgs = DshVk.CompileMeshXgs(key, stage, code, ctl, root);
+                        Check($"{warp} 短控制段和完整控制段的 XGS1 一致，恢复开关 {initial}",
+                            xgs.AsSpan().SequenceEqual(DshVk.CompileMeshXgs(key, stage, code, full, root)) && TranslatorContext.S2AWarp32Emulate == initial);
+                        if (initial)
+                        {
+                            string kernelPath = Path.Combine(dir, key + ".xgs.spv");
+                            File.WriteAllBytes(kernelPath, xgs[^BitConverter.ToInt32(xgs, 6 * 4)..]);
+                            Validate(kernelPath);
+                        }
+                    }
+                    catch (DshError e) { Check($"{stage} {warp} 原生重译，初值 {initial}", false, e.Message); }
+                }
             }
         }
         finally { TranslatorContext.S2AWarp32Emulate = original; }

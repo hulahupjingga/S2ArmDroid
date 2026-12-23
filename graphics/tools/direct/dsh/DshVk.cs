@@ -5,6 +5,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
+using static Spv.Specification;
+
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("S2A.DshVkTest")]
 
 namespace S2A.Dsh
 {
@@ -335,14 +338,35 @@ namespace S2A.Dsh
         // 否则并发的 CS 会偶尔用到模拟路径。图形阶段不读这个计算阶段开关。
         static readonly System.Threading.ReaderWriterLockSlim WarpLock = new();
 
-        static T MeshTranslation<T>(Func<T> translate)
+        // TranslateFirst 把 dmsh_xlate 的 [RED] 行转成 DshError，Detail 只保留前 160 字符。
+        // 只重试 TranslatorContext 在 S2ANarrowWarp 无法插入工作组屏障时的具名异常。
+        const string DivergentWarp = "warp-cooperative instruction on a host subgroup of 16 lanes: a warp exchange is in divergent control flow";
+        static bool NarrowWarpFailed(Exception e) => e switch
+        {
+            NotSupportedException => e.Message.StartsWith(DivergentWarp, StringComparison.Ordinal),
+            DshError { Status: "translation failed" } err => err.Detail.StartsWith("NotSupportedException: " + DivergentWarp, StringComparison.Ordinal),
+            _ => false,
+        };
+
+        internal static (byte[] Spv, JsonObject Res) MeshTranslation(string stage, Func<(byte[] Spv, JsonObject Res)> translate)
         {
             WarpLock.EnterWriteLock();
             bool previous = TranslatorContext.S2AWarp32Emulate;
             try
             {
                 TranslatorContext.S2AWarp32Emulate = true;
-                return translate();
+                try
+                {
+                    var emulated = translate();
+                    if (CheckMeshWarp(stage, emulated.Spv) == null) return emulated;
+                }
+                catch (Exception e) when (NarrowWarpFailed(e)) { }
+
+                // 发散 VOTE/SHFL 也可能翻译成功却留下原生操作。仍在同一写锁内重译，反射随新模块一起取。
+                TranslatorContext.S2AWarp32Emulate = false;
+                var native = translate();
+                CheckMeshWarpNative32(stage, native.Spv);
+                return native;
             }
             finally
             {
@@ -351,19 +375,66 @@ namespace S2A.Dsh
             }
         }
 
-        // 发散的 VOTE/SHFL 会翻译成功却留下原生子组操作；协作张量指令也可能直接抛错。
-        // 对齐 nvn_vk_warp_lanes.h，另查子组执行屏障。翻译器无条件声明的 Capability 不代表实际使用。
-        static void CheckMeshWarp(string stage, byte[] spv)
+        // 返回第一个不符合该遍约束的操作。翻译器无条件声明的 Capability 不代表实际使用。
+        // 与 spirv_mesh_stage.h 一致，执行范围必须是 32 位整数 OpConstant，不能只看 ID 或默认值。
+        static Op? CheckMeshWarp(string stage, byte[] spv, bool native32 = false)
         {
+            var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(spv);
+            if (spv.Length % 4 != 0 || words.Length < 5 || words[0] != MagicNumber)
+                throw new DshError("mesh stage failed", $"{stage}: invalid SPIR-V header");
+            var ints = new HashSet<uint>();
             var constants = new Dictionary<uint, uint>();
-            foreach (var (_, op, a) in Insts(Words(spv)))
+            var caps = native32 ? new HashSet<Capability>() : null;
+            for (int i = 5; i < words.Length;)
             {
-                if (op == 43 && a.Length == 3) constants[a[1]] = a[2];
-                if (op is >= 333 and <= 366 ||
-                    op == 71 && a.Length >= 3 && a[1] == 11 && a[2] is 41 or >= 4416 and <= 4420 ||
-                    op == 224 && constants.GetValueOrDefault(a[0]) == 3)
-                    throw new DshError("mesh stage failed", $"{stage}: native subgroup operation (SPIR-V op {op}) after warp32 emulation; check divergent control flow");
+                int n = (int)(words[i] >> 16);
+                if (n == 0 || n > words.Length - i)
+                    throw new DshError("mesh stage failed", $"{stage}: invalid SPIR-V instruction at word {i}");
+                var op = (Op)(words[i] & 0xffff);
+                var a = words.Slice(i + 1, n - 1);
+                i += n;
+                if (op == Op.OpTypeInt && a.Length == 3 && a[1] == 32) ints.Add(a[0]);
+                if (op == Op.OpConstant && a.Length == 3 && ints.Contains(a[0])) constants[a[1]] = a[2];
+                if (op == Op.OpCapability && n == 2) caps?.Add((Capability)a[0]);
+                // 旧版 Spv.Generator 枚举没有 RotateKHR、QuadAllKHR、QuadAnyKHR；同时拦截旧式 OpGroup* (261–271) 与 Subgroup*KHR (4421–4432)。
+                if (op is >= Op.OpGroupNonUniformElect and <= Op.OpGroupNonUniformQuadSwap or Op.OpGroupNonUniformPartitionNV
+                    || (int)op is (>= 261 and <= 271) or (>= 4421 and <= 4432) or 5110 or 5111)
+                {
+                    if (!native32) return op;
+                    Capability? required = op switch
+                    {
+                        Op.OpGroupNonUniformAll or Op.OpGroupNonUniformAny or Op.OpGroupNonUniformAllEqual => Capability.GroupNonUniformVote,
+                        Op.OpGroupNonUniformBallot => Capability.GroupNonUniformBallot,
+                        Op.OpGroupNonUniformShuffle => Capability.GroupNonUniformShuffle,
+                        _ => null,
+                    };
+                    if (required == null || !caps.Contains(required.Value) || n != (op == Op.OpGroupNonUniformShuffle ? 6 : 5)
+                        || constants.GetValueOrDefault(a[2]) != (uint)Scope.Subgroup)
+                        return op;
+                }
+                if (op == Op.OpControlBarrier && (n != 4 || constants.GetValueOrDefault(a[0]) != (uint)Scope.Workgroup
+                    || !constants.TryGetValue(a[1], out var memory) || memory == (uint)Scope.Subgroup))
+                    return op;
+                if (op is Op.OpDecorate or Op.OpMemberDecorate)
+                {
+                    int d = op == Op.OpDecorate ? 1 : 2;
+                    if (a.Length <= d || a[d] != (uint)Decoration.BuiltIn) continue;
+                    if (a.Length != d + 2) return op;
+                    var builtin = (BuiltIn)a[d + 1];
+                    bool mask = builtin is >= BuiltIn.SubgroupEqMask and <= BuiltIn.SubgroupLtMask;
+                    if (!mask && builtin is not (>= BuiltIn.SubgroupSize and <= BuiltIn.SubgroupLocalInvocationId)) continue;
+                    if (!native32 || op == Op.OpMemberDecorate) return op;
+                    if (mask ? !caps.Contains(Capability.GroupNonUniformBallot)
+                        : builtin is not (BuiltIn.SubgroupSize or BuiltIn.SubgroupLocalInvocationId)) return op;
+                }
             }
+            return null;
+        }
+
+        static void CheckMeshWarpNative32(string stage, byte[] spv)
+        {
+            if (CheckMeshWarp(stage, spv, native32: true) is { } op)
+                throw new DshError("mesh stage failed", $"{stage}: unsupported subgroup operation or scope ({op}) after native warp32 translation");
         }
 
         // 只切指令，不把 SPH、逐图元 SPH 或 c1 当自有共享内存指令。
@@ -491,13 +562,18 @@ namespace S2A.Dsh
                 if (stage == "cs") j["ordered_hmma"] = true;
                 if (storageWindow) j["storage_window_mask"] = true;
                 j["pool_mark"] = true;   // 整池读记已读标记（dmsh_xlate Accessor.CreateS2APoolMarkBinding）：回放按它只建读到的贴图（rp_res.c 读到才建）、判副本闲置
-                string spv = Path.Combine(w, key + ".spv");
-                JsonObject Reflection() => JsonNode.Parse(XIo.ReadAllText(Path.Combine(w, key + ".res.json"))).AsObject();
+                string spv = Path.Combine(w, key + ".spv"), reflection = Path.Combine(w, key + ".res.json");
+                JsonObject Reflection() => JsonNode.Parse(XIo.ReadAllText(reflection)).AsObject();
                 if (mesh != null)
                 {
-                    var bytes = MeshTranslation(() => { c.TranslateFirst(j); return XIo.ReadAllBytes(spv); });
-                    CheckMeshWarp(stage, bytes);
-                    return (bytes, Reflection());
+                    return MeshTranslation(stage, () =>
+                    {
+                        // TranslateFirst 按 .spv 是否存在判成功，不能让上一次输出掩盖第二次缺件。
+                        XIo.Mem.Remove(spv);
+                        XIo.Mem.Remove(reflection);
+                        c.TranslateFirst(j);
+                        return (XIo.ReadAllBytes(spv), Reflection());
+                    });
                 }
                 if (stage == "cs")
                 {
@@ -762,8 +838,11 @@ namespace S2A.Dsh
             // 不补零伪造键。两路均只用调用方给的 NVN2 键。
             if (ctl.Length >= 0x880 && !mesh.VulkanOnly)
             {
-                (_, spv, res, _) = MeshTranslation(() => DshCompiler.TranslateForVulkan(stage, code, ctl, workRoot));
-                CheckMeshWarp(stage, spv);
+                (spv, res) = MeshTranslation(stage, () =>
+                {
+                    var raw = DshCompiler.TranslateForVulkan(stage, code, ctl, workRoot);
+                    return (raw.Spv, raw.Res);
+                });
             }
             else
                 (spv, res) = VulkanSpv(key, stage, code, ctl, null, null, false, workRoot, mesh, storageWindow: false);
