@@ -49,6 +49,7 @@ static void track_free(void *p) {
 #undef free
 #undef vkCreateShaderModule
 #undef vkCreateGraphicsPipelines
+#undef vkCreateComputePipelines
 #undef vkDestroyShaderModule
 #undef vkDestroyDescriptorSetLayout
 #undef vkCreateDescriptorSetLayout
@@ -57,10 +58,11 @@ static void track_free(void *p) {
 
 static _Atomic uintptr_t serial;
 static _Atomic unsigned created, destroyed;
-static struct module { unsigned set[2], binding[2], n; uint8_t digest[32]; } mods[96];
+static struct module { unsigned set[3], binding[3], n; uint8_t digest[32]; } mods[96];
 unsigned calls[5][2];
 int program_load(nvn_gpu_shader_src src[5], uint32_t stages, nvn_gpu_shader sh[5]);
 static _Thread_local VkShaderModule used[5];
+static _Thread_local VkPipelineLayout part_layout[2], link_layout;
 int fail_reload;
 static int load_errors;
 
@@ -76,6 +78,7 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
 void nvn_plat_log(int l, const char *c, const char *s) {}
 int nvn_plat_flag(const char *name, int dflt) { return dflt; }
 void s2a_fatal_note(const char *s) {}
+void s2a_fatal_note_blob(const void *p, size_t n) {}
 void nvn_be_tex_counters(uint64_t *x, uint64_t *y) { abort(); }
 void s2a_vk_format_properties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *out) { abort(); }
 uint32_t s2a_vk_memory_type(const struct s2a_vk_device *d, uint32_t t, VkMemoryPropertyFlags f, VkMemoryPropertyFlags *a) { abort(); }
@@ -105,7 +108,7 @@ VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, co
         if (w[i + 2] == SpvDecorationBinding) binds[w[i+1]] = w[i+3];
     }
     for (unsigned i = 0; i < w[3]; i++) if (binds[i] != UINT32_MAX) {
-        assert(m->n < 2 && sets[i] != UINT32_MAX);
+        assert(m->n < 3 && sets[i] != UINT32_MAX);
         m->set[m->n] = sets[i];
         m->binding[m->n++] = binds[i];
     }
@@ -123,17 +126,28 @@ VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_t n, co
     assert(n == 1);
     for (unsigned i = 0; i < ci->stageCount; i++)
         for (int st = 0; st < 5; st++)
-            if (ci->pStages[i].stage == vk_shader_stage(st)) used[st] = ci->pStages[i].module;
+            if (ci->pStages[i].stage == vk_shader_stage(st)) {
+                used[st] = ci->pStages[i].module;
+                if (st < 2 && (ci->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) part_layout[st] = ci->layout;
+            }
+    if (!ci->stageCount && ci->layout) link_layout = ci->layout;
+    *out = (VkPipeline)++serial;
+    return VK_SUCCESS;
+}
+
+VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                 const VkAllocationCallbacks *a, VkPipeline *out) {
+    assert(n == 1 && ci->stage.stage == VK_SHADER_STAGE_COMPUTE_BIT && ci->layout && ci->stage.module);
     *out = (VkPipeline)++serial;
     return VK_SUCCESS;
 }
 
 struct program {
-    uint32_t code[5][4096], stages;
-    nvn_gpu_layout_ent ent[5][2];
-    nvn_gpu_layout layout[5];
-    nvn_gpu_shader_src src[5];
-    nvn_gpu_shader sh[5];
+    uint32_t code[6][4096], stages;
+    nvn_gpu_layout_ent ent[6][2];
+    nvn_gpu_layout layout[6];
+    nvn_gpu_shader_src src[6];
+    nvn_gpu_shader sh[6];
 };
 
 static void add(struct program *a, int st, const char *path, int set, int b, int cls, int kind) {
@@ -150,7 +164,7 @@ static void add(struct program *a, int st, const char *path, int set, int b, int
 }
 
 static void release(struct program *a) {
-    for (int st = 0; st < 5; st++) if (a->sh[st]) {
+    for (int st = 0; st <= NVN_GPU_SH_CS; st++) if (a->sh[st]) {
         nvn_gpu_shader_release(a->sh[st]);
         a->sh[st] = NULL;
     }
@@ -196,6 +210,7 @@ static void check_stage(nvn_gpu_pipe p, int st, unsigned set, unsigned binding) 
 
 static nvn_gpu_pipe build(const char *label, const nvn_gpu_pipe_desc *d) {
     memset(used, 0, sizeof used);
+    part_layout[0] = part_layout[1] = link_layout = VK_NULL_HANDLE;
     nvn_gpu_pipe p = NULL;
     nvn_gpu_err err = {0};
     nvn_gpu_rc r = pipe_build(d, &p, &err);
@@ -210,6 +225,32 @@ static nvn_gpu_pipe build(const char *label, const nvn_gpu_pipe_desc *d) {
         if (used[st]) check_module(used[st], p->stage_ents[st], p->stage_nent[st]);
     }
     return p;
+}
+
+static void check_compute_pool(void) {
+    struct program a = {0};
+    const int st = NVN_GPU_SH_CS;
+    add(&a, st, "pool.comp.spv", 2, 0, NVN_GPU_RES_TEX, NVN_RB_TEXP);
+    a.ent[st][1] = (nvn_gpu_layout_ent){.set=0, .binding=1, .cls=NVN_GPU_RES_SSBO, .access=NVN_GPU_ACC_W,
+                                        .count=1, .stages=1u<<st};
+    a.layout[st].nent = 2;
+    nvn_gpu_err err = {0};
+    assert(nvn_gpu_ok(nvn_gpu_shader_load(&a.src[st], &a.sh[st], &err)));
+    nvn_gpu_shader sh = a.sh[st];
+    const nvn_gpu_stage_desc cs = {.sh=sh};
+    nvn_gpu_pipe p = NULL;
+    assert(nvn_gpu_ok(cpipe_build(&cs, NVN_GPU_PIPE_SYNC, &p, &err)));
+    assert(!p->gpl_stage_sets && p->nset == 5 && p->stage_nent[st] == 2);
+    check_stage(p, st, 4, 1512);
+    check_module(sh->mod, p->stage_ents[st], 2);
+    // 验证真正改写后的模块及其附加布局，基础计算管线仍只占五组。
+    assert(sh->dirty_module && sh->dirty_set_index == 5 && sh->dirty_covered && sh->dirty_covered[1]);
+    const nvn_gpu_layout_ent dirty[] = {{.set=4, .binding=1512}, {.set=0, .binding=1}, {.set=5, .binding=0}};
+    check_module(sh->dirty_module, dirty, 3);
+    assert(dirty_claim_build(p) && p->dirty_pipeline && p->dirty_layout && nvn_vk_dbg_pset(2) == 6);
+    puts("compute pool: set 4 + dirty set 5");
+    destroy_pipe_objects(p);
+    release(&a);
 }
 
 static void variants(nvn_gpu_pipe_desc d) {
@@ -278,19 +319,24 @@ int main(void) {
     g.dev = &dev;
     g.d = (VkDevice)(uintptr_t)1;
     g_open = g.gpl_stage_sets = g.dynrender = g.gpl_eds = 1;
-    g.caps.max_sets = 4;
+    g.caps.max_sets = dev.properties.limits.maxBoundDescriptorSets = 7;
+    g.dirty_on = 1;
+    g.pool_set = nvk_pool_set_fits(g.caps.max_sets, NVK_PSET, g.dirty_on);
     g.caps.max_push_bytes = 128;
     g.caps.caps = NVN_GPU_CAP_GEOMETRY | NVN_GPU_CAP_TESSELLATION;
     dev.properties.apiVersion = VK_API_VERSION_1_1;
     dev.core_features.geometryShader = dev.core_features.tessellationShader = 1;
     dev.graphics_pipeline_library_enabled = 1;
     VkPhysicalDeviceLimits *lim = &dev.properties.limits;
+    lim->maxComputeWorkGroupInvocations = 1;
+    for (int i = 0; i < 3; i++) lim->maxComputeWorkGroupSize[i] = 1;
+    lim->maxDescriptorSetStorageBuffers = lim->maxPerStageDescriptorStorageBuffers = 8;
     lim->maxDescriptorSetSampledImages = lim->maxPerStageDescriptorSampledImages = 64;
     lim->maxDescriptorSetSamplers = lim->maxPerStageDescriptorSamplers = lim->maxPerStageResources = 64;
     g_max_dyn_ubo = 16;
     g.canon_dummy_buf = (VkBuffer)(uintptr_t)1;
     gpl_canon_open(g_max_dyn_ubo);
-    assert(g.gpl_canon_n == 8 && !nvk_pool_set_fits(7, NVK_PSET, g.gpl_stage_sets, 1));
+    assert(g.gpl_canon_n == 8 && g.gpl_stage_sets && g.pool_set);
 
     g.float_blend_nan_guard = 1;
     nvn_gpu_layout_ent limit[65] = {0};
@@ -366,9 +412,17 @@ int main(void) {
             variants(d);
         }
         p = build(cases[i].path, &d);
-        assert(!p->gpl_stage_sets && p->nset == (unsigned)cases[i].set + 1);
+        const unsigned set = cases[i].kind ? 4 : cases[i].set;
+        const unsigned binding = cases[i].kind == NVN_RB_TEXP ? 360 : cases[i].kind == NVN_RB_SAMPP ? 289 : 0;
+        assert(!p->gpl_stage_sets && p->nset == set + 1);
         check_stage(p, 0, 0, 5);
-        check_stage(p, st, cases[i].set, 0);
+        check_stage(p, st, set, binding);
+        if (cases[i].kind) {
+            assert(a.src[0].no_gpl_stage_sets && a.src[st].no_gpl_stage_sets && p->dlay[4]->nb == 1);
+            assert(link_layout == p->layout);
+            // 命中缓存的子库不会再交给驱动。新建子库与链接管线共用合并布局。
+            for (int j = 0; j < 2; j++) if (used[j]) assert(part_layout[j] == p->layout);
+        }
         if (!i) check_loss(p);
         destroy_pipe_objects(p);
         // 直接绕过程序装载，混用分组 VS 和未分组阶段（包括同类型 UBO）也必须明确拒绝。
@@ -379,7 +433,22 @@ int main(void) {
         release(&a);
     }
 
+    // 两段源里都是 (0,0) 的 2D 浮点贴图池，拆到同一组里不同的阶段绑定。
+    add(&a, 0, "pool.vert.spv", 0, 0, NVN_GPU_RES_TEX, NVN_RB_TEXP);
+    add(&a, 1, "zero.frag.spv", 0, 0, NVN_GPU_RES_TEX, NVN_RB_TEXP);
+    nvn_gpu_pipe_desc pools = load(&a, 3, 0);
+    assert(a.src[0].no_gpl_stage_sets && a.src[1].no_gpl_stage_sets);
+    p = build("VS+FS pool", &pools);
+    assert(!p->gpl_stage_sets && p->nset == 5 && p->dlay[4]->nb == 2);
+    assert(part_layout[0] == p->layout && part_layout[1] == p->layout && link_layout == p->layout);
+    check_stage(p, 0, 4, 72);
+    check_stage(p, 1, 4, 360);
+    destroy_pipe_objects(p);
+    release(&a);
+    check_compute_pool();
+
     // 组装饰：只允许改过号的一段再装一次。失败时不留下已经 release 的句柄。
+    add(&a, 0, "v.vert.spv", 0, 5, NVN_GPU_RES_UBO, 0);
     add(&a, 1, "group.frag.spv", 0, 0, NVN_GPU_RES_UBO, 0);
     fail_reload = 1;
     assert(!program_load(a.src, 3, a.sh) && load_errors == 1 && !a.sh[0] && a.sh[1]);
@@ -441,10 +510,13 @@ int main(void) {
     assert(p->stage_dyn[0][0] == 1 && p->stage_dyn[1][0] == 0 && p->stage_dyn[1][1] == -1);
     destroy_pipe_objects(p);
     release(&a);
+    // 负对照必须保留 (0,5) 的真实冲突。挪到整池组后两阶段已不冲突。
+    g.pool_set = 0;
     add(&a, 1, "bad.frag.spv", 0, 5, NVN_GPU_RES_TEX, NVN_RB_TEXP);
     d = load(&a, 3, 0);
     assert(pipe_build(&d, &p, &err).code == NVN_GPU_E_LAYOUT && !p && strstr(err.why, "set 0 binding 5"));
     release(&a);
+    g.pool_set = 1;
 
     assert(nvn_gpu_ok(nvn_gpu_vk_gpl_warm_parts(&sd, both, hits, &err)) && hits[0] && hits[1]);
     p = build("split again", &sd);

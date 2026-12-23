@@ -36,6 +36,20 @@ layout(set=1,binding=0) uniform texture2D t[4];
 layout(location=0) out vec4 c;
 void main() { c = vec4(1); }
 GLSL
+cat >"$out/pool.vert" <<'GLSL'
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set=0,binding=0) uniform texture2D t[4];
+void main() { gl_Position = texelFetch(t[0], ivec2(0), 0); }
+GLSL
+cat >"$out/pool.comp" <<'GLSL'
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=1) in;
+layout(set=2,binding=0) uniform texture2D t[4];
+layout(set=0,binding=1) buffer Out { uint words[]; } dst;
+void main() { dst.words[gl_GlobalInvocationID.x] = floatBitsToUint(texelFetch(t[0], ivec2(0), 0).x); }
+GLSL
 cat >"$out/g.geom" <<'GLSL'
 #version 450
 layout(points) in;
@@ -65,7 +79,7 @@ if ! command -v "${GLSLC:-glslc}" >/dev/null && [[ -z ${GLSLC:-} ]]; then
     . android/tools/ndk_toolchain.sh
     GLSLC=$(s2a_ndk_glslc "$(s2a_ndk_resolve)")
 fi
-for f in "$out"/*.{vert,frag,geom,tesc,tese}; do
+for f in "$out"/*.{vert,frag,geom,tesc,tese,comp}; do
     "${GLSLC:-glslc}" --target-env=vulkan1.1 "$f" -o "$f.spv"
 done
 # 全在 set 0，唯一跳过原因是组装饰。用真正的组装饰声明 UBO 的 set。
@@ -103,7 +117,8 @@ int program_load(nvn_gpu_shader_src src[5], uint32_t stages, nvn_gpu_shader sh[5
 }
 C
 
-flags=(-std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -pthread
+# 装载和建管线调用也在 assert 里，必须显式 -UNDEBUG 防止外部传入 NDEBUG。
+flags=(-std=gnu11 -O1 -UNDEBUG -g -Wall -Wextra -Werror -Wno-unused-parameter -pthread
        -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1)
 if [[ $(uname) == Darwin ]]; then
     flags+=(-Wl,-dead_strip)

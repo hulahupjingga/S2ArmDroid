@@ -28,6 +28,8 @@ extern uint32_t fixture_pipe_nset(nvn_gpu_pipe p);
 extern int fixture_pipe_gpl_stage_sets(nvn_gpu_pipe p);
 extern int fixture_pipe_gpl_canon_push(nvn_gpu_pipe p);
 extern uint8_t fixture_pipe_ndyn(nvn_gpu_pipe p, uint32_t set);
+extern int fixture_pipe_pool(nvn_gpu_pipe p, unsigned st);
+extern uint64_t nvn_vk_dbg_pset(int which);
 
 static uint64_t g_sig;
 
@@ -41,7 +43,7 @@ static int finish_cmd(nvn_gpu_cmd cmd) {
 }
 
 static int load_spv_shader(const char *dir, const char *name, nvn_gpu_stage stage,
-                           const nvn_gpu_layout *lay, uint8_t key0,
+                           const nvn_gpu_layout *lay, uint8_t key0, int no_gpl_stage_sets,
                            nvn_gpu_shader *out, void **mem) {
     char path[512];
     snprintf(path, sizeof path, "%s/%s.spv", dir, name);
@@ -52,6 +54,7 @@ static int load_spv_shader(const char *dir, const char *name, nvn_gpu_stage stag
     nvn_gpu_shader_src src = {0};
     src.key[0] = key0;
     src.stage = stage;
+    src.no_gpl_stage_sets = no_gpl_stage_sets;
     src.kind = NVN_GPU_BLOB_SPIRV;
     src.entry = "main";
     src.blob = *mem;
@@ -78,6 +81,22 @@ static nvn_gpu_pipe make_gfx_pipe(nvn_gpu_shader vs, nvn_gpu_shader fs) {
 static int px_near(const uint8_t *px, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return abs((int)px[0] - (int)r) <= 3 && abs((int)px[1] - (int)g) <= 3 &&
            abs((int)px[2] - (int)b) <= 3 && abs((int)px[3] - (int)a) <= 3;
+}
+
+static nvn_gpu_pool_table image_pool(nvn_gpu_view view, nvn_gpu_view dummy) {
+    nvn_gpu_pool_item item = {.state = NVN_GPU_POOL_READY, .resource.view = view};
+    nvn_gpu_pool_desc desc = {.kind = NVN_GPU_POOL_IMAGE, .count = 1, .items = &item, .dummy.view = dummy};
+    nvn_gpu_pool_table table = NULL;
+    nvn_gpu_err err = {0};
+    CHECK(OK(nvn_gpu_pool_create(&desc, &table, &err)), "image pool: %s", err.why);
+    return table;
+}
+
+static void bind_pools(nvn_gpu_cmd cmd, nvn_gpu_stage st, nvn_gpu_pool_table image, nvn_gpu_pool_table sampler) {
+    nvn_gpu_err err = {0};
+    nvn_gpu_bind(cmd, st, NULL, 0); // 清掉上个程序在相同 ent 上的普通绑定。
+    CHECK(OK(nvn_gpu_pool_bind(cmd, st, 0, image, &err)), "stage %d image pool: %s", st, err.why);
+    CHECK(OK(nvn_gpu_pool_bind(cmd, st, 1, sampler, &err)), "stage %d sampler pool: %s", st, err.why);
 }
 
 static void run_case(const char *shader_dir, const char *mode) {
@@ -153,13 +172,15 @@ static void run_case(const char *shader_dir, const char *mode) {
     nvn_gpu_shader sh_vs3d = NULL, sh_fs3d = NULL, sh_fsm = NULL;
     void *m_vsa = NULL, *m_vsb = NULL, *m_vsm = NULL, *m_fs = NULL;
     void *m_vs3d = NULL, *m_fs3d = NULL, *m_fsm = NULL;
-    if (!load_spv_shader(shader_dir, "vs_a.vert", NVN_GPU_SH_VS, &lay_vsa, 1, &sh_vsa, &m_vsa) ||
-        !load_spv_shader(shader_dir, "vs_b.vert", NVN_GPU_SH_VS, &lay_vsb, 2, &sh_vsb, &m_vsb) ||
-        !load_spv_shader(shader_dir, "vs_many_ubo.vert", NVN_GPU_SH_VS, &lay_vsm, 3, &sh_vsm, &m_vsm) ||
-        !load_spv_shader(shader_dir, "fs_shared.frag", NVN_GPU_SH_FS, &lay_fs, 4, &sh_fs, &m_fs) ||
-        !load_spv_shader(shader_dir, "vs_3d.vert", NVN_GPU_SH_VS, &lay_vs3d, 5, &sh_vs3d, &m_vs3d) ||
-        !load_spv_shader(shader_dir, "fs_3d.frag", NVN_GPU_SH_FS, &lay_fs3d, 6, &sh_fs3d, &m_fs3d) ||
-        !load_spv_shader(shader_dir, "fs_many_ubo.frag", NVN_GPU_SH_FS, &lay_fsm, 7, &sh_fsm, &m_fsm))
+    nvn_gpu_shader vs_plain = NULL, vs_pool = NULL, fs_pool = NULL;
+    void *m_plain = NULL, *m_vpool = NULL, *m_fpool = NULL;
+    if (!load_spv_shader(shader_dir, "vs_a.vert", NVN_GPU_SH_VS, &lay_vsa, 1, 0, &sh_vsa, &m_vsa) ||
+        !load_spv_shader(shader_dir, "vs_b.vert", NVN_GPU_SH_VS, &lay_vsb, 2, 0, &sh_vsb, &m_vsb) ||
+        !load_spv_shader(shader_dir, "vs_many_ubo.vert", NVN_GPU_SH_VS, &lay_vsm, 3, 0, &sh_vsm, &m_vsm) ||
+        !load_spv_shader(shader_dir, "fs_shared.frag", NVN_GPU_SH_FS, &lay_fs, 4, 0, &sh_fs, &m_fs) ||
+        !load_spv_shader(shader_dir, "vs_3d.vert", NVN_GPU_SH_VS, &lay_vs3d, 5, 0, &sh_vs3d, &m_vs3d) ||
+        !load_spv_shader(shader_dir, "fs_3d.frag", NVN_GPU_SH_FS, &lay_fs3d, 6, 0, &sh_fs3d, &m_fs3d) ||
+        !load_spv_shader(shader_dir, "fs_many_ubo.frag", NVN_GPU_SH_FS, &lay_fsm, 7, 0, &sh_fsm, &m_fsm))
         goto done;
 
     // Build pipeline A: (vs_a, fs_shared)
@@ -221,7 +242,8 @@ static void run_case(const char *shader_dir, const char *mode) {
         // while FS set 3 (1 UBO) STAYS canonical dynamic (ndyn[3]==8).
         // Because FS library sees fs_dsl[1] = ndyn[1] ? CANON_PRE_DYN : NULL (H1 fix),
         // fs_key_m differs by that 1 bit from fs_key_a (set 3 dynamic base 0 vs 8).
-        CHECK(fixture_pipe_ndyn(p_m, 1) == 0 && fixture_pipe_ndyn(p_m, 3) == 8,
+        CHECK(fixture_pipe_gpl_stage_sets(p_m) && fixture_pipe_nset(p_m) == 4 &&
+              fixture_pipe_ndyn(p_m, 1) == 0 && fixture_pipe_ndyn(p_m, 3) == 8,
               "PRE>N fallback: PRE(9 UBOs) static ndyn[1]=%u, FS(1 UBO) canonical ndyn[3]=%u",
               (unsigned)fixture_pipe_ndyn(p_m, 1), (unsigned)fixture_pipe_ndyn(p_m, 3));
         CHECK(memcmp(fs_key_a, fs_key_m, 32) != 0,
@@ -284,6 +306,30 @@ static void run_case(const char *shader_dir, const char *mode) {
         p_3d = make_gfx_pipe(sh_vs3d, sh_fs3d);
     }
 
+    nvn_gpu_pipe pools[2] = {0};
+    if (mode_on) {
+        CHECK(nvn_vk_dbg_pset(3) == 1, "pool set off with GPL stage sets on (max_sets=%u)", caps.max_sets);
+        // 按生产装载方的程序级决策给两段都置 no_gpl_stage_sets。纯 VS 重用分组程序 B 的同一份源和键。
+        nvn_gpu_layout_ent ent[2] = {
+            {.binding = 0, .cls = NVN_GPU_RES_TEX, .src_kind = NVN_RB_TEXP, .access = NVN_GPU_ACC_R, .count = 2},
+            {.binding = 1, .cls = NVN_GPU_RES_SAMP, .src_kind = NVN_RB_SAMPP, .access = NVN_GPU_ACC_R, .count = 2},
+        };
+        nvn_gpu_layout lay = {.ent = ent, .nent = 2};
+        ent[0].stages = ent[1].stages = 1u << NVN_GPU_SH_VS;
+        if (!load_spv_shader(shader_dir, "vs_b.vert", NVN_GPU_SH_VS, &lay_vsb, 2, 1, &vs_plain, &m_plain) ||
+            !load_spv_shader(shader_dir, "vs_pool.vert", NVN_GPU_SH_VS, &lay, 8, 1, &vs_pool, &m_vpool)) goto done;
+        ent[0].stages = ent[1].stages = 1u << NVN_GPU_SH_FS;
+        if (!load_spv_shader(shader_dir, "fs_pool.frag", NVN_GPU_SH_FS, &lay, 9, 1, &fs_pool, &m_fpool)) goto done;
+        pools[0] = make_gfx_pipe(vs_plain, fs_pool);
+        pools[1] = make_gfx_pipe(vs_pool, fs_pool);
+        for (int i = 0; i < 2; i++) {
+            if (!pools[i]) goto done;
+            CHECK(!fixture_pipe_gpl_stage_sets(pools[i]) && fixture_pipe_nset(pools[i]) == 5 &&
+                  fixture_pipe_pool(pools[i], NVN_GPU_SH_FS) && fixture_pipe_pool(pools[i], NVN_GPU_SH_VS) == i,
+                  "pool pipe %d: expected merged set 4 with disjoint stage bindings", i);
+        }
+    }
+
     // E2E rendering + pixel-exact readback for mode_on and mode_nogpl (and mode_off!)
     enum { RT_W = 4, RT_H = 4, RT_BYTES = RT_W * RT_H * 4 };
     nvn_gpu_tex rt = make_tex(RT_W, RT_H, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
@@ -344,7 +390,23 @@ static void run_case(const char *shader_dir, const char *mode) {
     const float sb[4] = {0.0f, 0.4f, 0.0f, 0.0f};
     memcpy(buf_cpu(s_shared), sb, sizeof sb);
 
-    nvn_gpu_buf readback = make_buf(RT_BYTES * 6, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_buf readback = make_buf(RT_BYTES * 8, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_tex green = NULL;
+    nvn_gpu_view green_view = NULL;
+    nvn_gpu_buf green_up = NULL;
+    nvn_gpu_pool_table vs_images = NULL, fs_images = NULL, samplers = NULL;
+    if (mode_on) {
+        const uint8_t px[] = {0, 204, 0, 255};
+        green = make_tex(1, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED);
+        green_view = green ? make_view(green) : NULL;
+        green_up = make_buf(sizeof px, NVN_GPU_MEM_SHARED, px);
+        vs_images = image_pool(green_view, tex_view);
+        fs_images = image_pool(tex_view, green_view);
+        nvn_gpu_pool_item item = {.state = NVN_GPU_POOL_READY, .resource.samp = samp};
+        nvn_gpu_pool_desc desc = {.kind = NVN_GPU_POOL_SAMPLER, .count = 1, .items = &item, .dummy.samp = samp};
+        CHECK(OK(nvn_gpu_pool_create(&desc, &samplers, &serr)), "sampler pool: %s", serr.why);
+        if (!vs_images || !fs_images || !samplers || !green_up) goto cleanup;
+    }
 
     nvn_gpu_pass_desc pass = {.w = RT_W, .h = RT_H, .layers = 1, .ncolor = 1};
     pass.color[0] = (nvn_gpu_att){.view = rt_view, .load = NVN_GPU_LOAD_CLEAR, .store = NVN_GPU_STORE_STORE};
@@ -352,6 +414,7 @@ static void run_case(const char *shader_dir, const char *mode) {
 
     nvn_gpu_cmd cmd = begin_cmd();
     nvn_gpu_copy_buf_tex(cmd, tex_up, 0, 2 * 4, sizeof tex_px, src_tex, 0, 0, NULL);
+    if (mode_on) nvn_gpu_copy_buf_tex(cmd, green_up, 0, 4, 4, green, 0, 0, NULL);
 
     // Draw 1: p_a with u_shared@0 (0.8,0,0), vs_mul=(0.5,1,1,1), s_shared=(0,0.4,0), tex=(0,0,0.8), fs_add=(0.1,0,0,0)
     // v_col = (0.4, 0.4, 0)
@@ -417,6 +480,18 @@ static void run_case(const char *shader_dir, const char *mode) {
     nvn_gpu_draw(cmd, &tri);
     nvn_gpu_pass_end(cmd);
     nvn_gpu_copy_tex_buf(cmd, rt, 0, 0, NULL, readback, 2 * RT_BYTES, RT_W * 4, RT_BYTES);
+
+    // Draw 3 和 4 的分组管线之间插两笔。FS 读蓝，VS 先用 B 的 UBO，再读绿。两段原始绑定号相同。
+    if (mode_on) for (int i = 0; i < 2; i++) {
+        nvn_gpu_pass_begin(cmd, &pass);
+        nvn_gpu_set_pipe(cmd, pools[i]);
+        if (i) bind_pools(cmd, NVN_GPU_SH_VS, vs_images, samplers);
+        else nvn_gpu_bind(cmd, NVN_GPU_SH_VS, bv_b, 2);
+        bind_pools(cmd, NVN_GPU_SH_FS, fs_images, samplers);
+        nvn_gpu_draw(cmd, &tri);
+        nvn_gpu_pass_end(cmd);
+        nvn_gpu_copy_tex_buf(cmd, rt, 0, 0, NULL, readback, (6 + i) * RT_BYTES, RT_W * 4, RT_BYTES);
+    }
 
     // Draw 4 (mode_on): p_m (PRE 9 static UBOs + FS 1 dynamic UBO!)
     // v_col = 9 * (0.04, 0.08, 0) = (0.36, 0.72, 0)
@@ -491,6 +566,14 @@ static void run_case(const char *shader_dir, const char *mode) {
         if (mode_on && p_m) {
             const uint8_t *p3 = buf_cpu(readback) + 3 * RT_BYTES;
             CHECK(px_near(p3, 99, 71, 51, 255), "draw4 p_m(9 static PRE UBO + canonical dyn FS UBO) got (%u,%u,%u,%u) want (99,71,51,255)", p3[0], p3[1], p3[2], p3[3]);
+            // 0.25 × VS + 0.75 × FS。两张表的 dummy 互换，绑错阶段或采到表尾都能从颜色看出。
+            const uint8_t want[2][3] = {{51, 26, 153}, {0, 51, 153}};
+            for (int i = 0; i < 2; i++) for (int j = 0; j < RT_W * RT_H; j++) {
+                const uint8_t *px = buf_cpu(readback) + (6 + i) * RT_BYTES + j * 4;
+                CHECK(px_near(px, want[i][0], want[i][1], want[i][2], 255),
+                      "pool pipe %d pixel %d got (%u,%u,%u,%u)", i, j, px[0], px[1], px[2], px[3]);
+            }
+            if (!g_fail) puts("GPL_SETS_POOL split -> FS -> VS+FS -> split");
         }
         if (p_3d) {
             const uint8_t *p4 = buf_cpu(readback) + 4 * RT_BYTES;
@@ -502,6 +585,13 @@ static void run_case(const char *shader_dir, const char *mode) {
         }
     }
 
+cleanup:
+    if (samplers) nvn_gpu_pool_release(samplers);
+    if (vs_images) nvn_gpu_pool_release(vs_images);
+    if (fs_images) nvn_gpu_pool_release(fs_images);
+    if (green_view) nvn_gpu_view_release(green_view);
+    if (green) nvn_gpu_tex_release(green);
+    if (green_up) nvn_gpu_buf_release(green_up, NULL, NULL);
     if (samp) nvn_gpu_samp_release(samp);
     if (rt_view) nvn_gpu_view_release(rt_view);
     if (tex_view) nvn_gpu_view_release(tex_view);
@@ -517,6 +607,10 @@ static void run_case(const char *shader_dir, const char *mode) {
     if (readback) nvn_gpu_buf_release(readback, NULL, NULL);
 
 done:
+    if (vs_plain) nvn_gpu_shader_release(vs_plain);
+    if (vs_pool) nvn_gpu_shader_release(vs_pool);
+    if (fs_pool) nvn_gpu_shader_release(fs_pool);
+    free(m_plain); free(m_vpool); free(m_fpool);
     if (sh_vsa) nvn_gpu_shader_release(sh_vsa);
     if (sh_vsb) nvn_gpu_shader_release(sh_vsb);
     if (sh_vsm) nvn_gpu_shader_release(sh_vsm);

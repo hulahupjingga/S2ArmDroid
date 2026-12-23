@@ -30,10 +30,9 @@ enum { NVK_POOL_SET_NSLOT = 4 * 2 * 2 * 3 * 3 };
 
 // 开不开：按实际用到的最高组号算，最高组号 + 1 ≤ maxBoundDescriptorSets。
 //   整池组占 pset；脏页变体（land bitmap）在着色器最高组号之后再加一组补丁组（backend_vulkan_dirty_dispatch.inc 取「最大组号 + 1」），开着就是 pset + 1。
-//   GPL 分阶段独立 set（Turnip）的四组是按阶段固定排的独立布局，整池组没接进那套，那条路不开（返回 0）。
-//   例：Adreno 830 max 7 → 最高 5，开；Maleoon 916 max 6 → 最高 5，开、零余量；max 5 → 关，着色器不改号，整池数组照旧在贴图组。
-static inline int nvk_pool_set_fits(uint32_t max_sets, uint32_t pset, int gpl_stage_sets, int dirty_on) {
-    if (gpl_stage_sets) return 0;
+//   #3482 按程序决定 GPL 分组：任一阶段有 TEXP / SAMPP 就整份程序不分组，只有无池程序才会拆到 0..3。
+//   因此同一会话可同时启用两项。整池组 4 要求 maxBoundDescriptorSets ≥ 5，开脏页时补丁组 5 要求 ≥ 6。
+static inline int nvk_pool_set_fits(uint32_t max_sets, uint32_t pset, int dirty_on) {
     const uint32_t highest = pset + (dirty_on ? 1u : 0u);
     return highest + 1u <= max_sets;
 }

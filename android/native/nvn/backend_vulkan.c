@@ -1049,7 +1049,7 @@ struct nvn_gpu_vk {
     int cold_enabled, cold_failed, cold_writes_lost;
     int playout_dedup; // 会话级冻结：共享 VkPipelineLayout 去重 + §14.2.2 前缀兼容 + bound_sets 冗余绑定跳过（缺省 1，nvk_playout_dedup=0 排障回退）
     uint32_t lp_dynset_limit; // 会话级冻结 LibPack Dyn-UBO 独立 set 有效上限（0=关；plc_open 前按本机 limits 一次冻结）
-    int pool_set;       // 会话级冻结：整池数组挪进独立整池组（NVK_PSET）。maxBoundDescriptorSets ≥ 6（四组 + 整池组 + 脏页补丁组）、不走 GPL 阶段独立 set、nvk_pool_set!=0（缺省 1）
+    int pool_set;       // 会话级冻结：nvk_pool_set（缺省 1）且容得下整池组和可选脏页组。GPL 分阶段布局与整池组按程序互斥。
     int gpl_stage_sets; // 会话级冻结 CANON_UBO8：仅 use_gpl && maxBoundDescriptorSets >= 4 && nvk_gpl_stage_sets!=0 时开启 PRE {0,1} / FS {2,3}（仅 Turnip 缺省开）
     int dynrender;      // 会话级冻结 VK_KHR_dynamic_rendering：由 vk_device 能力探针与属性开关统一裁决
     int gpl_eds;        // 会话级冻结 GPL EDS (EDS1/2/3 + rasterizationSamples + DS 6 态)：由 vk_device 能力探针与属性开关统一裁决
@@ -5326,11 +5326,11 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
     // 整池组独立（nvn_vk_pool_set.h）：按实际用到的最高组号判（整池组 NVK_PSET，脏页变体开着再加一组补丁组），最高组号 + 1 ≤ maxBoundDescriptorSets
-    g.pool_set = nvk_pool_set_fits(dev->properties.limits.maxBoundDescriptorSets, NVK_PSET, g.gpl_stage_sets, g.dirty_on) &&
+    g.pool_set = nvk_pool_set_fits(dev->properties.limits.maxBoundDescriptorSets, NVK_PSET, g.dirty_on) &&
                  nvn_plat_flag("nvk_pool_set", 1) != 0;
-    {   // 开不开的依据当场打一行：设备组数上限、阶段独立分组、脏页补丁组、开关
+    {   // 同时记录两项会话开关，实际是否分阶段由各程序决定。
         char line[200];
-        snprintf(line, sizeof line, "独立整池组%s：max_sets=%u（maxBoundDescriptorSets），整池组号 %u，GPL 阶段独立分组 %s，脏页补丁组 %s，开关 nvk_pool_set=%d",
+        snprintf(line, sizeof line, "独立整池组%s：max_sets=%u（maxBoundDescriptorSets），整池组号 %u，GPL 按程序分组 %s，脏页补丁组 %s，开关 nvk_pool_set=%d",
                  g.pool_set ? "开" : "关", dev->properties.limits.maxBoundDescriptorSets, (unsigned)NVK_PSET, g.gpl_stage_sets ? "开" : "关",
                  g.dirty_on ? "开" : "关", nvn_plat_flag("nvk_pool_set", 1));
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);

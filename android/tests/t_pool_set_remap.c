@@ -112,14 +112,14 @@ int main(void) {
     int rc2 = nvn_vk_pool_set_remap(NVN_GPU_SH_FS, code, nw, e, 2, 4, &out); free(out); out = NULL;
     CHECK(rc == NVK_POOL_SET_OK && rc2 == NVK_POOL_SET_OK && a2d == 360 && e[1].binding == 360 && e[0].binding == (144 + 72) * 2,
           "跨程序同类型同号：期望甲 2D 360、乙 3D 432 / 2D 360 → %u / %u / %u", a2d, e[0].binding, e[1].binding);
-    // 12) 开关按最高组号算（整池组 4、脏页补丁组 5）：max 7 开；max 6 开（最高 5 + 1 = 6，零余量）；max 5 关；
-    //     max 5 但脏页变体关（最高 4）开；GPL 分阶段独立 set 一律关
-    CHECK(nvk_pool_set_fits(7, 4, 0, 1) == 1, "max 7 + 脏页：期望开");
-    CHECK(nvk_pool_set_fits(6, 4, 0, 1) == 1, "max 6 + 脏页：期望开（最高 5 不越界）");
-    CHECK(nvk_pool_set_fits(5, 4, 0, 1) == 0, "max 5 + 脏页：期望关（最高 5 越界）");
-    CHECK(nvk_pool_set_fits(5, 4, 0, 0) == 1, "max 5 无脏页：期望开（最高 4）");
-    CHECK(nvk_pool_set_fits(4, 4, 0, 0) == 0, "max 4：期望关");
-    CHECK(nvk_pool_set_fits(8, 4, 1, 1) == 0, "GPL 分阶段：期望关");
+    // 12) 整池组 4，脏页补丁组 5。行是 maxBoundDescriptorSets 4..7，列是脏页关 / 开。
+    const int fits[4][2] = {{0, 0}, {1, 0}, {1, 1}, {1, 1}};
+    for (uint32_t max = 4; max <= 7; max++) {
+        for (int dirty = 0; dirty <= 1; dirty++) {
+            int got = nvk_pool_set_fits(max, 4, dirty);
+            CHECK(got == fits[max - 4][dirty], "max=%u dirty=%d：期望 %d → %d", max, dirty, fits[max - 4][dirty], got);
+        }
+    }
     printf("整池改号用例：12 组，红 %d\n", g_fail);
     return g_fail ? 1 : 0;
 }

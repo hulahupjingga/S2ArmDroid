@@ -5,7 +5,7 @@
 # CANON_UBO8 E2E Lavapipe + Khronos VVL + SyncVal 验证：
 #   1) --gpl-sets-on（nvk_gpl_stage_sets=1，Turnip 缺省）：PRE {0,1} / FS {2,3} + 稠密 UBO binding (0..n-1) + CANON_PRE_DYN/CANON_FS_DYN (N=8) +
 #      FS 库前置 CANON_PRE_DYN 句柄+ 256B 哑 UBO 补写 + 3D 形状夹具（VS 2 稀疏 UBO + FS 3 异号异大小 UBO 读 binding 2 哨兵）+
-#      PRE > N、FS > N 与每阶段 UBO 上限超限静态回退，全部像素精准、0 VVL/SyncVal；
+#      PRE > N、FS > N 与每阶段 UBO 上限超限静态回退；同一命令缓冲交替画分组、仅 FS 整池、VS+FS 整池、分组，核像素与 VVL/SyncVal；
 #   2) --gpl-sets-off（显式设 0 负对照）：同 FS 搭 VS_A/VS_B 的 gpl_key(GPL_FS) 不等、miss=2；
 #   3) --no-gpl（显式 1 但 !use_gpl 零回归）：保持原 set 0 布局与原 push range、0 VVL/SyncVal、像素精准。
 set -euo pipefail
@@ -117,7 +117,31 @@ void main() {
 }
 GLSL
 
-for s in vs_a.vert vs_b.vert vs_many_ubo.vert fs_shared.frag vs_3d.vert fs_3d.frag fs_many_ubo.frag; do
+cat > "$out/shaders/vs_pool.vert" <<'GLSL'
+#version 450
+layout(set = 0, binding = 0) uniform texture2D images[2];
+layout(set = 0, binding = 1) uniform sampler samplers[2];
+layout(location = 0) out vec4 v_col;
+void main() {
+    vec2 p = vec2(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+    v_col = textureLod(sampler2D(images[0], samplers[0]), vec2(0.5), 0.0);
+}
+GLSL
+
+cat > "$out/shaders/fs_pool.frag" <<'GLSL'
+#version 450
+layout(set = 0, binding = 0) uniform texture2D images[2];
+layout(set = 0, binding = 1) uniform sampler samplers[2];
+layout(location = 0) in vec4 v_col;
+layout(location = 0) out vec4 o;
+void main() {
+    vec4 t = texture(sampler2D(images[0], samplers[0]), vec2(0.5));
+    o = vec4(0.25 * v_col.rgb + 0.75 * t.rgb, 1.0);
+}
+GLSL
+
+for s in vs_a.vert vs_b.vert vs_many_ubo.vert fs_shared.frag vs_3d.vert fs_3d.frag fs_many_ubo.frag vs_pool.vert fs_pool.frag; do
     "$glslc_bin" --target-env=vulkan1.1 "$out/shaders/$s" -o "$out/shaders/$s.spv"
 done
 
@@ -144,6 +168,11 @@ uint32_t fixture_pipe_nset(nvn_gpu_pipe p) { return p ? p->nset : 0; }
 int fixture_pipe_gpl_stage_sets(nvn_gpu_pipe p) { return p ? (int)p->gpl_stage_sets : 0; }
 int fixture_pipe_gpl_canon_push(nvn_gpu_pipe p) { return p ? (int)p->gpl_canon_push : 0; }
 uint8_t fixture_pipe_ndyn(nvn_gpu_pipe p, uint32_t set) { return (p && set < 4) ? p->ndyn[set] : 0; }
+int fixture_pipe_pool(nvn_gpu_pipe p, unsigned st) {
+    const nvn_gpu_layout_ent *e = p->stage_ents[st];
+    return p->stage_nent[st] == 2 && e[0].set == 4 && e[1].set == 4 &&
+           e[0].binding == (st == NVN_GPU_SH_VS ? 72 : 360) && e[1].binding == (st == NVN_GPU_SH_VS ? 1 : 289);
+}
 C
 
 cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -174,6 +203,7 @@ for mode in --gpl-sets-on --gpl-sets-off --no-gpl; do
     fi
     grep -E '^GPL_SETS_|^gpl-stage-sets |nvk gpl stats' "$log" || true
     grep -q "gpl-stage-sets ${mode}: failures=0" "$log"
+    if [ "$mode" = "--gpl-sets-on" ]; then grep -q '^GPL_SETS_POOL split -> FS -> VS+FS -> split' "$log"; fi
     if [ "$mode" = "--gpl-sets-off" ]; then echo '【负对照结束】'; fi
     echo "【绿】gpl-stage-sets ${mode}：0 failures，VVL + SyncVal 0 错 0 告警"
 done
