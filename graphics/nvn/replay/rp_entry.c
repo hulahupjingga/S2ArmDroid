@@ -530,17 +530,7 @@ int rp_depth_zero(void) { return g_depth_zero; }
 int rp_origin_lower_left(void) { return g_origin_ll; }
 uint64_t rp_frame(void) { return __atomic_load_n(&g_frame, __ATOMIC_RELAXED); }
 
-// ---------- 事件 / 跨队列：GPU 侧等事件未接（OP_SIGNAL_EVENT+WAIT），所以没有停住的队列 ----------
-void nvn_be_event_written(volatile uint32_t *val) { (void)val; }
-void nvn_be_event_gpu_recorded(volatile uint32_t *val) { (void)val; }
-void nvn_be_xq_flush(void *q, const char *why) { (void)q; (void)why; }
-int nvn_be_xq_fence(void *q, void *s) { (void)q; (void)s; return 0; }
-void nvn_be_xq_sync_forget(const void *s) { (void)s; }
-int nvn_be_xq_owed(const void *s, void **q) { (void)s; (void)q; return 0; }
-int nvn_be_xq_owed_wait(const void *s, uint64_t ns) { (void)s; (void)ns; return 1; }
-void nvn_be_xq_wait_queue(void *q, void *owner) { (void)q; (void)owner; }
-int nvn_be_xq_any(void) { return 0; }
-void nvn_be_xq_resume_ready(void) {}
+// ---------- 事件与跨队列等待见 rp_exec.c 的 rp_xqueue.inc ----------
 uint64_t nvn_be_queue_fence(void *q) { (void)q; return nvn_be_last_fence(); }   // 只有一条队列
 void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence) { (void)q; (void)fence; }
 

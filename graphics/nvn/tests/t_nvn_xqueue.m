@@ -12,6 +12,8 @@
 //   ⑧ 状态里的顶点缓冲是已提交但停住的命令依赖：停住期间来宾 Finalize 内存池，接着回放仍能解析当时的缓冲；没在快照里的地址仍取不到
 //   ⑨ CPU 写的事件（马车世界）：A 等 C，B 后提交；CPU 等到 B 的栅栏才写 C → B 不排在 A 的等待后面（超时放行 0 次），A 在 CPU 写之后拷到 B 的值
 //   ⑩ 停在 CPU 写的事件上时被上屏 / QueueFinish 放行：GPU 上仍等这个事件（不抢跑），CPU 写后完成
+#include "nvn_protos.h"
+extern void *h_nvnBootstrapLoader(const char *name);
 #include <stddef.h>
 #include <stdint.h>
 // 本夹具直接包含 nvn_mtl.m，不链宿主 dsh_miss.inc；#871 的网格源码缓存不在这些场景里，给可被真实现覆盖的弱桩。
@@ -189,6 +191,41 @@ int main(void) { @autoreleasepool {
     int ok10 = settle();
     VERIFY(!early && y2_early == 0, "⑩ 放行回放后 GPU 仍守着 CPU 写的事件：300 ms 内完成 %d（期望 0）、Y2 = %#x（期望 0）", early, y2_early);
     VERIFY(ok10 && Y2[0] == 0x77 && g_evw_forced == fo10, "⑩ CPU 写 C2 后完成 %d、Y2 = %#x（期望 0x77）、超时放行 %llu 次（期望 0）", ok10, Y2[0], (unsigned long long)(g_evw_forced - fo10));
+    // 连续两笔提交各有独立等待。上屏只放行第一笔，第二笔仍须等自己的事件。
+    static volatile uint32_t e1, e2;
+    static stream first, second;
+    nvn_be_event_gpu_recorded(&e1); nvn_be_event_gpu_recorded(&e2);
+    wait_eq(&first, &e1, 1); fill(&first, D, 64, 0x55555555); end(&first);
+    wait_eq(&second, &e2, 1); fill(&second, D, 64, 0x66666666); end(&second);
+    stream *vfirst[] = {&first}, *vsecond[] = {&second};
+    submit(&QA, vfirst, 1); submit(&QA, vsecond, 1);
+    nvn_be_xq_flush(&QA, "test present");
+    REQUIRE(settle());
+    VERIFY(nvn_be_xq_any() && D[0] == 0x55, "上屏只放行第一笔，第二笔仍停靠 %d，D = %#x", nvn_be_xq_any(), D[0]);
+    e2 = 1; nvn_be_event_written(&e2); nvn_be_xq_resume_ready();
+    VERIFY(settle() && !nvn_be_xq_any() && D[0] == 0x66, "第二道信号后继续，D = %#x", D[0]);
+    // ⑪ 从真实 HLE 入口等待欠账；Finalize 强制推进后若又碰到 WAIT，也不能留下队列指针。
+    static volatile uint32_t e11;
+    static stream a11, a12, c11;
+    static NVNqueue qc;
+    nvn_be_event_gpu_recorded(&e11);
+    wait_eq(&a11, &e11, 1); end(&a11);
+    wait_eq(&a12, &e11, 2); fill(&a12, D, 64, 0x88888888); end(&a12);
+    copy(&c11, D, P, 64); end(&c11);
+    stream *va11[] = {&a11}, *va12[] = {&a12}, *vc11[] = {&c11};
+    submit(&QA, va11, 1); submit(&QA, va12, 1);
+    REQUIRE(nvn_be_xq_fence(&QA, &sy));
+    NVNT_nvnQueueWaitSync wait_sync = (NVNT_nvnQueueWaitSync)h_nvnBootstrapLoader("nvnQueueWaitSync");
+    NVNT_nvnQueueFinalize finalize = (NVNT_nvnQueueFinalize)h_nvnBootstrapLoader("nvnQueueFinalize");
+    REQUIRE(wait_sync && finalize);
+    uint64_t before = nvn_be_last_fence();
+    int accepted = wait_sync(&qc, (NVNsync *)&sy);
+    submit(&qc, vc11, 1);
+    VERIFY(accepted && before == nvn_be_last_fence(), "⑪ QueueWaitSync 欠账返回 %d，后续拷贝未提交", accepted);
+    finalize((NVNqueue *)&QA);
+    int drained = !nvn_be_xq_any() && !nvn_be_xq_owed(&sy, NULL);
+    VERIFY(drained && settle() && P[0] == 0x88, "⑪ QueueFinalize 连续两次等待排空 %d，等待方读到 %#x", drained, P[0]);
+    sync_unreg(&sy);
     if (failures) { printf("✗ t_nvn_xqueue：%u 项里 %u 项不符\n", checks, failures); return 1; }
     printf("✓ t_nvn_xqueue：%u 项全过（跨队列事件顺序：等待之后的命令排在满足它的信号之后；同队列后续提交排队；子列表 / 多句柄接着回放；欠着的栅栏；互等报红不死锁；保险放行；状态带过停住点及顶点缓冲寿命；CPU 写的事件也停队列、不让别的队列排在 GPU 等待后面）\n", checks);
     return 0;

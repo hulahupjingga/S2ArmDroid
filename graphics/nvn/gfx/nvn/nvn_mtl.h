@@ -54,12 +54,13 @@ uint64_t nvn_be_sub_commit(void);
 // 一次 NVN 队列提交（hle_nvn.c nvnQueueSubmitCommands）：按跨队列事件顺序回放（nvn_mtl.m nvn_xqueue.inc）——等别的队列还没回放的信号时这条队列余下的命令停住，
 //   信号回放后再接着回放；其余按 sub_begin → sub_index → exec → sub_commit。每段回放前调 nvn_hle_queue_enter(q)、sub_begin 后调 nvn_hle_piece_begun()（hle 实现）
 void nvn_be_submit(void *q, const uint64_t *h, int n);
+void nvn_be_xq_finalize(void *q);                             // 仅 QueueFinalize：排空整条队列，销毁该地址的回放状态
 void nvn_be_xq_flush(void *q, const char *why);                // CPU 要这条队列的工作（QueueFinish / 上屏）：停住的部分立刻放行回放
 void nvn_be_xq_sync_forget(const void *sync);                   // nvnSyncFinalize：从欠表撤掉（同址再初始化后等待不认旧欠账）
 int nvn_be_xq_fence(void *q, void *sync);                       // QueueFenceSync：q 有停住的工作 → 回 1，这个栅栏欠着，那部分回放提交时再发布
 int nvn_be_xq_owed(const void *sync, void **q);                 // 这个同步对象的栅栏是否欠着（q = 欠它的队列）
 int nvn_be_xq_owed_wait(const void *sync, uint64_t ns);         // 等欠着的栅栏发布，最多 ns 纳秒；1 = 已发布
-void nvn_be_xq_wait_queue(void *q, void *owner);                // QueueWaitSync(q, 欠在 owner 上的栅栏)：q 之后的提交排在 owner 停住的工作后面
+void nvn_be_xq_wait_queue(void *q, void *owner, const void *sync); // QueueWaitSync：登记对 owner 欠着的这道栅栏的依赖
 int nvn_be_xq_any(void);                                        // 有没有停住 / 排着的队列（任意线程；nvnEventSignal 先看它，免得每次都取提交锁）
 void nvn_be_xq_resume_ready(void);                              // nvnEventSignal 之后（调用方持提交锁）：停在 CPU 写的事件上、现在满足了的队列接着回放
 

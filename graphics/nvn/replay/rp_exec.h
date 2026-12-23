@@ -71,6 +71,15 @@ int nvn_be_shutdown_session(void);   // 放掉全部后端对象、状态回到 
 
 // ---------- 渲染目标与通道（rp_pass.c）----------
 void rp_pass_set_rt(nvn_gpu_cmd c, const p_set_rt *r);
+// 跨队列停靠只保留逻辑目标，通道、清除与后端资源仍归原段。
+struct rp_pass_binding {
+    p_set_rt rt;
+    tex_t kept[9];
+    int has_rt, tex_bar_pend;
+    uint32_t tgt_w, tgt_h, barrier_bits;
+};
+void rp_pass_binding_save(struct rp_pass_binding *out);
+void rp_pass_binding_load(const struct rp_pass_binding *in);
 void rp_pass_clear_color(nvn_gpu_cmd c, const p_clear_color *cc, const void *rec);
 void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec);
 void rp_pass_barrier(uint32_t bits);   // 游戏的屏障：记下位，下一个通道前交给后端；带「顺序」位、且开着的通道里已有着色器写的，下一笔绘制前结束该通道（见 rp_pass.c）

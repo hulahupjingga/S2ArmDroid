@@ -2106,6 +2106,27 @@ void rp_pass_reset(void) {
     for (int i = 0; i < 8; i++) { if (g_sh[i].v) nvn_gpu_view_release(g_sh[i].v); if (g_sh[i].g) nvn_gpu_tex_release(g_sh[i].g); }
     memset(g_sh, 0, sizeof g_sh); memset(&g_cvt, 0, sizeof g_cvt);
 }
+// P.rt 中的指针已经由 rp_pass_set_rt 改指向 P.kept。保存其值及整份 kept，
+// 还原到同一地址，不持有别的提交的命令内存。只在两段之间（通道已收）调用。
+void rp_pass_binding_save(struct rp_pass_binding *out) {
+    out->rt = P.rt;
+    memcpy(out->kept, P.kept, sizeof P.kept);
+    out->has_rt = P.has_rt;
+    out->tgt_w = P.tgt_w;
+    out->tgt_h = P.tgt_h;
+    out->barrier_bits = P.barrier_bits;
+    out->tex_bar_pend = P.tex_bar_pend;
+}
+void rp_pass_binding_load(const struct rp_pass_binding *in) {
+    P.rt = in->rt;
+    memcpy(P.kept, in->kept, sizeof P.kept);
+    P.has_rt = in->has_rt;
+    P.tgt_w = in->tgt_w;
+    P.tgt_h = in->tgt_h;
+    P.barrier_bits = in->barrier_bits;
+    P.tex_bar_pend = in->tex_bar_pend;
+    sel_drop();
+}
 int rp_pass_is_open(void) { return P.open; }
 int rp_pass_draws(void) { return P.open ? P.ndraw : 0; }
 // 当前通道能不能在两笔之间切开、下一笔按 LOAD 续开（rp_exec.c pass_split）。存储恒为 STORE、续开时没有清除负载才算；

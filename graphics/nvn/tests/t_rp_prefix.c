@@ -17,17 +17,17 @@ void rp_prefix_test_sub(int *n, int *noe, int *ngw);
 
 static volatile uint32_t g_ev;
 static sync_t g_sy;
-static uint64_t g_ts_dst;
+static uint64_t g_ts_dst[4];   // 条件渲染比较两份 16 字节报告（addr 和 addr + 16）。
 
 static void build(stream *s, tex_t *rt) {
     q_env(s);
     const tex_t *cs[1] = {rt};
     put_set_rt_n(s, cs, 1, NULL);
     q_draw(s);
-    q_counter(s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, &g_ts_dst);
+    q_counter(s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_TIMESTAMP, g_ts_dst);
     p_render_cond *rc = put(s, OP_RENDER_COND, sizeof *rc);
     rc->mode = 0;
-    rc->addr = (uint64_t)(uintptr_t)&g_ts_dst;
+    rc->addr = (uint64_t)(uintptr_t)g_ts_dst;
     q_draw(s);
     uint8_t *r = put(s, OP_SIGNAL_EVENT, 16);
     volatile uint32_t *pv = &g_ev;
