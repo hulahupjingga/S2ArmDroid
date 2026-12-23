@@ -3262,6 +3262,49 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     CHECK(shader_load_count == 2 && compiler_calls == 0 && first->c1[0] &&
           first->c1[0] == second->c1[0] && first->c1[0][0] == 0x31,
           "%s reuses stage load across Float masks and identities, loads=%d", prepare_shape, shader_load_count);
+    if (!strcmp(prepare_shape, "fetch")) {
+        // One shader key, three numeric variants, two identities per variant.
+        const uint32_t formats[] = {NVN_FORMAT_RGBA8UI, NVN_FORMAT_RGBA8I, NVN_FORMAT_RGBA8};
+        const uint8_t classes[] = {1, 2, 0};
+        const struct rp_prog *variant[3] = {NULL, NULL, first};
+        for (unsigned pass = 0; pass < 2; pass++) for (unsigned i = 0; i < 3; i++) {
+            sampled_fixture_format = formats[i];
+            bind_pools(120 + pass);
+            int rc = rp_shader_resolve(&q, &p);
+            CHECK(!rc && p && p->lib_sourced && p->dcls[1][0] == classes[i] && !compiler_calls,
+                  "fetch variant %u pass %u must use typed LibPack, translations=%d", i, pass, compiler_calls);
+            if (rc || !p) continue;
+            if (variant[i]) {
+                CHECK(memcmp(variant[i]->identity, p->identity, 32) && variant[i]->sh[1] == p->sh[1],
+                      "fetch variant %u reuses only its prepared module", i);
+            } else variant[i] = p;
+        }
+        CHECK(shader_load_count == 6, "three typed VS/FS pairs loaded once, got %d", shader_load_count);
+        if (variant[0] && variant[1]) {
+            CHECK(memcmp(variant[0]->identity, variant[1]->identity, 32) &&
+                  memcmp(variant[0]->identity, variant[2]->identity, 32), "integer formats have distinct identities");
+            struct nvk_prog_rec rec = {.stage_mask=3, .lp_ok=2};
+            memcpy(rec.keys, gs_keys, 16);
+            // A fresh identity not present in the refusal table even on the red baseline.
+            bind_pools(122);
+            sampled_fixture_format = formats[0];
+            fixture_no_libpack = 1;
+            int rc = rp_shader_resolve(&q, &p);
+            fixture_no_libpack = 0;
+            CHECK(!rc && p && !p->lib_sourced, "obtain isolated warm identity");
+            if (rc || !p) goto done;
+            memcpy(rec.identity, p->identity, 32);
+            compiler_calls = 0;
+            rp_shader_reset();
+            CHECK(!nvk_prog_warm_build(&rec), "warm fetch without texture facts");
+            bind_pools(122);
+            CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && p->dcls[1][0] == 1 &&
+                  !memcmp(p->identity, rec.identity, 32) && !compiler_calls,
+                  "warm Float candidate retired before Uint re-fetch, translations=%d", compiler_calls);
+        }
+        sampled_fixture_format = 0;
+        goto done;
+    }
     if (!scalar) goto done;
 #ifdef S2A_TEST_LP_PREPARED
     const uint32_t float_formats[] = {
@@ -3523,6 +3566,23 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         {lp_key(k[2]), 112, (const uint8_t *)jg0, strlen(jg0)}, {lp_key(k[2]), 115, (const uint8_t *)jg3, strlen(jg3)},
         {lp_key(k[2]), 120, (const uint8_t *)spv_vg0, sizeof spv_vg0}, {lp_key(k[2]), 123, (const uint8_t *)spv_vg3, sizeof spv_vg3},
     };
+    // The original fixture is now a safe fetch. Keep a strict cold/warm refusal
+    // control by routing the very same image through a legal OpCopyObject.
+    uint32_t copied[sizeof libpack_frag_spv / 4 + 4];
+    if (numeric == 1) {
+        memcpy(copied, libpack_frag_spv, sizeof libpack_frag_spv);
+        const size_t n = sizeof libpack_frag_spv / 4;
+        size_t i = 5;
+        while (i < n && copied[i] != (4u << 16 | 100u)) i += copied[i] >> 16; // OpImage
+        if (i + 9 > n || (copied[i+4] & 65535) != 95 || copied[i+7] != copied[i+2]) return 1;
+        memmove(copied+i+8, copied+i+4, (n-i-4)*4);
+        copied[i+4] = 4u << 16 | 83u;
+        copied[i+5] = copied[i+1];
+        copied[i+6] = copied[i+11] = copied[3]++;
+        copied[i+7] = copied[i+2];
+        rec[3].d = (const uint8_t *)copied;
+        rec[3].n = sizeof copied;
+    }
     // The fragment consumes input location 37; neither synthetic producer exports a user location.
     static const uint32_t fragment_input[] = {
         0x07230203, 0x00010300, 0, 8, 0, 0x00040047, 4, 30, 37, 0x00030016, 1, 32,
@@ -3621,7 +3681,9 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
             struct rp_shader_req q = {0}; q.prim = 4;
             const struct rp_prog *pg = NULL;
             int rc = rp_shader_resolve(&q, &pg);
-            CHECK(!rc && pg && pg->lib_sourced == (i == 0) && compiler_calls == (i != 0),
+            const int accept = numeric == 2 || i == 0;
+            CHECK(!rc && pg && pg->lib_sourced == accept && compiler_calls == !accept &&
+                  (!accept || pg->dcls[1][1] == i),
                   "cold sampled numeric admission format %u, rc=%d translations=%d", formats[i], rc, compiler_calls);
             // 旧清单从一次普通编译取得；独立池长让它不会命中上面冷路径刚写的拒收表。
             bind_pools(101); rp_shader_reset(); fixture_no_libpack = 1;
@@ -3633,7 +3695,8 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
             rp_shader_reset(); compiler_calls = 0;
             CHECK(!nvk_prog_warm_build(&rec), "warm candidate built before request facts");
             pg = NULL; rc = rp_shader_resolve(&q, &pg);
-            CHECK(!rc && pg && pg->lib_sourced == (i == 0) && compiler_calls == (i != 0),
+            CHECK(!rc && pg && pg->lib_sourced == accept && compiler_calls == !accept &&
+                  (!accept || pg->dcls[1][1] == i),
                   "warm sampled numeric admission format %u, rc=%d translations=%d", formats[i], rc, compiler_calls);
         }
         goto cleanup_gs;
@@ -4601,6 +4664,7 @@ int main(int argc, char **argv) {
         output_fixture_class = atoi(argv[3]);
         return gs_libpack_test(0, 0);
     }
+    if (argc == 2 && !strcmp(argv[1], "--lp-numeric-fetch")) return gs_libpack_test(0, 2);
     if (argc == 2 && !strcmp(argv[1], "--lp-numeric")) return gs_libpack_test(0, 1);
     if (argc == 2 && !strcmp(argv[1], "--lp-ubo-peek")) { fixture_ubo_peek = 1; return gs_libpack_test(0, 0); }
 #ifdef S2A_TEST_LP_PREPARED

@@ -393,6 +393,79 @@ static void c0_patch_spv(uint32_t *w, size_t nw, int what) {
 }
 
 #include "libpack_fout_cases.h"
+#include "libpack_snum_cases.h"
+
+static void sampled_case_test(enum snum_case mode, int cls) {
+    const char *names[] = {
+        "2D", "3D", "2D array", "Buffer", "direct Buffer", "multisample", "two same-class images", "Uint and Sint",
+        "UBO", "separate", "typed neighbor", "multiple fetches", "query only", "warm", "stage", "bank", "word", "implicit", "explicit", "call", "access",
+        "copy", "phi", "select", "store", "depth", "half", "storage", "vec3", "gather", "read",
+        "image call", "loaded call", "late use", "decoration", "descriptor array", "conflict", "bad mask"
+    };
+    _Static_assert(sizeof names / sizeof *names == SN_COUNT, "case names");
+    uint32_t spv[320];
+    size_t bytes = snum_fragment(spv, mode);
+    int both = mode == SN_BOTH || mode == SN_MIXED || mode == SN_TYPED || mode == SN_CONFLICT;
+    struct s2a_libpack_sampled_numeric facts[] = {
+        {.stage=mode == SN_STAGE ? 0 : 1, .cls=cls, .cbuf_slot=mode == SN_UBO ? 6 :
+            mode == SN_BANK || mode == SN_SEPARATE ? 2 : -1,
+         .handle=mode == SN_UBO ? 92 : mode == SN_SEPARATE ? 90 : mode == SN_WORD ? 12 : 8},
+        {.stage=1, .cls=mode == SN_BOTH ? cls : mode == SN_MIXED ? 5-cls : 3, .cbuf_slot=-1, .handle=mode == SN_CONFLICT ? 8 : 10},
+    };
+    struct s2a_libpack_gfx gfx = {.sampled_numeric=mode == SN_WARM ? NULL : facts,
+                                 .sampled_numeric_count=mode == SN_WARM ? 0 : 1 + both};
+    char meta[384], why[192] = "";
+    const char *binding = mode == SN_UBO ? "\"tex_ubo\",\"reg\":3,\"off\":368" :
+        mode == SN_SEPARATE ? "\"tex\",\"reg\":128" :
+        mode == SN_BUFFER || mode == SN_DIRECT ? "\"tbuf\",\"reg\":0" : "\"tex\",\"reg\":0";
+    snprintf(meta, sizeof meta, "{\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+             "{\"msl_name\":\"fp_t0\",\"arg_id\":0,\"kind\":%s},"
+             "{\"msl_name\":\"fp_t1\",\"arg_id\":1,\"kind\":\"tex\",\"reg\":1}]}", binding);
+    uint8_t *json = NULL;
+    size_t size = 0;
+    struct fd_program parsed = {0};
+    int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, meta, spv, bytes,
+                        &json, &size, why, sizeof why);
+    int ok = !rc && !nvn_vk_program_parse_graphics(json, size, &parsed, why, sizeof why);
+    CHECK(ok, names[mode]);
+    if (ok) {
+        struct fd_stage *s = &parsed.stage[1];
+        const uint32_t *w = (const uint32_t *)s->spirv;
+        size_t n = s->spirv_bytes / 4;
+        if (mode >= SN_WARM) {
+            CHECK(s->spirv_bytes == bytes && !memcmp(w, spv, bytes), names[mode]);
+        } else {
+            const struct fd_image_declaration *a = nvn_vk_image_declaration(s, 0, 4);
+            const struct fd_image_declaration *b = nvn_vk_image_declaration(s, 0, 10);
+            CHECK(a && a->cls == cls-1 && b && b->cls == (both ? facts[1].cls-1 : 0), names[mode]);
+            unsigned casts = 0;
+            for (size_t j = 5; j < n && w[j] >> 16; j += w[j] >> 16) {
+                if ((w[j] & 65535) != SpvOpImageFetch) continue;
+                size_t k = j + (w[j] >> 16);
+                if (k+4 <= n && w[j+2] >= 80 && w[j+2] < w[3] && w[k] == (4u<<16 | SpvOpBitcast) &&
+                    w[k+1] == 4 && w[k+2] == (mode == SN_MULTI && casts ? 62 : 50+casts) && w[k+3] == w[j+2]) casts++;
+            }
+            unsigned want = mode == SN_QUERY ? 0 : mode == SN_MULTI || mode == SN_BOTH || mode == SN_MIXED ? 2 : 1;
+            CHECK(casts == want, "fetch uses a fresh ID then bitcasts into original vec4 result");
+        }
+        nvn_vk_program_free(&parsed);
+    }
+    free(json);
+}
+
+static void sampled_adapt_test(const char *root) {
+    snprintf(g_dir, sizeof g_dir, "%s/snum", root);
+    if (mkdir(g_dir, 0700)) { CHECK(0, "make sampled adapt fixture"); return; }
+    for (enum snum_case mode = 0; mode < SN_COUNT; mode++) {
+        sampled_case_test(mode, 2);
+        if (mode < SN_WARM) sampled_case_test(mode, 3);
+    }
+    char path[sizeof g_dir + 16];
+    snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+    snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path);
+    rmdir(g_dir);
+    snprintf(g_dir, sizeof g_dir, "%s", root);
+}
 
 // Pin the inode across atomic publication, then shorten that same inode in place.
 static void shard_lifetime(void) {
@@ -2583,6 +2656,7 @@ int main(void) {
     snprintf(cleanup, sizeof cleanup, "%s/bad/lib.idx", tmpl); unlink(cleanup);
     snprintf(cleanup, sizeof cleanup, "%s/bad", tmpl); rmdir(cleanup);
     fragment_adapt_test(tmpl);
+    sampled_adapt_test(tmpl);
     rmdir(tmpl);
     {   // 片元输出映射：期望值按汇编源手算（location 1 vec4 = 0xF0；location 3 分量 1..2 = 0x6000；FragDepth 不占颜色目标）
         uint32_t m = 0;

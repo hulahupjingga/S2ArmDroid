@@ -240,6 +240,7 @@ def main():
 
     if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain'], ['--lp-prepared-mutants']):
         cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
+                 ('fetch', 'sampler2D tex', '', 'texelFetch(tex, ivec2(uv), 0)'),
                  ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
                  ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
                   'texture(tex, uv) + texture(aliasTex, uv)'),
@@ -282,6 +283,8 @@ void main() {{
 
         if sys.argv[1:] == ['--lp-prepared-mutants']:
             variants = [
+                ('warm-numeric', 'if (retry_warm || (outputs_ok && e->warm))', 'if (!outputs_ok && retry_warm)',
+                 'fetch', 'warm Float candidate retired before Uint re-fetch'),
                 ('empty-source', 'if (atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
                  'if (0 && atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
                  'scalar', 'empty resident table source acquires'),
@@ -314,7 +317,7 @@ void main() {{
         name = 'libpack-prepared' if sanitized else 'libpack-prepared-plain'
         first = build(name, shader_text, ('--lp-prepared',))
         results = [first]
-        arms = [('--lp-prepared-off',), ('--lp-prepared-facts',),
+        arms = [('--lp-prepared-off',), ('--lp-prepared-facts',), ('--lp-numeric',), ('--lp-numeric-fetch',),
                 *(('--lp-prepared', *fixture) for fixture in fixtures)]
         for args in arms:
             results.append(subprocess.run([str(out / name), *args],
@@ -333,6 +336,10 @@ void main() {{
             return 0
 
         variants = [
+            ('no-memo-numeric', 'if (gfx->sampled_numeric_count)', 'if (0 && gfx->sampled_numeric_count)',
+             'cold memo for numeric class 1'),
+            ('no-source-numeric', '    s2a_sha256_update(&h, q->memo_key + LP_MEMO_SNUM, 32);', '',
+             'source key separates 1 from 0'),
             ('one-class', '    return fi.kind == NVN_FMT_UINT ? 2 : fi.kind == NVN_FMT_SINT ? 3 : 1;',
              '    return 1;', 'prepared rejects cross-class R8Unorm -> R8Uint'),
             ('skip-class-comparison',
@@ -573,7 +580,7 @@ void main() {{
         return rc
 
     live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--peek-live',
-                  '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-ubo-peek')
+                  '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-numeric-fetch', '--lp-ubo-peek')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
         sys.stdout.write(result.stdout)

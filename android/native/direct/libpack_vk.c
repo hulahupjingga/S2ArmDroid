@@ -501,7 +501,7 @@ int s2a_libpack_single_combined(const uint8_t *spv, size_t n, uint32_t set, uint
 
 enum { LP_STAGE_BINDINGS = 64 };
 enum lp_binding_owner { LP_BINDING_ABSENT, LP_BINDING_GUEST, LP_BINDING_SUPPORT };
-struct lp_emitted_binding { uint32_t number; enum lp_binding_owner owner; };
+struct lp_emitted_binding { uint32_t number; enum lp_binding_owner owner; uint8_t sampled_cls; };
 struct lp_emitted_bindings {
     struct lp_emitted_binding entry[LP_STAGE_BINDINGS];
     int count, uses_v2;
@@ -525,7 +525,7 @@ _Static_assert(LP_NVN_STAGES == 6, "keys[6][8] in s2a_libpack_program_v1 is inde
 
 static void lp_record_binding(struct lp_emitted_bindings *bindings, uint32_t number, enum lp_binding_owner owner) {
     if (bindings->count < LP_STAGE_BINDINGS)
-        bindings->entry[bindings->count] = (struct lp_emitted_binding){number, owner};
+        bindings->entry[bindings->count] = (struct lp_emitted_binding){number, owner, 0};
     bindings->count++;
 }
 
@@ -551,11 +551,13 @@ static int lp_kind_metal_only(const char *kind) {
 }
 
 #include "libpack_texture_pool.h"
+#include "libpack_snum.h"
 
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
-                            int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
+                            int stage_no, const char *v1_stage, unsigned nvn, const uint8_t *spv, size_t spv_size,
                             int reflect_only, int pool_binding, const struct s2a_libpack_gfx *gfx, struct lp_tex_pool pools[LP_POOLS],
                             int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+    const int compute = nvn == 5;
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
         return lp_fail(why, why_size, "%s: no bindings array", lib_stage);
@@ -607,11 +609,13 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         const char *v1kind = NULL; uint32_t slot = 0; int has_slot = 0;
         uint32_t sampler_slot = 0; int has_sampler_slot = 0;
         char provenance[320] = "";   // storage 三元出处（nvnSlot / uboSlot+uboOffset / uboPtr）；texture 的 uboHandle / sampler
+        uint8_t sampled_cls = 0;
         if (sampler_half) continue;
         if (!strcmp(kind, "tex") || !strcmp(kind, "tbuf") || !strcmp(kind, "tex_pool")) {
             uint32_t reg = 0; int has_reg = !jf_u32(b, "reg", &reg);
             v1kind = "texture";
             if (has_reg && strcmp(kind, "tex_pool")) { slot = lp_tex_slot_word(reg); has_slot = slot != 0; }
+            if (has_slot) sampled_cls = lp_snum_class(gfx, nvn, reg >= 128 ? 2 : -1, slot);
             // 只有经 c2 两张表读到类型 1 的来源才写 v2 samp_slot。仍是一条组合图像描述符，采样器半边不另出行。
             if (has_slot && reg >= 128 && !strcmp(kind, "tex")) {
                 char sn[72]; struct s2a_jv sb; char sk[24] = "";
@@ -635,6 +639,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             if (jf_str(b, "msl_type", ty, sizeof ty) || strncmp(ty, "array<", 6)) {
                 struct lp_uword w;
                 if (lp_uword_read(b, msl, 0, &w)) return lp_fail(why, why_size, "%s bindings[%u] %s: %s without reg 0..15 / off", lib_stage, i, msl, kind);
+                if (!w.pair && !w.sid && !(w.off % 4))
+                    sampled_cls = lp_snum_class(gfx, nvn, w.reg + 3, w.off / 4);
                 struct jw u = {0};
                 jw_str(&u, ",\"uboHandle\":"); lp_uword_emit(&u, &w);
                 char sn[72]; struct s2a_jv sb;
@@ -754,6 +760,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         if (!mappable)
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' has no consumable guest source", lib_stage, i, msl, kind);
         lp_record_binding(emitted, binding, is_support ? LP_BINDING_SUPPORT : LP_BINDING_GUEST);
+        if (emitted->count <= LP_STAGE_BINDINGS) emitted->entry[emitted->count-1].sampled_cls = sampled_cls;
         jw_fmt(j, "%s{\"kind\":\"%s\",\"stage\":\"%s\",\"set\":0,\"binding\":%u", *sep ? "," : "", v1kind, is_support ? "program" : v1_stage, binding);
         *sep = 1;
         if (compute || is_pmark) jw_str(j, ",\"count\":1");   // 已读标记：消费端按单个描述符认（nvk_shader.c kind 5 count 1）   // 计算合同必填；.spv 里每个成员是单个描述符（数组形的 tex_c2a 等无槽，解析器另拒）
@@ -1443,7 +1450,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
         struct lp_tex_pool pools[LP_POOLS] = {0};
-        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, pool_binding, gfx, pools,
+        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, nvn, spv, sn, refl, pool_binding, gfx, pools,
                              bind_sep, emitted, why, why_size)) goto done;
         int any_pool = 0;
         for (int k = 0; k < LP_POOLS; k++) any_pool |= pools[k].count != 0;
@@ -1458,6 +1465,7 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;
         }
+        if (gfx && gfx->sampled_numeric) lp_adapt_sampled_numeric(contract, &spv, &sn);
         if (!emitted->uses_v2) {
             // v1 沿用按反射核对和补写。若另一段选了 v2，整份合成时会重新核对实际发出记录。
             for (int i = 0; i < declared->count; i++) {
