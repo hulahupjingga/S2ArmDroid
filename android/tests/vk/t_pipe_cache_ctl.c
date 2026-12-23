@@ -280,6 +280,8 @@ static void loaded_bytes_cb(void *u, const char *name, uint64_t v) {
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
     if (!strcmp(name, "nvk_pipe_bg_limit")) return gate_case ? dflt : 3;
+    // gate_case 测亲和力恢复与探针/关局握手；no_bc 模拟档下软件 lavapipe+VVL 并发编 5 条 BC 计算管线会吃满 250 ms 探针预算
+    if (!strcmp(name, "nvk_bcdec_prewarm")) return gate_case ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_cache_ctl")) return g_flag_off ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_cache")) return g_no_plc ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_serial")) return g_serial_mode ? 1 : 0;
