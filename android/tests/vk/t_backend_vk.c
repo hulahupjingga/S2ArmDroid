@@ -12230,7 +12230,7 @@ static void c209_fill(nvn_gpu_shader_src *src, nvn_gpu_layout *lay, nvn_gpu_layo
     memset(src, junk, sizeof *src); memset(lay, junk, sizeof *lay); memset(ent, junk, 2 * sizeof *ent);
     for (int i = 0; i < 2; i++) { nvn_gpu_layout_ent *e = &ent[i]; e->set = 1; e->cls = 2; e->access = 3; e->src_kind = 4; e->binding = (uint16_t)(5 + i); e->src_reg = 6; e->src_off = 7; e->count = 8; e->aid = 9; e->stages = 10; e->src_reg2 = 11; }
     lay->ent = ent; lay->nent = 2; lay->push_off = 4; lay->push_bytes = 8; lay->support_bytes = 12; memset(lay->id, 0x5a, sizeof lay->id); lay->id_src = id;
-    src->stage = NVN_GPU_SH_VS; memset(src->key, 0x33, sizeof src->key); src->kind = NVN_GPU_BLOB_SPIRV; src->blob = blob; src->bytes = bytes; src->entry = entry; src->layout = lay; src->precompiled = 1;
+    src->stage = NVN_GPU_SH_VS; memset(src->key, 0x33, sizeof src->key); src->kind = NVN_GPU_BLOB_SPIRV; src->blob = blob; src->bytes = bytes; src->entry = entry; src->layout = lay; src->precompiled = 1; src->mesh_wrapped = 0;
 }
 static void c209_key_bytes(void) {
     uint32_t blob[8] = {0x07230203, 1, 2, 3, 4, 5, 6, 7}, blob2[8];
@@ -12240,7 +12240,7 @@ static void c209_key_bytes(void) {
     memcpy(blob2, blob, sizeof blob2);
     c209_fill(&src, &lay, ent, blob, sizeof blob, entry, id, 0);
     nvn_vk_dbg_shader_content_key(&src, k0);
-    static const size_t fs[][2] = {C209_F(nvn_gpu_shader_src, stage), C209_F(nvn_gpu_shader_src, key), C209_F(nvn_gpu_shader_src, kind), C209_F(nvn_gpu_shader_src, precompiled)};
+    static const size_t fs[][2] = {C209_F(nvn_gpu_shader_src, stage), C209_F(nvn_gpu_shader_src, key), C209_F(nvn_gpu_shader_src, kind), C209_F(nvn_gpu_shader_src, precompiled), C209_F(nvn_gpu_shader_src, mesh_wrapped)};
     static const size_t fl[][2] = {C209_F(nvn_gpu_layout, push_off), C209_F(nvn_gpu_layout, push_bytes), C209_F(nvn_gpu_layout, support_bytes), C209_F(nvn_gpu_layout, id)};
     static const size_t fe[][2] = {C209_F(nvn_gpu_layout_ent, set), C209_F(nvn_gpu_layout_ent, cls), C209_F(nvn_gpu_layout_ent, access), C209_F(nvn_gpu_layout_ent, src_kind), C209_F(nvn_gpu_layout_ent, binding),
         C209_F(nvn_gpu_layout_ent, src_reg), C209_F(nvn_gpu_layout_ent, src_off), C209_F(nvn_gpu_layout_ent, count), C209_F(nvn_gpu_layout_ent, aid), C209_F(nvn_gpu_layout_ent, stages), C209_F(nvn_gpu_layout_ent, src_reg2)};
