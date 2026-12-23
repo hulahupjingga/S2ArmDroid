@@ -2,6 +2,7 @@
 // 会话只测一次。协调线程连同子线程共持一个 pipe_call，最后一个 Vulkan 对象销毁后才归还。
 // 时限只约束新调用，驱动中已开始的编译不能取消。探针不进游戏管线表，也不读写持久缓存。
 #include "backend_vulkan_pipe_probe_spv.h"
+#include "nvn_vk_thread.h"
 #include <sched.h>
 
 struct pipe_probe {
@@ -104,7 +105,7 @@ static int pipe_probe_round(struct pipe_probe *p, int threads, int first, int pe
     p->start = p->ready = 0;
     for (; n < threads && pipe_probe_live(p); n++) {
         s[n] = (struct pipe_sample){.p = p, .first = first + n * per, .count = per};
-        if (pthread_create(&tid[n], NULL, pipe_probe_worker, s + n)) break;
+        if (nvk_driver_thread_create(&tid[n], pipe_probe_worker, s + n, 0)) break;
     }
     pthread_mutex_lock(&p->mu);
     while (p->ready < n) pthread_cond_wait(&p->cv, &p->mu);
@@ -169,9 +170,8 @@ static void pipe_probe_start(VkDevice device) {
     // 在起线程前占住本次会话，避免延迟调度的线程在下一局误用旧设备。
     if (!pipe_call_enter(NULL)) return;
     pthread_t t;
-    if (!pthread_create(&t, NULL, pipe_probe_main, (void *)device)) pthread_detach(t);
-    else {
-        nvn_plat_log(NVN_PLAT_LOG_WARN, "pipe", "[s2a] pipe_gate probe: pthread_create failed -> bg_limit=3");
+    if (nvk_driver_thread_create(&t, pipe_probe_main, (void *)device, 1) != 0) {
+        nvn_plat_log(NVN_PLAT_LOG_WARN, "pipe", "[s2a] pipe_gate probe: nvk_driver_thread_create failed -> bg_limit=3");
         pipe_call_leave();
     }
 }

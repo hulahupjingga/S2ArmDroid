@@ -25,6 +25,8 @@ DRIVER = {
     "nvn/backend_vulkan.c:bcdec_prewarm_main": "预建 BC 解码计算管线",
     "gfx_plat/nvk_gpl_warm.inc:gpl_warm_worker_main": "GPL 分段预热",
     "gfx_plat/nvk_shader.c:peek_fetch_main": "推演取库：取到程序后在本线程建图形 / 计算管线（rp_peek.inc pk_fetch_done / pk_cs_done）",
+    "nvn/backend_vulkan_pipe_probe.inc:pipe_probe_main": "编译并发探针主线程：热身编译管线并派生测量工人",
+    "nvn/backend_vulkan_pipe_probe.inc:pipe_probe_worker": "编译并发探针工人：实测 vkCreateGraphicsPipelines 吞吐",
 }
 
 # 不进驱动编译器的线程（文件 : 入口 → 理由）。
