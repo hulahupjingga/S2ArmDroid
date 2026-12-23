@@ -411,8 +411,9 @@ static void gpl_log_stats(const char *tag) {
     }
 }
 
+struct gpl_build { const nvn_gpu_pipe_desc *recipe; uint64_t wall_ns; };
 static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphicsPipelineCreateInfo *ci,
-                           struct gpl_ref *ref, int *out_missed, int is_warm) {
+                           struct gpl_ref *ref, int *out_missed, int is_warm, struct gpl_build *build) {
     if (out_missed) *out_missed = 0;
     if (ref) *ref = (struct gpl_ref){NULL, VK_NULL_HANDLE};
     struct gpl_part_stats *st = &gpl_stats[part];
@@ -420,6 +421,10 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
     const uint32_t nb = gpl_nbuckets[part];
     const uint32_t bidx = ((uint32_t)key[0] | ((uint32_t)key[1] << 8)) & (nb - 1u);
     struct gpl_entry *bucket = gpl_tab[part][bidx], *slot;
+    const int gated = (part == GPL_PRE || part == GPL_FS) &&
+                      !(ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT);
+    struct pipe_gate_job job = {.priority = pipe_priority_for(is_warm || t_warm_scope, t_demand_worker),
+                                .recipe = build ? build->recipe : NULL, .part = part, .key = key};
     pthread_mutex_lock(&gpl_mu);
 #ifdef S2A_NVK_BACKEND_HOST_TEST
     if (!is_warm) memcpy(gpl_last_keys[part], key, 32);
@@ -456,7 +461,19 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
             }
         }
         if (i == GPL_WAYS) break;
-        pthread_cond_wait(&gpl_changed, &gpl_mu);
+        if (!gated) {
+            pthread_cond_wait(&gpl_changed, &gpl_mu);
+            continue;
+        }
+        // 不在持有表锁时取闸锁。重新拿到表锁后复查占位，防止错过发布。
+        pthread_mutex_unlock(&gpl_mu);
+        pipe_gate_join(&job, 1);
+        pthread_mutex_lock(&gpl_mu);
+        if (bucket[i].pins && !bucket[i].handle && !memcmp(key, bucket[i].key, 32))
+            pthread_cond_wait(&gpl_changed, &gpl_mu);
+        pthread_mutex_unlock(&gpl_mu);
+        pipe_gate_join(&job, 0);
+        pthread_mutex_lock(&gpl_mu);
     }
     if (is_warm && !slot) {
         pthread_mutex_unlock(&gpl_mu);
@@ -500,14 +517,13 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
     }
     VkPipeline lib = VK_NULL_HANDLE;
     // 此处已放开 gpl_mu。停局拒收也走下方失败发布，释放占位并唤醒同键等待者。
-    const int gated = (part == GPL_PRE || part == GPL_FS) &&
-                      !(ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT);
-    const int bg = is_warm || t_warm_scope || t_demand_worker;
-    const int admitted = !gated || pipe_compile_gate_enter(bg);
+    const enum pipe_priority permit = gated ? pipe_compile_gate_enter(job) : PIPE_CANCELLED;
+    const int admitted = !gated || permit;
     const uint64_t t0 = now_ns();
     VkResult r = admitted ? plc_vk_gfx(g.d, g_plc, 1, ci, NULL, &lib) : VK_NOT_READY;
-    const uint64_t dt = now_ns() - t0;
-    if (admitted && gated) pipe_compile_gate_leave(bg);
+    const uint64_t dt = admitted ? now_ns() - t0 : 0;
+    if (build) build->wall_ns += dt;
+    if (permit) pipe_compile_gate_leave(permit);
     if (!is_warm) {
         atomic_fetch_add_explicit(&st->build_ns_sum, dt, memory_order_relaxed);
         gpl_atomic_max(&st->build_ns_max, dt);
@@ -588,7 +604,7 @@ static VkResult gpl_get_ex(unsigned part, const uint8_t key[32], const VkGraphic
 }
 
 static inline VkResult gpl_get(unsigned part, const uint8_t key[32], const VkGraphicsPipelineCreateInfo *ci, struct gpl_ref *ref) {
-    return gpl_get_ex(part, key, ci, ref, NULL, 0);
+    return gpl_get_ex(part, key, ci, ref, NULL, 0, NULL);
 }
 
 static void gpl_close(void) {
@@ -653,7 +669,7 @@ static VkResult gpl_part_get(unsigned n, const nvn_gpu_pipe_desc *d, const VkGra
                              const VkPipelineLayoutCreateInfo *pre_pli, VkPipelineLayout pre_layout,
                              const VkPipelineLayoutCreateInfo *fs_pli, VkPipelineLayout fs_layout,
                              const VkPipelineRenderingCreateInfo *dyn_ri,
-                             uint32_t guard_slots, int is_warm, struct gpl_ref *out_ref, int *out_missed) {
+                             uint32_t guard_slots, int is_warm, struct gpl_ref *out_ref, int *out_missed, struct gpl_build *build) {
     if (!is_warm && n == GPL_PRE && !atomic_load_explicit(&gpl_pre_seen, memory_order_relaxed)) {
         atomic_store_explicit(&gpl_pre_clip_neg1, d->clip_neg1 ? 1 : 0, memory_order_relaxed);
         atomic_store_explicit(&gpl_pre_seen, 1, memory_order_release);
@@ -789,7 +805,7 @@ static VkResult gpl_part_get(unsigned n, const nvn_gpu_pipe_desc *d, const VkGra
     uint8_t key[32];
     gpl_key(n, d, gp, part_pli, guard_slots, key);
     int missed = 0;
-    VkResult r = gpl_get_ex(n, key, &ci, out_ref, &missed, is_warm);
+    VkResult r = gpl_get_ex(n, key, &ci, out_ref, &missed, is_warm, build);
     if (out_missed) *out_missed = missed;
     if (__builtin_expect(!is_warm && missed && gpl_attr_on() && (n == GPL_PRE || n == GPL_FS), 0)) {
         const int pre_is_canon = (fs_pli && fs_pli->setLayoutCount >= 2u && fs_pli->pSetLayouts &&
@@ -804,13 +820,13 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
                          const VkPipelineLayoutCreateInfo *pre_pli, VkPipelineLayout pre_layout,
                          const VkPipelineLayoutCreateInfo *fs_pli, VkPipelineLayout fs_layout,
                          const VkPipelineRenderingCreateInfo *dyn_ri,
-                         uint32_t guard_slots, VkPipeline *result) {
+                         uint32_t guard_slots, VkPipeline *result, struct gpl_build *build) {
     struct gpl_ref refs[GPL_PARTS] = {0};
     VkPipeline handles[GPL_PARTS];
     VkResult r = VK_SUCCESS;
     unsigned n = 0;
     for (; n < GPL_PARTS; ++n) {
-        r = gpl_part_get(n, d, gp, layout, pre_pli, pre_layout, fs_pli, fs_layout, dyn_ri, guard_slots, 0, &refs[n], NULL);
+        r = gpl_part_get(n, d, gp, layout, pre_pli, pre_layout, fs_pli, fs_layout, dyn_ri, guard_slots, 0, &refs[n], NULL, build);
         if (r != VK_SUCCESS) break;
         handles[n] = refs[n].handle;
     }
@@ -822,6 +838,7 @@ static VkResult gpl_link(const nvn_gpu_pipe_desc *d, const VkGraphicsPipelineCre
         const uint64_t lt0 = now_ns();
         r = plc_vk_gfx(g.d, g_plc, 1, &link, NULL, result);
         const uint64_t ldt = now_ns() - lt0;
+        if (build) build->wall_ns += ldt;
         atomic_fetch_add_explicit(&gpl_link_calls, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&gpl_link_ns_sum, ldt, memory_order_relaxed);
         gpl_atomic_max(&gpl_link_ns_max, ldt);

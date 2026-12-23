@@ -28,6 +28,7 @@ void nvn_vk_buf_pre_stop(void) __attribute__((weak));
 void nvk_session_request_stop(void) {
     uint64_t expected = 0, now = mono_ns();
     atomic_compare_exchange_strong_explicit(&g_stop_started, &expected, now, memory_order_acq_rel, memory_order_acquire);
+    nvn_gpu_pipe_gate_cancel();   // 先唤醒被限流的建者，不能让它们耗尽下面的有界 join
     if (nvn_vk_buf_pre_stop) nvn_vk_buf_pre_stop();
     // 首用管线后台构建先收（有界 join：丢弃未开工队列、只等当前一条建完），且必须在 nvk_shader_stop 之前：
     // 该线程要借用程序、调 nvn_gpu_pipe_get，着色器准入还开着才借得到。
@@ -104,6 +105,8 @@ static int session_open(struct s2a_vk_device *dev, const char *cache_dir, int gl
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+    // request_stop 不取会话锁，可能早于本次后端 open 的开闸点。
+    if (atomic_load_explicit(&g_stop_started, memory_order_acquire)) nvn_gpu_pipe_gate_cancel();
     if (gl) {   // GL 直通：没有 NVN 回放，下面的预热 / 写跟踪 / 首用管线线程都用不上
         rp_present_external_only(1);
         g_ready = 1;
@@ -198,6 +201,7 @@ void nvn_vk_frame_log_dump(void) __attribute__((weak));
 int nvk_session_close(void) {
     pthread_mutex_lock(&g_mu);
     if (!g_ready) { pthread_mutex_unlock(&g_mu); return 0; }
+    nvn_gpu_pipe_gate_cancel();
     nvn_vk_pipe_demand_stop();
     if (!nvn_vk_pipe_demand_quiescent()) {
         __android_log_print(ANDROID_LOG_ERROR, TAG,

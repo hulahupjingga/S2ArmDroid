@@ -56,10 +56,19 @@ int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
     pthread_mutex_unlock(&g_mu);
     return hit;
 }
+static int pi_eq(const void *a, const void *b) { return !memcmp(a, b, sizeof(nvn_gpu_pipe_desc)); }
+#include "backend_vulkan_pipe_gate.inc"
+void nvk_pipe_demand_waiting(const nvn_gpu_pipe_desc *d) {
+    pipe_gate_waiting_for(d);
+}
 static _Thread_local int demand_worker;
 void nvk_pipe_demand_worker_enter(void) { demand_worker = 1; }
 nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     (void)mode;
+    enum pipe_priority permit = pipe_compile_gate_enter((struct pipe_gate_job){
+        .priority = pipe_priority_for(0, demand_worker), .recipe = d});
+    if (!permit) return (nvn_gpu_rc){NVN_GPU_E_STOPPED};
+    pipe_compile_gate_leave(permit);
     pthread_mutex_lock(&g_mu);
     g_build_calls++;
     if (g_order_n < 32 && d) g_order[g_order_n++] = d->prim;
@@ -579,9 +588,25 @@ int main(void) {
     a.st[0].sh = g_prog.sh[0]; a.st[1].sh = g_prog.sh[1]; a.prim = 3;
 
     nvn_gpu_pipe cached = NULL, out = NULL; char why[128];
+    // 闸满且 worker 已出队，提交线程接不回来。等本配方要能直接提档，不依赖预热归还名额。
+    pipe_compile_gate_open(1);
+    struct pipe_gate_job warm = {.priority = PIPE_WARM};
+    CHECK(pipe_compile_gate_enter(warm) == PIPE_WARM, "warm fills gate");
     int k = nvn_vk_pipe_demand_kick(&a, idA, &cached);
     CHECK(k == NVK_DEMAND_PENDING, "first kick PENDING");
+    int waiting = 0;
+    for (int i = 0; i < 2000 && !waiting; i++) {
+        pthread_mutex_lock(&g_gate_mu);
+        waiting = g_bg_waiting;
+        pthread_mutex_unlock(&g_gate_mu);
+        if (!waiting) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    CHECK(waiting == 1, "worker queued at compile gate");
     int w = nvn_vk_pipe_demand_wait(&a, idA, 2000, &out, why, sizeof why);
+    CHECK(!w && out, "foreground wait promotes worker before warm releases");
+    pipe_compile_gate_leave(PIPE_WARM);
+    if (w) w = nvn_vk_pipe_demand_wait(&a, idA, 2000, &out, why, sizeof why);
+    pipe_compile_gate_open(0);
     CHECK(w == 0 && out != NULL, "wait READY after background build");
     nvn_gpu_pipe hit = NULL;
     CHECK(nvn_gpu_pipe_lookup(&a, &hit) && hit == out, "lookup hits after build");

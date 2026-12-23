@@ -29,7 +29,9 @@ extern "C" {
 
 enum { NVK_DEMAND_NONE = 0, NVK_DEMAND_PENDING = 1, NVK_DEMAND_READY = 2, NVK_DEMAND_FAILED = 3 };
 
+void nvn_gpu_pipe_gate_cancel(void);   // Stop 和直接 close 均须先关闸，再收首用线程；重复调用安全
 void nvk_pipe_demand_worker_enter(void);   // 标记本线程后续创建为后台首用，和预热分开
+void nvk_pipe_demand_waiting(const nvn_gpu_pipe_desc *d);   // 提交线程等结果时提档同配方建者，离开等待传 NULL
 void nvn_vk_pipe_demand_start(void);
 void nvn_vk_pipe_demand_stop(void);
 /* Private session guard: returns false conservatively when lifecycle locks are busy; only reaps a worker already marked done, never waits for an active worker. */

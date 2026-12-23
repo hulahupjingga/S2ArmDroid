@@ -26,11 +26,14 @@ gate = 'backend_vulkan_pipe_gate.inc'
 text = (src / gate).read_text()
 for name, old, new, reason in (
     ('overbook', 'g_bg_active >= g_bg_limit', 'g_bg_active > g_bg_limit', 'background cap'),
-    ('no-priority', 'g_fg_active || g_bg_active', 'g_bg_active', 'foreground blocks new background'),
+    ('no-priority', 'if (g_fg_active) return 1;', 'if (0) return 1;', 'foreground has priority'),
+    ('serial-demand', 'if (p == PIPE_DEMAND) return 0;', 'if (p == PIPE_DEMAND) return g_fg_active;', 'demand runs alongside foreground'),
+    ('no-inherit', 'w->priority > p && pi_eq', '0 && pi_eq', 'foreground join promotes matching builder'),
+    ('warm-steals', 'pipe_gate_priority(q) > PIPE_WARM', 'pipe_gate_priority(q) > PIPE_FG', 'queued demand owns next slot'),
     ('no-wake', 'g_gate_sampling = 0;\n    pthread_cond_broadcast(&g_gate_cv);',
      'g_gate_sampling = 0;', 'close wakes builder'),
     ('ignore-cpu', 'cpu_inf <= 1.85', 'cpu_inf <= 5', 'reject weak samples'),
-    ('block-foreground', 'if (is_bg) {\n        while', 'if (1) {\n        (void)is_bg; while', 'foreground bypass'),
+    ('block-foreground', 'if (p == PIPE_FG) return 0;', 'if (p == PIPE_FG) return g_bg_active >= g_bg_limit;', 'foreground bypass'),
 ):
     assert text.count(old) == 1
     (out / gate).write_text(text.replace(old, new))

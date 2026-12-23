@@ -129,6 +129,7 @@ static int pipe_probe_round(struct pipe_probe *p, int threads, int first, int pe
 // capacity_affinity.cpp；独立 Vulkan 夹具允许不链接平台调度器。
 void s2a_capacity_child(void) __attribute__((weak));
 void s2a_capacity_restore_worker(void) __attribute__((weak));
+static int pipe_probe_bc_ready(uint64_t deadline);
 static void *pipe_probe_main(void *arg) {
     // 创建者可能已被收窄。先恢复，再数核，两个测量档都继承同一允许集。
     if (s2a_capacity_child) s2a_capacity_child();
@@ -143,7 +144,9 @@ static void *pipe_probe_main(void *arg) {
 #endif
     double t2 = 0, t5 = 0, c2 = 0, c5 = 0;
     uint64_t warm = 0;
-    int valid = cores >= 4 && pipe_probe_live(&p) && pipe_probe_init(&p) && pipe_probe_live(&p) &&
+    // 只让探针等，消耗原来的 250 ms 预算。BC 预热完成前不采样，超时或有实际编译就丢弃。
+    int valid = cores >= 4 && pipe_probe_live(&p) && pipe_probe_bc_ready(p.deadline) &&
+                pipe_probe_live(&p) && pipe_probe_init(&p) && pipe_probe_live(&p) &&
                 pipe_probe_compile(&p, 0, &warm) && pipe_probe_round(&p, 2, 1, 4, &t2, &c2) &&
                 pipe_probe_round(&p, 5, 9, 3, &t5, &c5);
     if (p.pass) vkDestroyRenderPass(p.device, p.pass, NULL);

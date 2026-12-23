@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // Real platform session close with a controlled outstanding shader resolver.
 #define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -13,6 +14,18 @@
 #include "nvn_backend.h"
 #include "nvn_unimpl.h"
 #include "rp_exec.h"
+static int pi_eq(const void *a, const void *b) { return a == b; }
+#include "nvn/backend_vulkan_pipe_gate.inc"
+void nvn_gpu_pipe_gate_cancel(void) { pipe_compile_gate_close(); }
+static atomic_int gate_exit;
+static int check_gate, gate_timeout;
+static void *gate_worker(void *unused) {
+    (void)unused;
+    enum pipe_priority permit = pipe_compile_gate_enter((struct pipe_gate_job){.priority = PIPE_DEMAND});
+    if (permit) pipe_compile_gate_leave(permit);
+    atomic_store(&gate_exit, permit ? -1 : 1);
+    return NULL;
+}
 static atomic_uint outstanding;
 static atomic_int stop_seen, backend_calls;
 static atomic_int demand_idle = ATOMIC_VAR_INIT(1), demand_starts, demand_stops, backend_open_calls, shader_open_calls;
@@ -33,7 +46,18 @@ int nvk_shader_open(void) { atomic_fetch_add(&shader_open_calls, 1); return 0; }
 int nvk_warm_stop(void) { return 0; }   // #996 起停局先停预热带与需求建管线（本用例只量会话收尾等待）
 void nvk_warm_start(void) {}
 void nvn_vk_pipe_demand_start(void) { atomic_fetch_add(&demand_starts, 1); }
-void nvn_vk_pipe_demand_stop(void) { atomic_fetch_add(&demand_stops, 1); }
+void nvn_vk_buf_pre_stop(void) {
+    if (check_gate && !pipe_gate_stopped()) gate_timeout = 1;
+}
+void nvn_vk_pipe_demand_stop(void) {
+    atomic_fetch_add(&demand_stops, 1);
+    if (!check_gate) return;
+    // 模拟首用线程有界回收。必须在进入这里之前关闸，原有名额始终不释放。
+    if (!pipe_gate_stopped()) gate_timeout = 1;
+    for (int i = 0; i < 500 && !atomic_load(&gate_exit); i++)
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    if (atomic_load(&gate_exit) != 1) gate_timeout = 1;
+}
 int nvn_vk_pipe_demand_quiescent(void) { return atomic_load(&demand_idle); }
 void nvn_dirty_set_chunk_pages(uint32_t n) { (void)n; }
 void nvn_dirty_set_rearm_max_chunks(uint32_t n) { (void)n; }
@@ -78,6 +102,43 @@ static int retire_idle_pool(void) {
     return failed;
 }
 
+static int check_gate_stop(int direct_close) {
+    pipe_compile_gate_open(1);
+    if (pipe_compile_gate_enter((struct pipe_gate_job){.priority = PIPE_WARM}) != PIPE_WARM) return 1;
+    atomic_store(&gate_exit, 0);
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, gate_worker, NULL)) return 1;
+    int queued = 0;
+    for (int i = 0; i < 2000 && !queued; i++) {
+        pthread_mutex_lock(&g_gate_mu);
+        queued = g_bg_waiting;
+        pthread_mutex_unlock(&g_gate_mu);
+        if (!queued) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    const int stops = atomic_load(&demand_stops);
+    gate_timeout = 0;
+    check_gate = 1;
+    if (direct_close) {
+        if (nvk_session_close()) return 1;
+    } else {
+        nvk_session_request_stop();
+        nvk_session_request_stop();
+    }
+    check_gate = 0;
+    nvn_gpu_pipe_gate_cancel();   // 失败清理，结果已由 demand_stop 记录
+    pthread_join(worker, NULL);
+    pipe_compile_gate_leave(PIPE_WARM);
+    if (queued != 1 || gate_timeout || atomic_load(&demand_stops) == stops || g_bg_waiting || g_bg_active || g_fg_active) {
+        fprintf(stderr, "FAIL: %s must wake gated demand worker before bounded join\n", direct_close ? "close" : "request_stop");
+        return 1;
+    }
+    pipe_compile_gate_open(1);
+    if (pipe_compile_gate_enter((struct pipe_gate_job){.priority = PIPE_DEMAND}) != PIPE_DEMAND) return 1;
+    pipe_compile_gate_leave(PIPE_DEMAND);
+    printf("session/%s: gated worker cancelled before join, reopen OK\n", direct_close ? "close" : "request_stop");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "idle-pool")) return retire_idle_pool();
@@ -91,6 +152,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "demand-close")) {
+        if (check_gate_stop(0)) return 1;
         char why[128] = "";
         if (nvk_session_prepare() || atomic_load(&shader_open_calls) != 1) return 1;
         if (nvk_session_open(NULL, NULL, why, sizeof why) || atomic_load(&backend_open_calls) != 1 || atomic_load(&demand_starts) != 1) return 1;
@@ -115,7 +177,7 @@ int main(int argc, char **argv) {
         if (nvk_session_prepare() || nvk_session_open(NULL, NULL, why, sizeof why) || atomic_load(&backend_open_calls) != 2) {
             fprintf(stderr, "FAIL: prepare/open after demand quiescence\n"); return 1;
         }
-        if (nvk_session_close() || atomic_load(&backend_calls) != 2) {
+        if (check_gate_stop(1) || atomic_load(&backend_calls) != 2) {
             fprintf(stderr, "FAIL: final close after restart\n"); return 1;
         }
         printf("session/demand-close: retained=1 retry=1 prepare_guard=1 open_guard=1 starts=%d stops=%d backend_closes=%d\n",

@@ -90,16 +90,115 @@ static uint64_t gpl_test_rss_kb_override(void) {
     return atomic_load_explicit(&g_fake_rss_kb, memory_order_relaxed);
 }
 #define S2A_GPL_TEST_RSS_HOOK 1
+static void observe_driver(void);
+static VkResult driver_result;
 // 宿主里 GPL 段与链接都经驱动管线缓存增量层 plc_vk_gfx 建管线（backend_vulkan.c）；本单测只测 GPL 统计与回收，
 //   增量层不在被测范围：同签名直通到上面打桩的 vkCreateGraphicsPipelines
 static VkResult plc_vk_gfx(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci,
                            const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    observe_driver();
+    if (driver_result) return driver_result;
     return vkCreateGraphicsPipelines(dev, cache, n, ci, alloc, out);
 }
 
 static _Thread_local int t_warm_scope, t_demand_worker;
+static int pi_eq(const void *a, const void *b) { return a == b; }
 #include "backend_vulkan_pipe_gate.inc"
 #include "backend_vulkan_gpl.inc"
+
+// 真正包住驱动调用的两条生产路径。假时钟由排队方和驱动分别推进。
+#include "nvn_warm_burst.h"
+static _Thread_local unsigned observed_draw;
+static unsigned slow_notes;
+static uint64_t slow_wall;
+static uint64_t thread_cpu_ns(void) { return now_ns(); }
+static void first_use_slow_note(const nvn_gpu_pipe_desc *d, uint64_t ns, uint64_t cpu,
+                                unsigned others, unsigned canon, const VkPipelineCreationFeedback *feedback) {
+    (void)d; (void)cpu; (void)others; (void)canon; (void)feedback;
+    slow_notes++;
+    slow_wall = ns;
+}
+static VkResult plc_vk_compute(VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                               const VkAllocationCallbacks *alloc, VkPipeline *out) {
+    (void)dev; (void)cache; (void)n; (void)ci; (void)alloc; (void)out;
+    observe_driver();
+    atomic_fetch_add(&g_fake_ns, g_next_step_ns);
+    return driver_result;
+}
+#include "backend_vulkan_pipe_create.inc"
+
+static void observe_driver(void) { observed_draw = atomic_load(&g_draw_creating); }
+static unsigned demand_draw;
+static void *queued_draw(void *arg) {
+    VkGraphicsPipelineCreateInfo ci = {0};
+    VkPipeline result;
+    t_demand_worker = 1;
+    assert(pipe_create_graphics(NULL, 0, 0, &ci, &result, NULL, arg) == VK_SUCCESS);
+    demand_draw = observed_draw;
+    return NULL;
+}
+static void wait_gate_state(int joining) {
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&g_gate_mu);
+        const int ready = joining ? g_gate_joins != NULL : g_bg_waiting == 1;
+        pthread_mutex_unlock(&g_gate_mu);
+        if (ready) return;
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(0 && "compile gate did not reach expected state");
+}
+static void test_driver_readings(void) {
+    pipe_compile_gate_open(1);
+    assert(pipe_compile_gate_enter((struct pipe_gate_job){.priority = PIPE_WARM}) == PIPE_WARM);
+    g_next_step_ns = 100000000;
+    pthread_t t;
+    uint64_t wall = 0;
+    assert(!pthread_create(&t, NULL, queued_draw, &wall));
+    wait_gate_state(0);
+    assert(!atomic_load(&g_draw_creating));
+    atomic_fetch_add(&g_fake_ns, 400000000);
+    pipe_compile_gate_leave(PIPE_WARM);
+    assert(!pthread_join(t, NULL));
+    uint64_t end = atomic_load(&g_draw_last_end);
+    fprintf(stderr, "demand gfx: creating=%u slow=%u wall=%llu ns (queued 400ms, driver 100ms)\n",
+            demand_draw, slow_notes, (unsigned long long)wall);
+    assert(demand_draw == 1 && !atomic_load(&g_draw_creating));
+    assert(slow_notes == 1 && slow_wall == 100000000);
+    assert(end == now_ns() && warm_draw_busy(0, end + 299999999, end, 300000000));
+    assert(!warm_draw_busy(0, end + 300000000, end, 300000000));
+    assert(wall == 100000000);
+    // 较早返回的并发调用被抢占，晚交回计数也不能把 300 ms 尾窗的起点拨回去。
+    draw_create_begin();
+    draw_create_end(end - 1);
+    assert(atomic_load(&g_draw_last_end) == end);
+
+    VkGraphicsPipelineCreateInfo gp = {0};
+    VkComputePipelineCreateInfo cp = {0};
+    VkPipeline result;
+    t_demand_worker = 1;
+    assert(pipe_create_compute(&cp, &result, &wall) == VK_SUCCESS);
+    assert(observed_draw == 1 && !atomic_load(&g_draw_creating) && wall == 100000000);
+    end = atomic_load(&g_draw_last_end);
+    t_warm_scope = 1;
+    assert(pipe_create_compute(&cp, &result, &wall) == VK_SUCCESS && !observed_draw);
+    assert(pipe_create_graphics(NULL, 0, 0, &gp, &result, NULL, &wall) == VK_SUCCESS && !observed_draw);
+    t_warm_scope = 0;
+    assert(pipe_create_graphics(NULL, 1, 0, &gp, &result, NULL, &wall) == VK_SUCCESS && !observed_draw);
+    assert(pipe_create_graphics(NULL, 0, 1, &gp, &result, NULL, &wall) == VK_SUCCESS && !observed_draw);
+    assert(atomic_load(&g_draw_last_end) == end && slow_notes == 1);
+    driver_result = VK_ERROR_UNKNOWN;
+    assert(pipe_create_compute(&cp, &result, &wall) == VK_ERROR_UNKNOWN && observed_draw == 1);
+    assert(pipe_create_graphics(NULL, 0, 0, &gp, &result, NULL, &wall) == VK_ERROR_UNKNOWN && observed_draw == 1);
+    assert(!atomic_load(&g_draw_creating) && !atomic_load(&g_gfx_creating) && !atomic_load(&g_canon_creating));
+    assert(!g_bg_active && !g_fg_active && slow_notes == 1);
+    driver_result = VK_SUCCESS;
+    t_demand_worker = 0;
+    g_next_step_ns = 99999999;
+    assert(pipe_create_graphics(NULL, 0, 0, &gp, &result, NULL, &wall) == VK_SUCCESS && observed_draw == 1);
+    assert(slow_notes == 1 && !atomic_load(&g_draw_creating));
+    pipe_compile_gate_open(0);
+    assert(!atomic_load(&g_draw_last_end));
+}
 
 static void make_key(uint8_t out[32], uint8_t bucket, uint8_t tag) {
     memset(out, 0, 32);
@@ -122,6 +221,47 @@ static void unpin(struct gpl_ref *r) {
     }
 }
 
+// 唯一名额不归还。预热占了 PRE 键，首遇等 PRE，前台再等首遇。只许原建者进驱动一次。
+static void *shared_part(void *arg) {
+    struct gpl_build *build = arg;
+    t_demand_worker = build->recipe != NULL;
+    const uint8_t key[32] = {7, 1};
+    VkGraphicsPipelineCreateInfo ci = {0};
+    struct gpl_ref ref = {0};
+    assert(gpl_get_ex(GPL_PRE, key, &ci, &ref, NULL, !t_demand_worker, build) == VK_SUCCESS);
+    unpin(&ref);
+    return NULL;
+}
+static void test_shared_part(void) {
+    pipe_compile_gate_open(1);
+    assert(pipe_compile_gate_enter((struct pipe_gate_job){.priority = PIPE_WARM}) == PIPE_WARM);
+    nvn_gpu_pipe_desc d = {0};
+    struct gpl_build warm = {0}, demand = {.recipe = &d};
+    pthread_t a, b;
+    assert(!pthread_create(&a, NULL, shared_part, &warm));
+    wait_gate_state(0);
+    assert(!pthread_create(&b, NULL, shared_part, &demand));
+    wait_gate_state(1);
+    atomic_fetch_add(&g_fake_ns, 400000000);
+    pipe_gate_waiting_for(&d);
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&g_gate_mu);
+        const int passed = !g_bg_waiting;
+        pthread_mutex_unlock(&g_gate_mu);
+        if (passed) break;
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    pthread_mutex_lock(&g_gate_mu);
+    assert(!g_bg_waiting && "foreground promotion must reach shared GPL builder");
+    pthread_mutex_unlock(&g_gate_mu);
+    assert(!pthread_join(a, NULL) && !pthread_join(b, NULL));
+    pipe_gate_waiting_for(NULL);
+    assert(warm.wall_ns == g_next_step_ns && !demand.wall_ns);
+    assert(g_bg_active == 1 && !g_fg_active && !g_gate_joins);
+    pipe_compile_gate_leave(PIPE_WARM);
+    gpl_close();
+}
+
 struct g5_race_arg { int tid; int is_demand; int nkeys; };
 static void *g5_race_worker(void *raw) {
     struct g5_race_arg *a = raw;
@@ -138,14 +278,15 @@ static void *g5_race_worker(void *raw) {
             unpin(&r);
         } else {
             int m = 0;
-            assert(gpl_get_ex(GPL_PRE, k, &dummy_ci, &r, &m, /*is_warm=*/1) == VK_SUCCESS);
-            assert(gpl_get_ex(GPL_FS,  k, &dummy_ci, &r, &m, /*is_warm=*/1) == VK_SUCCESS);
+            assert(gpl_get_ex(GPL_PRE, k, &dummy_ci, &r, &m, /*is_warm=*/1, NULL) == VK_SUCCESS);
+            assert(gpl_get_ex(GPL_FS,  k, &dummy_ci, &r, &m, /*is_warm=*/1, NULL) == VK_SUCCESS);
         }
     }
     return NULL;
 }
 
 int main(void) {
+    test_driver_readings();
     VkGraphicsPipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     uint8_t k[32];
     struct gpl_ref ref = {0};
@@ -252,8 +393,10 @@ int main(void) {
     };
     VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VkPipeline linked1 = VK_NULL_HANDLE, linked2 = VK_NULL_HANDLE;
-    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &linked1) == VK_SUCCESS && linked1 != VK_NULL_HANDLE);
-    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &linked2) == VK_SUCCESS && linked2 != VK_NULL_HANDLE);
+    struct gpl_build first = {.recipe = &d}, hit = {.recipe = &d};
+    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &linked1, &first) == VK_SUCCESS && linked1 != VK_NULL_HANDLE);
+    assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &linked2, &hit) == VK_SUCCESS && linked2 != VK_NULL_HANDLE);
+    assert(first.wall_ns == 5 * 500000 && hit.wall_ns == 500000);   // 四个库加链接，复用后只有链接
     assert(atomic_load(&gpl_link_calls) == 2);
     assert(atomic_load(&gpl_stats[GPL_OUT].lookup) == 2);
     assert(atomic_load(&gpl_stats[GPL_OUT].hit) == 1);
@@ -429,7 +572,7 @@ int main(void) {
         // 7a. nvk_diag < 5 -> zero shadow attribution recorded, zero attr log emitted
         g_nvn_diag = 4;
         VkPipeline p0 = VK_NULL_HANDLE;
-        assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &p0) == VK_SUCCESS);
+        assert(gpl_link(&d, &gp, &pli, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &p0, NULL) == VK_SUCCESS);
         vkDestroyPipeline(g.d, p0, NULL);
         for (unsigned i = 0; i < 2; ++i)
             for (unsigned f = 0; f < GPL_ATTR_FACTORS; ++f)
@@ -475,25 +618,25 @@ int main(void) {
 
         dv.cfmt[0] = 1; rs_v.cullMode = VK_CULL_MODE_NONE; ds_v.depthTestEnable = VK_FALSE;
         pli_v.pSetLayouts = &dsl1; fs_pli_v.pSetLayouts = fs_canon_dsls;
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[0]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[0], NULL) == VK_SUCCESS);
         // Repeat v0 (cache hit) -> must not inflate uniq or pre_n/fs_n
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[4]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[4], NULL) == VK_SUCCESS);
 
         dv.cfmt[0] = 2; // v1: RP-only change
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[1]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[1], NULL) == VK_SUCCESS);
 
         dv.cfmt[0] = 1; rs_v.cullMode = VK_CULL_MODE_BACK_BIT; ds_v.depthTestEnable = VK_TRUE; // v2: RS-only change
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[2]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[2], NULL) == VK_SUCCESS);
 
         rs_v.cullMode = VK_CULL_MODE_NONE; ds_v.depthTestEnable = VK_FALSE;
         pli_v.pSetLayouts = &dsl2; fs_pli_v.pSetLayouts = fs_canon_dsls2; // v3: LAY-only change
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[3]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 0, &pv[3], NULL) == VK_SUCCESS);
 
         // v4: spec-only change + pre_dyn0 (fs_dsl[1]=NULL) + guard_slots=1
         pli_v.pSetLayouts = &dsl1; fs_pli_v.pSetLayouts = fs_nocanon_dsls;
         dv.st[NVN_GPU_SH_VS].spec = spec2;
         dv.st[NVN_GPU_SH_FS].spec = spec2;
-        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 1u, &pv[5]) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, &pli_v, fake_lay, &fs_pli_v, fake_lay, NULL, 1u, &pv[5], NULL) == VK_SUCCESS);
 
         for (int i = 0; i < 6; ++i) vkDestroyPipeline(g.d, pv[i], NULL);
 
@@ -524,7 +667,7 @@ int main(void) {
         // 7c. !g.gpl_stage_sets -> pre_dyn0 must print "na" (avoid misleading 0% when stage-split manually disabled)
         g.gpl_stage_sets = 0;
         VkPipeline p_nost = VK_NULL_HANDLE;
-        assert(gpl_link(&dv, &gp_v, &pli_v, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &p_nost) == VK_SUCCESS);
+        assert(gpl_link(&dv, &gp_v, &pli_v, NULL, VK_NULL_HANDLE, NULL, VK_NULL_HANDLE, NULL, 0, &p_nost, NULL) == VK_SUCCESS);
         vkDestroyPipeline(g.d, p_nost, NULL);
         g_log_count = 0; g_attr_log_count = 0;
         gpl_close();
@@ -818,7 +961,7 @@ int main(void) {
         // Warm insert kw into bucket 7 -> warm_insert=1, warm_hit=0, on-demand lookup/miss still 0
         int missed = 0;
         struct gpl_ref r = {0};
-        assert(gpl_get_ex(GPL_PRE, kw, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(gpl_get_ex(GPL_PRE, kw, &dummy_ci, &r, &missed, /*is_warm=*/1, NULL) == VK_SUCCESS);
         assert(missed == 1);
         assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 1);
         assert(atomic_load(&gpl_stats[GPL_PRE].warm_hit) == 0);
@@ -826,7 +969,7 @@ int main(void) {
         assert(gpl_live_libs[GPL_PRE] == 1);
 
         // Second warm on same key -> fast hit (missed=0, warm_insert stays 1)
-        assert(gpl_get_ex(GPL_PRE, kw, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(gpl_get_ex(GPL_PRE, kw, &dummy_ci, &r, &missed, /*is_warm=*/1, NULL) == VK_SUCCESS);
         assert(missed == 0);
         assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 1);
 
@@ -849,7 +992,7 @@ int main(void) {
         assert(gpl_get(GPL_PRE, kh2, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
         uint64_t dest_before = atomic_load(&g_destroyed_pipes);
         // Warm insert into bucket full of hot entries MUST NOT evict any hot entry!
-        assert(gpl_get_ex(GPL_PRE, kw_extra, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(gpl_get_ex(GPL_PRE, kw_extra, &dummy_ci, &r, &missed, /*is_warm=*/1, NULL) == VK_SUCCESS);
         assert(missed == 0);
         assert(atomic_load(&g_destroyed_pipes) == dest_before);
         assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == 1);
@@ -866,7 +1009,7 @@ int main(void) {
         assert(gpl_get(GPL_FS, b8_h1, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
         assert(gpl_get(GPL_FS, b8_h2, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
         // Insert warm entry AFTER h0/h1/h2 — still gets age=1 (< h0's age>=2)
-        assert(gpl_get_ex(GPL_FS, b8_w, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+        assert(gpl_get_ex(GPL_FS, b8_w, &dummy_ci, &r, &missed, /*is_warm=*/1, NULL) == VK_SUCCESS);
         assert(missed == 1);
         // Now insert b8_h3 on-demand -> MUST evict b8_w, keeping b8_h0/h1/h2 in cache!
         assert(gpl_get(GPL_FS, b8_h3, &dummy_ci, &r) == VK_SUCCESS); unpin(&r);
@@ -888,7 +1031,7 @@ int main(void) {
         //      and gpl_close() still logs warm_pre=... warm_self_evict=1 even with 0 on-demand lookups!
         for (uint8_t t = 1; t <= GPL_WAYS + 1; ++t) {
             make_key(k, 15, t);
-            assert(gpl_get_ex(GPL_PRE, k, &dummy_ci, &r, &missed, /*is_warm=*/1) == VK_SUCCESS);
+            assert(gpl_get_ex(GPL_PRE, k, &dummy_ci, &r, &missed, /*is_warm=*/1, NULL) == VK_SUCCESS);
             assert(missed == 1);
         }
         assert(atomic_load(&gpl_stats[GPL_PRE].warm_insert) == GPL_WAYS + 1);
@@ -954,11 +1097,12 @@ int main(void) {
     t_demand_worker = 0;
     gpl_close();
     make_key(k, 9, 1);
-    assert(gpl_get_ex(GPL_PRE, k, &ci, &ref, NULL, 1) == VK_NOT_READY);
+    assert(gpl_get_ex(GPL_PRE, k, &ci, &ref, NULL, 1, NULL) == VK_NOT_READY);
     pipe_compile_gate_open(3);
-    assert(gpl_get_ex(GPL_PRE, k, &ci, &ref, NULL, 1) == VK_SUCCESS);
+    assert(gpl_get_ex(GPL_PRE, k, &ci, &ref, NULL, 1, NULL) == VK_SUCCESS);
     gpl_close();
 
+    test_shared_part();
     printf("✓ vk_gpl_stats_test: PASS (VI/PRE/FS/OUT 4-part split/RSS-budget/lookup/hit/miss/reseen/uniq/evict/temp_fallback/stage-split-key/remap/attr/dynrender/eds/warm+race/close-reset verified)\n");
     return 0;
 }

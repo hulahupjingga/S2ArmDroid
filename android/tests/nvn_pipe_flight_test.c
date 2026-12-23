@@ -21,7 +21,8 @@ typedef struct { int key; } pkey_t;   // 不用 key_t：<sys/types.h> 已占用�
 static int key_eq(const void *a, const void *b) { return ((const pkey_t *)a)->key == ((const pkey_t *)b)->key; }
 static int key_eq_big(const void *a, const void *b) { return !memcmp(a, b, 2360); }
 
-static int g_fail, g_checks;
+static _Atomic int g_fail;
+static int g_checks;
 #define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_fail++; \
     fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
@@ -62,7 +63,7 @@ static void case_merge(void) {
 }
 
 // ② 不同配方互不排队：A 建着（未发布）时，B enter 必须马上拿到「建者」身份
-static volatile int g_a_in;
+static _Atomic int g_a_in;
 static void *a_owner(void *arg) {
     (void)arg;
     pkey_t k = {.key = 1};
