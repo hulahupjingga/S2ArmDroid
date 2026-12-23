@@ -5,7 +5,7 @@
 """Step 2D8-C 写保护预过滤 + resolve_log 整字快清宿主单测与点变异负对照。
 
 正对照：t_dirty_fast_clear 全绿（普通编译 + ASan/UBSan）。
-负对照：在 build/dirty-fast-clear-mutations/ 副本里对 nvn_dirty.c / rp_buf.c 做 6 项点变异，每项必红。
+负对照：在 build/dirty-fast-clear-mutations/ 副本里对 nvn_dirty.c / rp_buf.c 做点变异，每项必红。
 
 用法：python3 graphics/nvn/tests/dirty_fast_clear_mutation_test.py
 """
@@ -93,9 +93,16 @@ MUTANTS = [
     ),
     (
         'rp_buf.c',
+        '用保护后的代号覆盖拷贝前的写入',
+        'const int marked = !armed && !s->untracked;',
+        'st = nvn_dirty_now(); if (!st) st = 1; const int marked = !armed && !s->untracked;',
+        '保护后开始的写不能被同步代号吞掉，第二轮镜像必须读到 B',
+    ),
+    (
+        'rp_buf.c',
         '未落锁回退路径漏调 ep_bump()',
-        '                    else ep_bump();   // 加保护没落地',
-        '                    else (void)0;   // 加保护没落地',
+        '        if (!armed && !s->untracked) ep_bump();',
+        '        if (0) ep_bump();',
         '未落锁页 145 必须推进 rp_buf_epoch()',
     ),
 ]

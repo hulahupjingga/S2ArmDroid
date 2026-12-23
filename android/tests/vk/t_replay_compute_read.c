@@ -110,11 +110,11 @@ const void *nvn_dirty_span(const void *a,size_t n){(void)n;return untracked?NULL
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;if(untracked){return -1;}for(size_t i=0;i<n;i++){g[i]=1;}return (long)n;}
 #include "replay_single_page_fixture.h"
 void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;}
-// 本夹具只模拟逐页代号，没有追加日志或真实写保护；返回不可用，不能
-// 假报日志为空/页面已武装。resources 夹具 include 本文件，使用同一套语义。
+// 本夹具只模拟逐页代号，没有追加日志；受跟踪池保护后按已只读回报，避免逐页路径重复上传掩盖计算写依赖。
+// resources 夹具 include 本文件，使用同一套语义。
 int nvn_dirty_log_open(const void *s,uint64_t *id,uint64_t *cursor){(void)s;(void)id;(void)cursor;return 0;}
 int nvn_dirty_log_read(const void *s,uint64_t id,uint64_t *cursor,void (*fn)(void *,uintptr_t,uintptr_t),void *user){(void)s;(void)id;(void)cursor;(void)fn;(void)user;return 0;}
-int nvn_dirty_page_armed(const void *s,const void *a){(void)s;(void)a;return 0;}
+int nvn_dirty_page_armed(const void *s,const void *a){(void)s;(void)a;return !untracked;}
 void rp_view_pin_begin(void){}void rp_view_pin_end(void){}
 static struct { tex_t tex; view_t desc; nvn_gpu_view view; int valid, has_view; } resources[4];
 static nvn_gpu_samp resource_sampler;

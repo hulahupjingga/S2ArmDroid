@@ -12,6 +12,7 @@
 #ifndef BUF_COALESCE_SOURCE
 #define BUF_COALESCE_SOURCE "rp_buf.c"
 #endif
+#define S2A_GPU_LAND_TEST 1
 #include BUF_COALESCE_SOURCE
 
 #include <stdint.h>
@@ -43,6 +44,8 @@ static struct span_rec g_cold[MAX_RUNS];
 static unsigned g_ncold;
 
 static int64_t g_unarmed_page = -1;
+static int g_fast_arm;
+static int g_no_upload, g_check_landing, g_compat_m2;
 static uint64_t g_armed_calls;
 static uint64_t g_armed_checked_page_hit;
 static int64_t g_armed_watch_page = -1;
@@ -112,6 +115,11 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         g_prot[g_nprot++] = (struct span_rec){(uint64_t)((uintptr_t)addr - (uintptr_t)g_pool), len};
     }
 }
+int nvn_dirty_protect_armed(const void *addr, size_t len) {
+    nvn_dirty_protect(addr, len);
+    const int64_t first = ((const uint8_t *)addr - g_pool) / PAGE;
+    return g_fast_arm && (g_unarmed_page < first || g_unarmed_page >= first + (int64_t)(len / PAGE));
+}
 int nvn_dirty_page_armed(const void *span, const void *addr) {
     (void)span;
     const int64_t pg = (int64_t)(((uintptr_t)addr - (uintptr_t)g_pool) / PAGE);
@@ -140,6 +148,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_land_noresync")) return 1;
     if (!strcmp(name, "nvk_mirror_no_direct")) return 0;
     if (!strcmp(name, "nvk_gwp_seq")) return 0;
+    if (!strcmp(name, "nvk_mirror2_max_mb")) return g_compat_m2 ? 0 : dflt;
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *msg) {
@@ -157,7 +166,7 @@ uint64_t rp_sub_fence(void) { return g_sub_f; }
 int rp_fence_done(uint64_t f) { (void)f; return 1; }
 int rp_pass_is_open(void) { return 0; }
 uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) { (void)mem; (void)size; return 1; }
-nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { (void)last; return (nvn_gpu_cmd)(uintptr_t)0x1; }
+nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { (void)last; return g_no_upload ? NULL : (nvn_gpu_cmd)(uintptr_t)0x1; }
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     const uintptr_t base = (uintptr_t)g_pool;
     if (!g_pool || !len || addr < base || addr - base >= g_pool_bytes || len > g_pool_bytes - (addr - base)) return 0;
@@ -191,6 +200,7 @@ void nvn_gpu_buf_mirror_track(nvn_gpu_buf b, nvn_gpu_mirror_snapshot_fn snapshot
     (void)b; (void)snapshot; (void)user;
 }
 int nvn_gpu_buf_mirror_upload(nvn_gpu_buf b, uint64_t off, const void *src, uint64_t bytes) {
+    if (g_no_upload) return 0;
     memcpy((uint8_t *)b + off, src, (size_t)bytes);
     if (g_nupload < MAX_RUNS) g_upload[g_nupload++] = (struct span_rec){off, bytes};
     return 1;
@@ -209,6 +219,7 @@ static void reset_session(size_t npages) {
     memset(g_pool, 0, g_pool_bytes);
     for (size_t p = 0; p < npages; p++) fill_page_pattern(p, 1);
     g_unarmed_page = -1;
+    g_fast_arm = 0;
     g_armed_watch_page = -1;
     g_nlog_ev = 0;
     g_sub_ser++;
@@ -323,6 +334,109 @@ static void test_gpu_covered_page_in_coalesced_run(void) {
     rp_buf_gpu_write_land(key, gw_id, 1);
 }
 
+// 页 64 由 GPU 整页覆盖，两侧分别走整段保护和逐页核验。交换两侧，已证子段都不能跟着重传。
+static void test_mixed_armed_runs(void) {
+    for (int page = 63; page <= 65; page += 2) {
+        reset_session(67);
+        g_fast_arm = 1;
+        g_unarmed_page = page;
+        uint64_t key = 0, off = 0;
+        const uint64_t id = rp_buf_gpu_write_note((uintptr_t)(g_pool + 64 * PAGE), PAGE, &key);
+        check(id != 0, "混合分段登记页 64 GPU 写成功");
+        nvn_gpu_buf buf = NULL;
+        const uintptr_t start = (uintptr_t)(g_pool + 62 * PAGE);
+        check(rp_buf_resolve(NULL, start, 5 * PAGE, &buf, &off), "混合分段首次解析成功");
+        check(g_nprot == 2 && g_nupload == 2 && g_armed_calls == 2 &&
+              g_upload[0].off == 62 * PAGE && g_upload[0].len == 2 * PAGE &&
+              g_upload[1].off == 65 * PAGE && g_upload[1].len == 2 * PAGE,
+              "页 64 两侧各上传两页，仅含未布防页的一侧逐页核验");
+        fill_page_pattern(page, 7);   // 未布防页的写没有日志
+        g_unarmed_page = -1;
+        reset_rec();
+        g_sub_ser++;
+        check(rp_buf_resolve(NULL, start, 5 * PAGE, &buf, &off), "混合分段再次解析成功");
+        printf("mixed unarmed=%d protects=%u uploads=%u first=%llu+%llu\n", page, g_nprot, g_nupload,
+               (unsigned long long)(g_upload[0].off / PAGE), (unsigned long long)(g_upload[0].len / PAGE));
+        check(g_nprot == 1 && g_nupload == 1 && g_upload[0].off == (uint64_t)page * PAGE &&
+              g_upload[0].len == PAGE && verify_mirror_page((const uint8_t *)buf, page),
+              "混合分段只重传未布防页，不重传整段已布防的另一侧");
+        rp_buf_gpu_write_land(key, id, 1);
+    }
+}
+
+void rp_test_pool_gone(void) {}
+void rp_test_land_copy(void *dst, const void *src, size_t len) {
+    if (g_check_landing == 1) {
+        g_check_landing = 0;
+        nvn_gpu_buf buf = NULL, buf2 = NULL;
+        const uint64_t runs0 = g_sync_runs;
+        check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf, NULL), "部分页写回期间首次解析成功");
+        check(g_sync_runs == runs0 + 1, "部分页写回期间首次解析同步一次");
+        check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf2, NULL), "部分页写回期间重复解析成功");
+        check(g_sync_runs == runs0 + 1 && buf2 == buf, "部分页写回窗口内重复解析不再重复同步");
+        check(!g_nupload && buf && ((uint8_t *)buf)[0] == g_pool[0] && ((uint8_t *)buf)[32] == 0,
+              "写回期间只录入相邻 CPU 字节，不直写或覆盖 GPU 区间");
+    } else if (g_check_landing == 2) {
+        g_check_landing = 0;
+        nvn_gpu_buf buf1 = NULL;
+        // 兼容档（nvk_mirror2_max_mb=0）下切到另一份镜像 m[1]，在写回窗口内解析同页非重叠区 [0,16) 并清旧位
+        check(rp_buf_resolve(NULL, (uintptr_t)g_pool, 16, &buf1, NULL), "兼容档写回期间另一份镜像解析成功");
+        check(buf1 && ((uint8_t *)buf1)[32] == 0, "兼容档写回期间另一份镜像尚无落地 GPU 字节");
+    }
+    memcpy(dst, src, len);
+}
+
+static void test_incomplete_upload(void) {
+    // 1) 默认档：写回窗口内连续解析两次，只同步一次（不因 landing 重复置旧）
+    g_compat_m2 = 0;
+    reset_session(1);
+    g_fast_arm = 1;
+    g_check_landing = 1;
+    uint64_t key = 0;
+    uint64_t id = rp_buf_gpu_write_note((uintptr_t)(g_pool + 32), 16, &key);
+    const uint8_t staged[16] = {0xab};
+    rp_buf_gpu_write_land_from(key, id, 1, staged);
+    check(id && !g_check_landing && g_pool[32] == 0xab, "写回钩子命中且 GPU 字节落地");
+    nvn_gpu_buf buf = NULL;
+    g_sub_ser++;
+    check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf, NULL) && g_nupload == 1 &&
+          verify_mirror_page((const uint8_t *)buf, 0), "写回完成后整页补传并核对字节");
+
+    // 2) 兼容档（nvk_mirror2_max_mb=0）：m[0] 写回完成必须作废已追踪池的另一份镜像 m[1]
+    g_compat_m2 = 1;
+    reset_session(1);
+    g_fast_arm = 1;
+    nvn_gpu_buf buf0 = NULL, buf1 = NULL;
+    check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf0, NULL), "兼容档 m[0] 初次解析成功");
+    rp_buf_frame_flip();
+    check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf1, NULL) && buf1 != buf0, "兼容档 m[1] 独立建出");
+    ((uint8_t *)buf1)[32] = 0;
+    rp_buf_frame_flip(); // 回到 m[0]
+    g_pool[0] ^= 0x55;
+    queue_log_pages(0, 0);
+    reset_rec();
+    id = rp_buf_gpu_write_note((uintptr_t)(g_pool + 32), 16, &key);
+    rp_buf_frame_flip(); // 切到 m[1]，在写回窗口内解析 [0,16) 使 m[1] 同步清旧位
+    g_check_landing = 2;
+    rp_buf_gpu_write_land_from(key, id, 1, staged);
+    check(id && !g_check_landing && g_pool[32] == 0xab, "兼容档写回钩子命中且 GPU 字节落地");
+    reset_rec();
+    g_sub_ser++;
+    check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf, NULL) && buf == buf1 && g_nupload == 1 &&
+          ((uint8_t *)buf)[32] == 0xab && verify_mirror_page((const uint8_t *)buf, 0),
+          "写回完成后另一份镜像作废补传并看到落地 GPU 字节");
+    g_compat_m2 = 0;
+
+    reset_session(1);
+    g_fast_arm = g_no_upload = 1;
+    check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf, NULL) && !g_nupload &&
+          !verify_mirror_page((const uint8_t *)buf, 0), "直写与录拷贝均不可用时未上传");
+    g_no_upload = 0;
+    g_sub_ser++;
+    check(rp_buf_resolve(NULL, (uintptr_t)g_pool, PAGE, &buf, NULL) && g_nupload == 1 &&
+          verify_mirror_page((const uint8_t *)buf, 0), "未实际上传的整段应留旧补传");
+}
+
 // 用例 6：单次合并上限（RP_BUF_LOG_RUN_MAX_PAGES = 4096）切分与非对齐起点上限切分
 static void test_run_cap_split(void) {
     reset_session(5000);
@@ -374,6 +488,8 @@ int main(void) {
     test_partial_word_boundaries();
     test_unarmed_page_in_coalesced_run();
     test_gpu_covered_page_in_coalesced_run();
+    test_mixed_armed_runs();
+    test_incomplete_upload();
     test_run_cap_split();
     test_log_adjacent_events_coalesce();
     rp_buf_reset();

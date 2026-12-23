@@ -46,6 +46,7 @@ static uint64_t g_sub_ser = 1;
 static uint64_t g_page_armed_calls = 0;
 static uint64_t g_protect_armed_calls = 0;
 static int g_force_protect_armed_zero = 0;
+static uint8_t *g_prep_after_arm;
 static uint8_t *g_cur_pool_mem = NULL;
 static uint64_t g_cur_pool_size = 0;
 
@@ -115,6 +116,11 @@ static int wrap_dirty_page_armed(const void *span, const void *addr) {
 int wrap_dirty_protect_armed(const void *addr, size_t len) {
     g_protect_armed_calls++;
     int r = nvn_dirty_protect_armed(addr, len);
+    if (r && addr == g_prep_after_arm) {
+        // 写线程刚解除保护并推进页代号，实际存储等第一轮拷贝读完再做。
+        g_dirty_prep_hook(g_prep_after_arm, 1);
+        g_prep_after_arm = NULL;
+    }
     return g_force_protect_armed_zero ? 0 : r;
 }
 uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) { (void)mem; (void)size; return 1; }
@@ -339,6 +345,46 @@ static void test_rp_buf_fast_clear_and_fallback(void) {
     munmap(pool, np * pg);
 }
 
+// 关日志，直接检验逐页代号能否识别保护完成、镜像取样之间开始的写，避免追加日志替它补传。
+static void test_write_after_protect(void) {
+    const size_t pg = nvn_dirty_page_size();
+    uint8_t *pool = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    check(pool != MAP_FAILED, "mmap 保护后写入测试页成功");
+    if (pool == MAP_FAILED) return;
+    rp_buf_reset();
+    nvn_dirty_reset_session();
+    nvn_dirty_set_chunk_pages(0);
+    nvn_dirty_add_range(pool, pg);
+    g_cur_pool_mem = pool;
+    g_cur_pool_size = pg;
+    g_flag_dirtylog = 0;
+    g_flag_fast_clear = 1;
+    rp_buf_dirty_fast_clear_reset_for_test();
+    g_sub_ser++;
+    g_page_armed_calls = 0;
+    pool[0] = 0xa1;
+    g_prep_after_arm = pool;
+    const uint64_t before = nvn_dirty_now();
+    nvn_gpu_buf buf = NULL;
+    uint64_t off = 0;
+    check(rp_buf_resolve(NULL, (uintptr_t)pool, pg, &buf, &off) && buf && buf->mem[0] == 0xa1,
+          "写前准备与实际存储之间，镜像先读到 A");
+    check(!g_prep_after_arm && nvn_dirty_now() > before && !g_page_armed_calls,
+          "整段保护成功后写代号已推进且未逐页复核");
+    if (!g_prep_after_arm) {
+        pool[0] = 0xb2;
+        g_sub_ser++;
+        check(rp_buf_resolve(NULL, (uintptr_t)pool, pg, &buf, &off) && buf && buf->mem[0] == 0xb2,
+              "保护后开始的写不能被同步代号吞掉，第二轮镜像必须读到 B");
+    }
+    g_prep_after_arm = NULL;
+    g_flag_dirtylog = 1;
+    rp_buf_reset();
+    nvn_dirty_remove_range(pool);
+    nvn_dirty_reset_session();
+    munmap(pool, pg);
+}
+
 // 3. 长帧写保护诊断行 rp_hitch_mp_line + nvn_dirty_mp_stats 增量校验
 static void test_hitch_mp_line(void) {
     char line[160];
@@ -365,6 +411,7 @@ static void test_hitch_mp_line(void) {
 int main(void) {
     test_dirty_protect_armed_core();
     test_hitch_mp_line();
+    test_write_after_protect();
     test_rp_buf_fast_clear_and_fallback();
     test_dirty_protect_armed_mprotect_fail();
     printf("%s t_dirty_fast_clear：%u 项绿、%u 项红\n", g_fail ? "✗" : "✓", g_pass, g_fail);

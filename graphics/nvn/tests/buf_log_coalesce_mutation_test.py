@@ -6,7 +6,7 @@
 
 正对照：t_buf_log_coalesce 全绿（跨多 64 页字合并计数=1、间隙分段、非对齐边界裁剪、未布防留旧、
 GPU 覆盖页按 k>>6 查旧位、单段 4096 页上限切分、日志跨字相邻合并）。
-负对照：在 build/buf-log-coalesce-mutations/ 副本里对 rp_buf.c 做 5 项点变异（不碰源码树），每项必红。
+负对照：在 build/buf-log-coalesce-mutations/ 副本里对 rp_buf.c 做点变异（不碰源码树），每项必红。
 
 用法：python3 graphics/nvn/tests/buf_log_coalesce_mutation_test.py
 """
@@ -64,15 +64,39 @@ MUTANTS = [
     ),
     (
         '漏掉循环尾部冲洗',
-        '    if (has_run) resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages);\n    rp_perf_add(RP_PERF_BUF_LOG_WORDS, words);',
-        '    if (0 && has_run) resolve_log_flush_run(&cursor, s, m, mem, size, ps, run_lo, run_hi, &pages);\n    rp_perf_add(RP_PERF_BUF_LOG_WORDS, words);',
+        '    if (has_run) resolve_log_flush_run(&cursor, s, m, mem, size, run_lo, run_hi, &pages);\n    rp_perf_add(RP_PERF_BUF_LOG_WORDS, words);',
+        '    if (0 && has_run) resolve_log_flush_run(&cursor, s, m, mem, size, run_lo, run_hi, &pages);\n    rp_perf_add(RP_PERF_BUF_LOG_WORDS, words);',
         '跨 4 字 200 页合并后 mprotect 计数 == 1',
     ),
     (
-        '跨字冲洗错按尾字 m->stale[run_hi >> 6] 查旧位',
-        'if (m->stale[k >> 6] >> (k & 63) & 1) {',
-        'if (m->stale[run_hi >> 6] >> (k & 63) & 1) {',
-        '按 k>>6 精确查 stale',
+        '拷贝前逐页证明清错页（清段首而非本页）',
+        'if (ok && m->path == MP_LOG) stale_clear(m, k);',
+        'if (ok && m->path == MP_LOG) stale_clear(m, i);',
+        '未布防页 65 留旧且下一轮仅重传单页 65',
+    ),
+    (
+        'GPU 分段后漏清整段已布防的子段',
+        'else if (armed && !marked) stale_clear_range(m, i, j);',
+        'else if (armed && !marked && !s->ngw) stale_clear_range(m, i, j);',
+        '混合分段只重传未布防页，不重传整段已布防的另一侧',
+    ),
+    (
+        '写回窗口内整段重复置旧',
+        'if (!uploaded) stale_set(m, i, j);',
+        'if (!uploaded || landing) stale_set(m, i, j);',
+        '部分页写回窗口内重复解析不再重复同步',
+    ),
+    (
+        '写回完成漏作废已追踪池另一份镜像',
+        'if (ok) pages_invalidate_locked(s, off, len, wmi);',
+        'if (ok && s->untracked) pages_invalidate_locked(s, off, len, wmi);',
+        '写回完成后另一份镜像作废补传并看到落地 GPU 字节',
+    ),
+    (
+        '没有传输命令也清旧位',
+        'if (!uploaded) stale_set(m, i, j);',
+        'if (0) stale_set(m, i, j);',
+        '未实际上传的整段应留旧补传',
     ),
     (
         '撤掉非对齐单段上限裁剪',

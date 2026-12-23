@@ -1,4 +1,4 @@
-// 一笔绘制里「和上一笔一样」的段短路（开关 nvk_draw_same，缺省见 nvn_plat.h：鸿蒙、安卓 1，其余 0；rp_draw.c 包含，提交线程独占）。
+// 一笔绘制里「和上一笔一样」的段短路（开关 nvk_draw_same，缺省见 nvn_plat.h：鸿蒙 1，其余含安卓 0；rp_draw.c 包含，提交线程独占）。
 //   0 = 现状；1 = 真短路；2 = 比对：照走完整路径，同时算判定，说「相同」而完整结果不同就打红并点名类别与程序键。
 // 分段各判各的：顶点流、存储缓冲窗口、常量缓冲的 GPU 待写回（这三段是池镜像解析）、贴图采样器、动态状态。任一段判不成就走完整路径。
 // 相同的前提 = 输入一样（地址长度表 / 各类版本号 rp_V）+ 内容与解析环境没变：
@@ -14,7 +14,7 @@ uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // 只链�
 static int g_sm_mode = -1; static unsigned g_sm_k;
 int rp_draw_same_force = -1;   // ≥ 0：压过开关 nvk_draw_same（帧回放同一局里 0 / 1 交替比收益用）
 static uint64_t g_sm_n[SM_N][SMW_N], g_sm_reds[SM_N], g_sm_draws;
-struct sm_env { uint64_t sub, ep, dirty, lser, map, pool; nvn_gpu_cmd c; int lbusy; };   // lbusy：取代号时有日志事件正写到一半
+struct sm_env { uint64_t sub, ep, dirty, lser, map, pool, aseq; nvn_gpu_cmd c; int lbusy; };   // lbusy：取代号时有日志事件正写到一半；aseq：别名发布序号（奇数 = 发布中）
 static struct sm_list { int ok; uint32_t key; int n; uint64_t a[SM_NB], l[SM_NB]; const struct rp_prog *pg; struct sm_env e; } g_sm_l[3];
 static struct {
     nvn_gpu_buf vb[16]; uint64_t vo[16];
@@ -28,11 +28,20 @@ static struct sm_env sm_env_now(nvn_gpu_cmd c) {
     void rp_test_same_env_read(void);
     rp_test_same_env_read();
 #endif
-    struct sm_env e; e.sub = rp_sub_serial(); e.ep = rp_buf_epoch(); e.dirty = nvn_dirty_now(); int st = 1; e.lser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&st) : 0; e.lbusy = !st; e.map = nvn_dirty_mapping_generation(); e.pool = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0; e.c = c; return e;
+    struct sm_env e; e.sub = rp_sub_serial(); e.ep = rp_buf_epoch(); e.dirty = nvn_dirty_now(); int st = 1; e.lser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&st) : 0; e.lbusy = !st; e.map = nvn_dirty_mapping_generation(); e.pool = rp_pool_mirror_epoch ? rp_pool_mirror_epoch(NULL, 0) : 0; e.aseq = rp_buf_alias_seq(); e.c = c; return e;
+}
+// 两次读到的代号一致、都不在发布 / 追加途中：这段时间里没有任何会改变解析结果的事发生
+static int sm_env_stable(const struct sm_env *a, const struct sm_env *b) {
+    return a->sub == b->sub && a->ep == b->ep && a->dirty == b->dirty && a->lser == b->lser && a->map == b->map && a->pool == b->pool && a->aseq == b->aseq
+        && !a->lbusy && !b->lbusy && !(a->aseq & 1) && !nvn_dirty_tracking_unreliable() && rp_buf_reuse_ok();
 }
 // 按类开（nvk_draw_same_mask，缺省 31 = 全开）：位 0 顶点流、1 存储、2 常量待写回、3 贴图、4 动态。只管 1 档真短路：没开的类照走完整路径（判定与计数照常）；2 档比对全部类
 static int g_sm_mask = 31;
+// 同一笔里 same_list 判定时读到的那份（命中取第二次读）：紧接着的 same_open 拿它当开头快照，少读一次。
+//   它早于 same_open 现读，close 要与它相等才签发，只会更严；每笔开头（same_mode_tick）作废，没判定过的段照旧现读
+static struct sm_env g_sm_pre[3]; static uint8_t g_sm_pre_ok[3];
 static void same_mode_tick(void) {
+    memset(g_sm_pre_ok, 0, sizeof g_sm_pre_ok);
     if (g_sm_mode < 0 || !(++g_sm_k & 255)) { g_sm_mode = nvn_plat_flag("nvk_draw_same", NVK_DRAW_SAME_DEFAULT); g_sm_mask = nvn_plat_flag("nvk_draw_same_mask", 31) & 31; }
     if (rp_draw_same_force >= 0) g_sm_mode = rp_draw_same_force;   // 帧回放逐遍交替（rp_frec.inc nvk_frec_play_alt_same）：压过开关
     if (g_sm_mode < 0 || g_sm_mode > 2) g_sm_mode = 0;
@@ -67,7 +76,12 @@ static void same_open(int s) {
     }
     g_sm_l[s].ok = 0;
     if (!g_sm_mode) return;
-    g_sm_open[s] = sm_env_now(NULL); if (g_sm_mode == 2) { g_sm_runs = sm_runs(); rp_buf_thread_log(&g_sm_lev, &g_sm_lrb); rp_buf_thread_log_mark(); }
+#ifdef S2A_TEST_TREG_SCRUB
+    rp_buf_cert_open(1);
+#else
+    rp_buf_cert_open(g_sm_mode == 2);
+#endif
+    g_sm_open[s] = g_sm_pre_ok[s] ? g_sm_pre[s] : sm_env_now(NULL); g_sm_pre_ok[s] = 0; if (g_sm_mode == 2) { g_sm_runs = sm_runs(); rp_buf_thread_log(&g_sm_lev, &g_sm_lrb); rp_buf_thread_log_mark(); }
 }   // 解析之前读代号：解析中途代号动了，下一笔比对不等、重走完整路径
 static uint64_t g_sm_late[SM_N];   // 比对档：完整路径同步了，但读到的事件是判定之后才记下的（游戏在判定与解析之间又写了一笔）：不算判定漏，单独计
 uint64_t rp_buf_thread_ev_ser(void);
@@ -87,16 +101,40 @@ static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *
     struct sm_list *p = &g_sm_l[s];
     if (!g_sm_mode) { p->ok = 0; return sm_note(s, SMW_ENV); }
     const struct sm_env now = sm_env_now(c);
-    int w = pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
+    int w = pg->vac || g_layer_iter || rp_tex_clear_on() ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
           : p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
           : s == SM_UB && !cbuf_alias_unchanged() ? SMW_MAP
           : nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : SMW_SAME;
+    g_sm_pre[s] = now; g_sm_pre_ok[s] = 1;
+    if (w == SMW_SAME) { const struct sm_env again = sm_env_now(c); g_sm_pre[s] = again; if (!sm_env_stable(&now, &again)) w = SMW_ENV; }   // 命中时双读：判定期间代号动了、或在发布 / 追加途中，不沿用
     sm_note(s, w); if (n > SM_NB) w = SMW_ENV;
     if (w == SMW_SAME) { g_sm_ls_prev = p->e.lser; g_sm_ls_now = now.lser; }   // 读数：比对档红行带出判定时比的日志序号
     if (w != SMW_SAME) { p->ok = 0; p->key = key; p->n = n > SM_NB ? 0 : n; p->pg = pg; if (n <= SM_NB) { memcpy(p->a, a, sizeof *a * (size_t)n); memcpy(p->l, l, sizeof *l * (size_t)n); } }
     return w == SMW_SAME;
 }
-static void same_close(int s) { struct sm_list *p = &g_sm_l[s]; const int big = p->n > SM_NB; p->e = g_sm_open[s]; p->ok = g_sm_mode && !big && !p->e.lbusy; }   // 解析前有日志事件正写到一半（读者会停在它前面）：结果不给下一笔；跟踪不可靠 / 取不到页代号 / 加保护没落地由 rp_buf 推解析代号
+static uint64_t g_sm_cert_rej[SM_N];   // 完整路径走完却没签发可复用标志的次数（读数）
+static void same_cert_note(int s) {   // 比对档：前 16 次未签发各打一行，每份镜像第一个拒因与页
+    static unsigned said;
+    struct rp_buf_cert_rej r[4];
+    const int k = said < 16 ? rp_buf_cert_rejects(r, 4) : 0;
+    if (!k) return;
+    said++;
+    char b[300]; size_t o = (size_t)snprintf(b, sizeof b, "短路未签发（类 %d）：", s);
+    for (int i = 0; i < k && o < sizeof b - 60; i++) o += (size_t)snprintf(b + o, sizeof b - o, "%s镜像 %p 页 %llu 拒因 %d", i ? "；" : "", r[i].mirror, (unsigned long long)r[i].page, r[i].why);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b);
+}
+// 只在这一笔完整解析的窗口里签发：解析前后代号一致、rp_buf 证书成立（日志路、无别名 / GPU 写 / 落地、读范围记全、拷贝前全部只读）。挂起的清除由命中时的门挡。
+//   跟踪不可靠 / 取不到页代号 / 加保护没落地由 rp_buf 推解析代号，open / close 不一致即不签。
+static void same_close(int s) {
+    struct sm_list *p = &g_sm_l[s];
+    p->ok = 0;
+    if (!g_sm_mode) return;
+    const int cert = rp_buf_cert_close();
+    const struct sm_env e1 = sm_env_now(NULL);
+    p->e = g_sm_open[s];
+    p->ok = p->n <= SM_NB && cert && sm_env_stable(&g_sm_open[s], &e1);
+    if (!p->ok) { g_sm_cert_rej[s]++; if (g_sm_mode == 2) same_cert_note(s); }
+}   // 解析前有日志事件正写到一半（读者会停在它前面）：结果不给下一笔；跟踪不可靠 / 取不到页代号 / 加保护没落地由 rp_buf 推解析代号
 static int same_tex_kind(const nvn_gpu_layout_ent *e) {
     switch (e->src_kind) { case NVN_RB_TBUF: case NVN_RB_TBUFU: case NVN_RB_FBC: case NVN_RB_TEXU: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMG: return 1; case NVN_RB_TEX: return e->count > 1; default: return 0; }
 }
@@ -104,27 +142,31 @@ static void sm_tex_ver(uint64_t v[RP_PROG_STAGES][3]) { for (int st = 0; st < RP
 static uint64_t g_sm_tex_ls_now;
 static int g_sm_tex_ls_settled;
 static int same_tex(const struct rp_prog *pg, int logging, int lib_retry) {
+    if (!g_sm_mode) return sm_note(SM_TEX, SMW_ENV);
     uint64_t v[RP_PROG_STAGES][3] = {{0}}; sm_tex_ver(v);
     int st_now = 1;
     uint64_t ls_now = 0;
     if (g_sm_mode == 2 && g_sm.tex_ok && g_sm.track.cpu && nvn_dirty_log_serial) ls_now = nvn_dirty_log_serial(&st_now);
-    const int w = !g_sm_mode || logging || lib_retry || pg->vac || g_layer_iter || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.tex_ok ? SMW_FIRST : g_sm.tex_pg != pg ? SMW_PROG : g_sm.tex_all != rp_V.all ? SMW_CMD : memcmp(g_sm.tv, v, sizeof v) ? SMW_INPUT
+    const int w = logging || lib_retry || rp_tex_clear_on() || pg->vac || g_layer_iter || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.tex_ok ? SMW_FIRST : g_sm.tex_pg != pg ? SMW_PROG : g_sm.tex_all != rp_V.all ? SMW_CMD : memcmp(g_sm.tv, v, sizeof v) ? SMW_INPUT
           : g_sm.tex_base != rp_S.tex_base || g_sm.samp_base != rp_S.samp_base || g_sm.samp_pool_n != rp_S.samp_pool_n ? SMW_INPUT
           : !rp_view_track_reuse(&g_sm.track) ? SMW_STAMP : SMW_SAME;
     if (w == SMW_SAME) { g_sm_tex_ls_now = ls_now; g_sm_tex_ls_settled = st_now; }
     return sm_note(SM_TEX, w);
 }
 static void same_tex_store(const struct rp_prog *pg, int ok, const struct rp_view_track *t) {
-    g_sm.tex_ok = g_sm_mode && ok; if (!g_sm.tex_ok) { g_sm_n[SM_TEX][SMW_NOTTRACKED]++; return; }
+    if (!g_sm_mode) { g_sm.tex_ok = 0; return; }
+    g_sm.tex_ok = ok; if (!g_sm.tex_ok) { g_sm_n[SM_TEX][SMW_NOTTRACKED]++; return; }
     g_sm.tex_pg = pg; g_sm.tex_all = rp_V.all; g_sm.tex_base = rp_S.tex_base; g_sm.samp_base = rp_S.samp_base; g_sm.samp_pool_n = rp_S.samp_pool_n; sm_tex_ver(g_sm.tv); g_sm.track = *t;
 }
 static int same_dyn(nvn_gpu_cmd c, uint32_t tw, uint32_t th) {
-    const int w = !g_sm_mode || rp_rs_on() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.dyn_ok ? SMW_FIRST : g_sm.dyn_c != c || g_sm.dyn_all != rp_V.all ? SMW_CMD
+    if (!g_sm_mode) return sm_note(SM_DYN, SMW_ENV);
+    const int w = rp_rs_on() || __atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) ? SMW_ENV : !g_sm.dyn_ok ? SMW_FIRST : g_sm.dyn_c != c || g_sm.dyn_all != rp_V.all ? SMW_CMD
           : g_sm.dyn_ver != rp_V.dyn || g_sm.tw != tw || g_sm.th != th || g_sm.origin != rp_origin_lower_left() || g_sm.clamp != (rp_S.depth_clamp != 0) ? SMW_INPUT : SMW_SAME;
     return sm_note(SM_DYN, w);
 }
 static void same_dyn_store(nvn_gpu_cmd c, uint32_t tw, uint32_t th) {
-    g_sm.dyn_ok = g_sm_mode && !rp_rs_on(); g_sm.dyn_c = c; g_sm.dyn_all = rp_V.all; g_sm.dyn_ver = rp_V.dyn; g_sm.tw = tw; g_sm.th = th; g_sm.origin = rp_origin_lower_left(); g_sm.clamp = rp_S.depth_clamp != 0;
+    if (!g_sm_mode) { g_sm.dyn_ok = 0; return; }
+    g_sm.dyn_ok = !rp_rs_on(); g_sm.dyn_c = c; g_sm.dyn_all = rp_V.all; g_sm.dyn_ver = rp_V.dyn; g_sm.tw = tw; g_sm.th = th; g_sm.origin = rp_origin_lower_left(); g_sm.clamp = rp_S.depth_clamp != 0;
 }
 static void same_report(void) {   // 每 20000 笔一行
     static int sm_log_on = -1; if (sm_log_on < 0) sm_log_on = nvn_plat_flag("nvk_draw_same_log", 0) != 0;
@@ -132,6 +174,7 @@ static void same_report(void) {   // 每 20000 笔一行
     static const char *const nm[SM_N] = {"顶点流", "存储", "常量待写回", "贴图", "动态"}; static const char *const wn[SMW_N] = {"相同", "首次", "换程序", "输入变", "换段", "换提交", "解析代号", "写代号", "映射", "环境", "视图代号", "不可记"};
     char b[900]; size_t o = (size_t)snprintf(b, sizeof b, "短路判定（每类自开局，档 %d，真短路的类 %#x，红 ", g_sm_mode, g_sm_mask);
     for (int s = 0; s < SM_N; s++) o += (size_t)snprintf(b + o, sizeof b - o, "%s%llu", s ? "/" : "", (unsigned long long)g_sm_reds[s]);
+    o += (size_t)snprintf(b + o, sizeof b - o, "，未签发 %llu/%llu/%llu", (unsigned long long)g_sm_cert_rej[SM_VB], (unsigned long long)g_sm_cert_rej[SM_SB], (unsigned long long)g_sm_cert_rej[SM_UB]);
     o += (size_t)snprintf(b + o, sizeof b - o, "，判定后才到的写 %llu/%llu/%llu/%llu）：", (unsigned long long)g_sm_late[SM_VB], (unsigned long long)g_sm_late[SM_SB], (unsigned long long)g_sm_late[SM_UB], (unsigned long long)g_sm_late[SM_TEX]);
     for (int s = 0; s < SM_N && o < sizeof b - 140; s++) { uint64_t t = 0; for (int w = 0; w < SMW_N; w++) if (w != SMW_NOTTRACKED) t += g_sm_n[s][w];
         o += (size_t)snprintf(b + o, sizeof b - o, "%s%s 相同 %.0f%%", s ? "；" : "", nm[s], t ? 100.0 * (double)g_sm_n[s][SMW_SAME] / (double)t : 0.0);
@@ -141,4 +184,4 @@ static void same_report(void) {   // 每 20000 笔一行
 void rp_same_stats(uint64_t *same, uint64_t *reds) { for (int s = 0; s < SM_N; s++) { same[s] = g_sm_n[s][SMW_SAME]; reds[s] = g_sm_reds[s]; } }
 void rp_same_took(uint64_t *took) { for (int s = 0; s < SM_N; s++) took[s] = g_sm_took[s]; }   // 用例读：每类真沿用的笔数   // 用例读
 void rp_same_late(uint64_t *late) { for (int s = 0; s < SM_N; s++) late[s] = g_sm_late[s]; }   // 用例读：比对档判定后晚到写计数
-void rp_same_reset(void) { memset(&g_sm, 0, sizeof g_sm); memset(g_sm_l, 0, sizeof g_sm_l); memset(g_sm_n, 0, sizeof g_sm_n); memset(g_sm_reds, 0, sizeof g_sm_reds); g_sm_mode = -1; g_sm_mask = 31; memset(g_sm_took, 0, sizeof g_sm_took); memset(g_sm_late, 0, sizeof g_sm_late); g_sm_draws = 0; g_sm_tex_ls_now = 0; g_sm_tex_ls_settled = 0; }
+void rp_same_reset(void) { memset(&g_sm, 0, sizeof g_sm); memset(g_sm_l, 0, sizeof g_sm_l); memset(g_sm_n, 0, sizeof g_sm_n); memset(g_sm_reds, 0, sizeof g_sm_reds); g_sm_mode = -1; g_sm_mask = 31; memset(g_sm_took, 0, sizeof g_sm_took); memset(g_sm_late, 0, sizeof g_sm_late); memset(g_sm_cert_rej, 0, sizeof g_sm_cert_rej); g_sm_draws = 0; g_sm_tex_ls_now = 0; g_sm_tex_ls_settled = 0; }

@@ -36,6 +36,14 @@ int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf,
 uint64_t rp_buf_epoch(void);       // 同一段地址解析出的结果可能变了就加一（rp_buf.c）
 uint64_t rp_buf_alias_seq(void);   // 虚拟池别名发布序号，奇数表示发布中（rp_buf.c）
 int rp_buf_reuse_ok(void);
+// nvk_draw_same 可复用证书（提交线程）：open 之后每次锁内解析都核一遍，close 取结论（1 = 窗口内全部解析可给下一笔沿用）。
+//   diag = 1（比对档 / 测试编译档）：每份镜像记第一个拒因与页（不让首拒盖掉整批），rp_buf_cert_rejects 取。
+//   拒因：拷贝前未证只读 / 逐页路（日志失效、不受跟踪）/ GPU 写登记或落地在途 / 别名或跨对象 / 读范围记不全 / 解析失败。
+enum { RP_CERT_UNPROVEN = 1, RP_CERT_PLAIN, RP_CERT_GW, RP_CERT_ALIAS, RP_CERT_READS, RP_CERT_FAIL };
+struct rp_buf_cert_rej { const void *mirror; uint64_t page; int why; };
+void rp_buf_cert_open(int diag);
+int rp_buf_cert_close(void);
+int rp_buf_cert_rejects(struct rp_buf_cert_rej *out, int n);
 int rp_buf_has_aliases(void);      // 当前是否存在活跃的虚拟池连续物理别名（rp_buf.c）
 // [addr, addr+len) 在虚拟池别名表里的落点：0 = 不碰任何别名段（地址就是它自己）；1 = 整段在一个别名段里，*phys = 背后物理页的地址；
 //   -1 = 跨段 / 只有一部分在别名段里（判不出）。取 g_bmu：调用方不持它（同 buf_address）

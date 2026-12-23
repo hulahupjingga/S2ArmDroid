@@ -32,11 +32,12 @@ static int checks, fails;
 #define CK(expr) do { checks++; if (!(expr)) { fails++; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #expr); } } while (0)
 static _Atomic int g_hold, g_entered, g_release, g_fail_mp;
 static _Atomic uintptr_t held_rw_addr;   // 零表示暂停任意页。
+static _Atomic int hold_ro;
 static int mp_hook(void *addr, size_t len, int prot) {   // 解保护（PROT_WRITE）进 mprotect 之前停住：此刻页还只读，写入还没发生
     (void)len;
     if (atomic_load(&g_fail_mp)) return 1;
     uintptr_t held = atomic_load(&held_rw_addr);
-    if ((prot & PROT_WRITE) && atomic_load(&g_hold) && (!held || held == (uintptr_t)addr)) {
+    if (((prot & PROT_WRITE) != 0) != atomic_load(&hold_ro) && atomic_load(&g_hold) && (!held || held == (uintptr_t)addr)) {
         atomic_fetch_add(&g_entered, 1);
         while (!atomic_load(&g_release)) sched_yield();
     }
@@ -274,6 +275,10 @@ static void *cm_writer_fn(void *p) {
     return NULL;
 }
 
+static void *arm_ro(void *p) {
+    nvn_dirty_protect(p, g_pg);
+    return NULL;
+}
 int main(void) {
     struct sigaction sa = {0}; sa.sa_sigaction = on_sig; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGBUS, &sa, NULL); sigaction(SIGSEGV, &sa, NULL);
@@ -297,6 +302,22 @@ int main(void) {
     CK(nvn_dirty_log_configure(1));
     nvn_dirty_add_range(mem, 256 * pg); span = nvn_dirty_span(mem, 256 * pg);
     CK(span && nvn_dirty_log_open(span, &id, &cur));
+    // NONE→BUSY 后还没 mprotect：A 已读，B 写在另一线程发布 PROT 之前，没有日志事件。
+    volatile uint8_t *byte = mem + 17 * pg;
+    *byte = 0xa1;
+    pthread_t arm;
+    hold_ro = g_hold = 1;
+    CK(!pthread_create(&arm, NULL, arm_ro, mem + 17 * pg));
+    while (!g_entered) sched_yield();
+    sig_atomic_t before = g_fault_count;
+    CK(!nvn_dirty_protect_armed(mem + 17 * pg, pg) && !nvn_dirty_page_armed(span, mem + 17 * pg));
+    uint8_t copy = *byte;
+    *byte = 0xb2;
+    g_release = 1;
+    pthread_join(arm, NULL);
+    hold_ro = g_hold = g_release = g_entered = 0;
+    CK(copy == 0xa1 && *byte == 0xb2 && before == g_fault_count);
+    CK(nvn_dirty_page_armed(span, mem + 17 * pg) && read_log(span, id, &cur) && !g_events);
     nvn_dirty_protect(mem, 256 * pg);
     CK(nvn_dirty_page_armed(span, mem + 10 * pg));
     CK(read_log(span, id, &cur) && g_events == 0);   // 只加保护不产生事件

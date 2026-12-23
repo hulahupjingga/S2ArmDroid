@@ -4,6 +4,7 @@
 #include <stdint.h>
 static uint64_t g_lser, g_lpub;   // 开始追加 / 发布完的日志事件数（声明在包含 t_nvn_replay.c 之前：它的写页钩子 T_LOG_APPEND 要推这两个）
 #define T_LOG_APPEND() ((void)(g_lser++, g_lpub++))
+#define nvn_gpu_format_caps base_format_caps
 #define main replay_main
 #define nvn_gpu_set_dyn base_set_dyn
 #define nvn_gpu_set_vbuf base_set_vbuf
@@ -22,6 +23,17 @@ static uint64_t g_lser, g_lpub;   // 开始追加 / 发布完的日志事件数�
 #define nvn_plat_log base_plat_log
 #include "t_nvn_replay.c"
 #undef main
+#undef nvn_gpu_format_caps
+static int clear_order, watch_clear;
+uint32_t nvn_gpu_format_caps(uint32_t f) {
+    return base_format_caps(f) | (f == NVN_FORMAT_RGBA8 ? NVN_GPU_FMT_RENDER | NVN_GPU_FMT_CLEAR_FOLD : 0);
+}
+int nvn_gpu_cmd_keep_clear_view(nvn_gpu_cmd c, nvn_gpu_view v) { return c && v; }
+void nvn_gpu_clear_kept_view(nvn_gpu_cmd c, nvn_gpu_view v, const float rgba[4], const uint32_t u4[4], int is_int) {
+    (void)rgba; (void)u4; (void)is_int;
+    CHECK(watch_clear && c && v);
+    clear_order = clear_order * 10 + 2;
+}
 #undef nvn_gpu_set_dyn
 #undef nvn_gpu_set_vbuf
 #undef nvn_gpu_bind
@@ -100,7 +112,15 @@ void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uin
     if ((int)st < 2) { E.nb[st] = n; memcpy(E.b[st], b, (n < 16 ? n : 16) * sizeof *b); }
     base_bind(c, st, b, n);
 }
-void nvn_gpu_buf_write(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, const void *src, uint64_t n) { if (g_rec) { g_pend_h = mix(g_pend_h, 1); g_pend_h = mix(g_pend_h, cbuf(dst)); g_pend_h = mix(g_pend_h, off); g_pend_h = blk(g_pend_h, src, (size_t)n); } base_buf_write(c, dst, off, src, n); }
+static uint8_t g_pm_unarmed[NPG];   // 只读保护未落地，页上的写不进日志
+static int before_ro, g_apply_bw;   // g_apply_bw：录成 GPU 拷贝的同步当场落进镜像的 CPU 内存（用例里绘制按序执行，等价于 GPU 按序）
+void nvn_gpu_buf_write(nvn_gpu_cmd c, nvn_gpu_buf dst, uint64_t off, const void *src, uint64_t n) { if (g_rec) { g_pend_h = mix(g_pend_h, 1); g_pend_h = mix(g_pend_h, cbuf(dst)); g_pend_h = mix(g_pend_h, off); g_pend_h = blk(g_pend_h, src, (size_t)n); } base_buf_write(c, dst, off, src, n);
+    if (g_apply_bw && dst && dst->cpu && off <= dst->bytes && n <= dst->bytes - off) memcpy(dst->cpu + off, src, (size_t)n);
+    if (before_ro && src == g_pmem) {
+        g_pmem[0] = 0xb2;   // A 已复制，B 写完另一线程才发布只读
+        g_pm_unarmed[0] = before_ro = 0;
+    }
+}
 static uint64_t g_tex_up_calls, g_tex_up_last_ib;
 static int g_tex_up_last_x, g_tex_up_last_y, g_tex_up_last_w, g_tex_up_last_h;
 static uint8_t g_tex_up_last_b0, g_tex_up_last_sample[64];
@@ -122,7 +142,6 @@ static const void *g_freed_view; static int g_freed_hit; void nvn_gpu_view_relea
 void nvn_gpu_samp_release(nvn_gpu_samp s) { if (g_uaf_samp && s == g_uaf_samp) g_uaf_samp_freed++; base_samp_release(s); }
 static char g_same_red1[1200];   // 第一条「说相同而结果不同」
 void nvn_plat_log(int level, const char *cls, const char *text) { if (text && strstr(text, "短路判定说") && !g_same_red1[0]) snprintf(g_same_red1, sizeof g_same_red1, "%s", text); base_plat_log(level, cls, text); }
-static uint8_t g_pm_unarmed[NPG];   // 1 = 这一页加保护被并发解保护挡住：日志路同步了也不清旧页，之后的写不进日志
 int nvn_dirty_page_armed(const void *span, const void *addr) { if (span == g_pmem) { const size_t k = (size_t)((const uint8_t *)addr - g_pmem) / PG; if (k < NPG && g_pm_unarmed[k]) return 0; } return base_page_armed(span, addr); }
 static uint32_t g_seed; static uint32_t rnd(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 17; g_seed ^= g_seed << 5; return g_seed; }
 static void event(void);
@@ -137,6 +156,7 @@ void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
         h = mix(h, cbuf(a->ibuf)); h = mix(h, a->ioff); h = mix(h, a->prim); h = mix(h, a->count);
         if (g_nrow < 200000) g_row[g_nrow++] = h;
     }
+    if (watch_clear) clear_order = clear_order * 10 + 1;
     base_draw(c, a);
     if (g_rec && g_in_draw_ev && rnd() % 3 == 0) event();
 }
@@ -157,7 +177,9 @@ static void mk_texs(void) { g_tpp = g_tp; g_tpp.mem = g_pmem; g_tpp.size = sizeo
 // 换底 / 跟踪不可靠 / 跟踪区间撤掉恢复这三类事件同真实现 nvn_dirty.c 的 log_inval_begin/end：序号先推、事件做完再发布，
 //   否则替身里这些事件不推序号，按序号跳过日志的快路会沿用作废前的「干净」结论，逐笔对拍报出真实现不会有的差异。
 static int g_lpend = -1;   // 开始追加 / 发布完的日志事件数（真实现：缺页时先于推代际变）；g_lpend：正写到一半的那页（-1 = 没有）
+static int g_lser_bump_at;   // 证书用例：第 n 次取「写完了没有」时开始一条日志事件（判定的两次读之间插进来）
 uint64_t nvn_dirty_log_serial(int *settled) {
+    if (settled && g_lser_bump_at && !--g_lser_bump_at) g_lser++;
     if (g_mid_lser_hook) {
         uint64_t sm[5], rd[5]; void rp_same_stats(uint64_t *, uint64_t *);
         rp_same_stats(sm, rd);
@@ -238,6 +260,152 @@ static void run(int seed, int subs) {
         for (int k = (int)(rnd() % 3); k-- > 0;) event();
     }
     g_rec = 0;
+}
+static void clear_test_draw(stream *list, int indexed) {
+    if (!indexed) { q_draw(list); return; }
+    p_draw_idx *di = put(list, OP_DRAW_IDX, sizeof *di);
+    di->prim = 4; di->itype = 1; di->count = 3; di->instances = 1;
+    di->ibuf = g_base + 5 * PG + 8;   // 与顶点流、常量、存储缓冲和采样贴图分开，只有索引解析会落清除
+}
+static void sync_order(void) {
+    extern int rp_draw_same_force;
+    pass_fresh();
+    g_buf_cpu_auto = 0; g_pg_tracked = 1; g_dirty_now = 100; g_dirty_map = 1;
+    g_lser = g_lpub = 10; g_block_unreliable = 0;
+    memset(g_pg_gen, 0, sizeof g_pg_gen);
+    g_base = (uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, g_base + PG, 64, NULL, NULL));
+    g_nbw = 0;
+    g_pmem[0] = 0xa1; before_ro = g_pm_unarmed[0] = 1;
+    uint64_t ep = rp_buf_epoch();
+    CHECK(rp_buf_resolve(&g_fake_cmd, g_base, 64, NULL, NULL));
+    CHECK(!before_ro && g_nbw == 1 && g_bw[0].head[0] == 0xa1);
+    CHECK(rp_buf_epoch() != ep);
+    CHECK(rp_buf_resolve(&g_fake_cmd, g_base, 64, NULL, NULL));
+    CHECK(g_nbw == 2 && g_bw[1].head[0] == 0xb2);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem);
+    const int saved_misc = g_flag_misc_fast;
+    g_flag_misc_fast = 1;
+    for (int indexed = 0; indexed <= 1; indexed++) for (int mode = 0; mode <= 2; mode++) {
+        pass_fresh(); g_buf_cpu_auto = 1; rp_draw_same_force = mode;
+        nvn_be_pool_add(g_pmem, sizeof g_pmem); progs(); mk_texs();
+        tex_t t = mk_tex(607, 0x20000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        t.off = indexed ? 5 * PG : PG; t.mem = g_pmem + t.off; t.pool = &g_tpp;
+        nvn_be_sub_begin();
+        CHECK(rp_tex_resolve(&t, &g_fake_cmd));
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        stream list = {0};
+        p_bind_program_id *id = put(&list, OP_BIND_PROGRAM, sizeof *id);
+        id->prog = &PA; id->serial = 31; id->stages = 7;
+        put_set_rt(&list, &RT[0], NULL); bind_all(&list);
+        clear_test_draw(&list, indexed); clear_test_draw(&list, indexed);
+        p_clear_tex *op = put(&list, OP_CLEAR_TEX, sizeof *op);
+        *op = (p_clear_tex){.tex = &t, .r = {0, 0, 0, 16, 16, 1}, .mask = 15,
+                            .value_type = CLEAR_TEX_FLOAT, .c.f = {1, 0, 0, 1}};
+        clear_test_draw(&list, indexed); end(&list);
+        struct rp_tex_fold_stats stats;
+        rp_tex_fold_stats_take(&stats);
+        clear_order = 0; watch_clear = 1;
+        submit1(&list); fake_complete(NVN_GPU_DONE_OK);
+        watch_clear = 0;
+        rp_tex_fold_stats_take(&stats);
+        printf("clear %s mode=%d order=%d fall_buffer=%llu target=%llu\n", indexed ? "ib" : "vb", mode, clear_order,
+               (unsigned long long)stats.counts[RP_TF_FALL_BUFFER], (unsigned long long)stats.counts[RP_TF_FALL_TARGET]);
+        CHECK(stats.counts[RP_TF_FALL_BUFFER] == 1 && stats.counts[RP_TF_FALL_TARGET] == 0 && clear_order == 1121);
+        nvn_be_pool_del(g_pmem);
+    }
+    g_flag_misc_fast = saved_misc;
+    rp_draw_same_force = -1;
+}
+// 缓冲证书（nvk_draw_same 1 档）：只在上一笔完整解析证明成立时沿用；每个失效条件单独核，每笔核镜像字节 == 游戏内存
+static uint64_t took_vb(void) { uint64_t t[5]; void rp_same_took(uint64_t *); rp_same_took(t); return t[0]; }
+static int vb_fresh(void) {
+    for (int i = 1; i <= 2; i++) {
+        if (!(E.vbs >> i & 1) || !E.vb[i] || !E.vb[i]->cpu || E.vo[i] + 16 > sizeof g_pmem) return 0;
+        if (memcmp(E.vb[i]->cpu + E.vo[i], g_pmem + E.vo[i], 16)) return 0;
+    }
+    return 1;
+}
+static _Alignas(4096) uint8_t g_pmem2[PG * 2];   // 别名用例的另一池
+static int cert_line;
+static int cert_draw(void) {   // 画一笔：返回顶点流这一笔是否真沿用；字节不对就红在调用行
+    const uint64_t t0 = took_vb();
+    stream s = {0}; q_draw(&s); end(&s); nvn_be_exec(s.b);
+    if (!vb_fresh()) { g_checks++; g_fail++; printf("【红】 %s:%d  证书用例：顶点流镜像字节与游戏内存不同\n", __FILE__, cert_line); }
+    return took_vb() != t0;
+}
+#define CERT(hit) do { cert_line = __LINE__; CHECK(cert_draw() == (hit)); } while (0)
+static void bind_vb(int slot, uint64_t off, uint64_t size) {
+    stream s = {0}; p_bind_vbuf_single *vb = put(&s, OP_BIND_VBUF, sizeof *vb);
+    vb->first = (uint32_t)slot; vb->size = size; vb->addr = g_base + off - 0x1000; end(&s); nvn_be_exec(s.b);
+}
+static void t_cert_gates(void) {
+    extern int rp_draw_same_force;
+    pass_fresh(); g_buf_cpu_auto = 1; g_pg_tracked = 1; g_dirty_now = 100; g_dirty_written = 0; g_dirty_map = 1; g_lser = g_lpub = 0; g_lpend = -1; g_block_unreliable = 0;
+    memset(g_pg_gen, 0, sizeof g_pg_gen); memset(g_pm_unarmed, 0, sizeof g_pm_unarmed); memset(g_pmem, 0x5a, sizeof g_pmem);
+    g_base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem); progs(); mk_texs(); rp_draw_same_force = 1; g_apply_bw = 1;
+    nvn_be_sub_begin();
+    stream a = {0}; p_bind_program_id *id = put(&a, OP_BIND_PROGRAM, sizeof *id); id->prog = &PA; id->serial = 31; id->stages = 0x07;
+    put_set_rt(&a, &RT[0], NULL); bind_all(&a); end(&a); nvn_be_exec(a.b);
+    CERT(0); CERT(1);                                   // 首笔完整解析签发，第二笔沿用
+    g_dirty_now++; CERT(0); CERT(1);                    // 只推全局写代号
+    page_dirty(2); CERT(0); CERT(1);                    // 跨槽事件：只写第 2 条流的页
+    g_lser_bump_at = 2; CERT(0); g_lser_bump_at = 0;    // 命中判定的第一次读之后开始追加：第二次读不一致，不沿用
+    g_lpub = g_lser; CERT(0); CERT(1);
+    g_dirty_map++; CERT(0); CERT(1);                    // 映射换代
+    g_lser++; CERT(0); CERT(0);                         // 日志事件写到一半：不沿用、也不签发
+    g_lpub = g_lser; CERT(0); CERT(1);                  // 写完：再走一次完整解析才签发
+    bind_vb(1, PG + 32, 48); CERT(0); CERT(1);          // 长度表变
+    bind_vb(2, PG + 96, 64); CERT(0); CERT(1);          // 双槽同页
+    page_dirty(1); CERT(0); CERT(1);                    // 双槽同页：一个事件两条流都失效
+    page_dirty(1); g_pm_unarmed[1] = 1; CERT(0);        // 旧写（日志里有）+ 加保护没落地：同步了，但拷贝前未证只读，不签发
+    g_pmem[PG + 40] ^= 0xff; CERT(0);                   // 晚写（不进日志、不推代号）：旧页位还留着，这一笔照样重传
+    g_pmem[PG + 100] ^= 0xff; CERT(0);
+    g_pm_unarmed[1] = 0; CERT(0); CERT(1);              // 只读落地：完整解析一次后才签发
+    uint64_t key = 0, gid = rp_buf_gpu_write_note(g_base + PG + 32, 16, &key);   // GPU 写真交
+    CERT(0); CERT(0);
+    rp_buf_gpu_write_land(key, gid, 1); CERT(0); CERT(1);
+    gid = rp_buf_gpu_write_note(g_base + 2 * PG, 16, &key);                       // GPU 写邻页（同池、不交）
+    CERT(0); CERT(0);
+    rp_buf_gpu_write_land(key, gid, 0); CERT(0); CERT(1);
+    gid = rp_buf_gpu_write_note(g_base + 5 * PG + 64, 16, &key);                  // GPU 写远页（同池、不交）
+    CERT(0); CERT(0);
+    rp_buf_gpu_write_land(key, gid, 1); CERT(0); CERT(1);
+    {   // 别名：别的池上有在途 GPU 写本身不拦；本段在包络外、本池也不是别名后备才签发
+        nvn_be_pool_add(g_pmem2, sizeof g_pmem2); const uint64_t b2 = (uint64_t)(uintptr_t)g_pmem2;
+        CHECK(rp_buf_alias_set(0x7000000000ull, PG, b2));                          // 别名后备在另一池
+        gid = rp_buf_gpu_write_note(b2 + 64, 16, &key); CHECK(gid != 0);
+        CERT(0); CERT(1);                                                          // 另一池在途写：顶点流照样签发、沿用
+        CHECK(rp_buf_alias_set(0x7000000000ull, PG, g_base + 5 * PG));            // 本池第 5 页成了别名后备（顶点流在 1、2 页，物理字节不交）
+        CERT(0); CERT(0);                                                          // 本池作后备：不签发
+        CHECK(rp_buf_alias_set(0x7000000000ull, PG, 0));
+        CERT(0); CERT(1);
+        rp_buf_gpu_write_land(key, gid, 1); CERT(0); CERT(1);
+        nvn_be_pool_del(g_pmem2); CERT(0); CERT(1);                                // 删池换池表代号：完整解析一次再沿用（下面换提交单独核）
+    }
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_sub_begin(); CERT(0); CERT(1);               // 换提交
+    g_block_unreliable = 1; CERT(0); CERT(0);           // 跟踪不可靠：不沿用、不签发
+    g_block_unreliable = 0; CERT(0); CERT(0);           // 日志读失败、镜像已转逐页路：之后不再签发
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem); rp_draw_same_force = -1; g_apply_bw = 0;
+    // 取证：每份镜像只记第一个拒因与页，后面的拒（同镜像别的页 / 另一个解析失败）不覆盖前面的
+    pass_fresh(); g_pg_tracked = 1; g_dirty_map++; g_block_unreliable = 0; g_lser = g_lpub; memset(g_pm_unarmed, 0, sizeof g_pm_unarmed);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem); nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, g_base + 3 * PG, 64, NULL, NULL));   // 先建镜像
+    page_dirty(3); page_dirty(4); g_pm_unarmed[3] = g_pm_unarmed[4] = 1;
+    rp_buf_cert_open(1);
+    CHECK(rp_buf_resolve(&g_fake_cmd, g_base + 3 * PG, 64, NULL, NULL));
+    CHECK(rp_buf_resolve(&g_fake_cmd, g_base + 4 * PG, 64, NULL, NULL));
+    CHECK(!rp_buf_resolve(&g_fake_cmd, 0x10, 64, NULL, NULL));
+    struct rp_buf_cert_rej rj[8]; const int nrj = rp_buf_cert_rejects(rj, 8);
+    CHECK(!rp_buf_cert_close());
+    CHECK(nrj == 2 && rj[0].mirror && rj[0].page == 3 && rj[0].why == RP_CERT_UNPROVEN && !rj[1].mirror && rj[1].why == RP_CERT_FAIL);
+    rp_buf_cert_open(0); CHECK(rp_buf_resolve(&g_fake_cmd, g_base + 3 * PG, 64, NULL, NULL)); CHECK(!rp_buf_cert_close() && !rp_buf_cert_rejects(rj, 8));   // 生产档不取证
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); nvn_be_pool_del(g_pmem); memset(g_pm_unarmed, 0, sizeof g_pm_unarmed);
 }
 static void mirror_flip_epoch(void) {
     pass_fresh();
@@ -1115,6 +1283,8 @@ static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿
         rp_draw_same_force = -1;
     }
     t_sm_tex_uaf_and_dirty_gates();
+    sync_order();
+    t_cert_gates();
     mirror_flip_epoch();
     t_mirror_on_demand();  // 已初始化脏页与在途读相撞：默认策略换份时也要作废解析代号。
     printf("unit %d 项 %d 红\n", g_checks, g_fail); printf("%s t_nvn_draw_same：单元 %s\n", g_fail ? "✗" : "✓", g_fail ? "有红" : "全过"); return g_fail;

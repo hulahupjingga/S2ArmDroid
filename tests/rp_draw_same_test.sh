@@ -25,10 +25,15 @@ def run(b, mode, seed):
 B = D + '/base'; link([obj(f) for f in srcs], B)
 base = {s: run(B, 0, s)[0] for s in SEEDS}
 def crashed(rc): return rc < 0 or rc >= 128
-def test(b):
+IB_MUT = '索引：ib_reuse 命中不看跨绘制贴图清除'
+def test(b, ib_mutant=False):
     for vr in ('1', '0'):
         u = subprocess.run([b, 'unit'], capture_output=True, text=True, env=dict(os.environ, T_VIEW_REUSE=vr))
         if crashed(u.returncode): return ('CRASH', u.returncode, 'unit 崩溃 (T_VIEW_REUSE=%s)' % vr)
+        if ib_mutant:
+            expect = ['clear ib mode=%d order=1112 fall_buffer=0 target=0' % m for m in range(3)]
+            if u.returncode != 3 or [l for l in u.stdout.splitlines() if l.startswith('clear ib ')] != expect:
+                die('索引负对照未在三档复现清除晚于绘制：' + u.stdout[-1200:])
         if u.returncode or ' 0 红' not in u.stdout:
             m = re.search(r'unit \d+ 项 \d+ 红', u.stdout)
             return ('FAIL', u.returncode, '单元用例红 (T_VIEW_REUSE=%s, %s)' % (vr, m.group(0) if m else 'no-summary'))
@@ -47,7 +52,9 @@ def test(b):
 e = test(B)
 if e: die('%s (rc=%s): %s' % e)
 k = [run(B, 1, s)[3] for s in SEEDS]; draws = sum(x[0] for x in k); same = [sum(x[i] for x in k) for i in range(1, 6)]
-if min(same) < draws // 20: die('短路几乎没走到：绘制 %d，每段相同 %s' % (draws, same))
+# 缓冲三段只在完整解析签发证书时可沿用：随机流里「加保护没落地」页会粘住多次、日志失效后镜像永久转逐页路、三分之一种子不受跟踪，这些一律不签发，
+#   故缓冲三段只要求走到（每段 ≥ 100 笔）；贴图 / 动态不经证书，仍要 1/20
+if min(same[:3]) < 100 or min(same[3:]) < draws // 20: die('短路几乎没走到：绘制 %d，每段相同 %s' % (draws, same))
 print('随机流 %d 个种子 %d 笔，三档逐笔相同、比对档 0 红；每段短路成立（顶点流 / 存储 / 常量待写回 / 贴图 / 动态）%s' % (len(SEEDS), draws, same), flush=True)
 # 按类开（nvk_draw_same_mask）：只开存储 / 常量 / 动态（2|4|16 = 22）与单开每一类，1 档仍与基准逐笔相同；没开的类一笔不沿用、开了的有沿用
 for mask in (22, 1, 2, 4, 8, 16):
@@ -83,12 +90,25 @@ for m in ('0', '1', '2'):
         if r.returncode or 'ERROR: AddressSanitizer' in r.stderr or 'runtime error' in r.stderr: die('ASan / UBSan 档 %s 种子 %d：' % (m, s) + r.stderr[-600:])
 print('ASan / UBSan 干净', flush=True)
 MUT = (lambda I,S,B,R:[
-('取不到页代号的整段重传不推解析代号',B,'if (!tracked && !s->untracked && synced_pages) ep_bump();',''),
-('加保护没落地的页不推解析代号',B,'                    else ep_bump();   // 加保护没落地','                    else (void)0;   // 加保护没落地'),
+('加保护没落地的页不推解析代号',B,'        if (!armed && !s->untracked) ep_bump();','        if (0) ep_bump();'),
+('拷贝前不证只读',B,'        const int ok = span && nvn_dirty_page_armed(','        const int ok = 1 || nvn_dirty_page_armed('),
+('事后凭 page_armed 清旧位',B,'else if (armed && !marked) stale_clear_range(m, i, j);','else for (uint64_t k = i; k <= j; k++) if (armed || nvn_dirty_page_armed(s->span, (const void *)(s->page0 + ((uintptr_t)k << s->page_shift)))) stale_clear(m, k);'),
+(IB_MUT,'graphics/nvn/replay/rp_draw.c','!g_ib_c.ok || rp_tex_clear_on() ||','!g_ib_c.ok ||'),
+# 证书拒因里「未证只读 / 本段在别名包络内 / 读范围记不全 / 解析失败」是纵深防御：分别已由解析代号（sync_cpu_run 推）、别名发布序号与提交内置旧、
+#   只多录有序拷贝、解析失败跳过这一笔覆盖，单独拿掉观察不到，不列负对照
+# 贴图段的跨绘制贴图清除门同理：tbuf_prepare 经 rp_buf_resolve 先落清除，贴图沿用本身已要求视图未变，单独拿掉观察不到
+('证书：close 不看证书',I,'p->ok = p->n <= SM_NB && cert && ','p->ok = p->n <= SM_NB && '),
+('证书：close 不核 open/close 代号',I,' && cert && sm_env_stable(&g_sm_open[s], &e1);',' && cert;'),
+('段：命中不看跨绘制贴图清除',I,'pg->vac || g_layer_iter || rp_tex_clear_on() ? SMW_ENV','pg->vac || g_layer_iter ? SMW_ENV'),
+('段：命中不双读',I,'if (w == SMW_SAME) { const struct sm_env again = sm_env_now(c); g_sm_pre[s] = again; if (!sm_env_stable(&now, &again)) w = SMW_ENV; }',''),
+('证书：不拒 GPU 写 / 落地',B,': s->ngw || s->landing ? RP_CERT_GW',': 0 ? RP_CERT_GW'),
+('证书：不拒本池作别名后备',B,'(!alias_outside(addr, len) || mirror_has_alias(s)) ? RP_CERT_ALIAS','(!alias_outside(addr, len)) ? RP_CERT_ALIAS'),
+('证书：别池在途写一律拒签（过严）',B,'(!alias_outside(addr, len) || mirror_has_alias(s)) ? RP_CERT_ALIAS','(g_gw_live || !alias_outside(addr, len) || mirror_has_alias(s)) ? RP_CERT_ALIAS'),
+('证书：不拒逐页路',B,'const int why = m->path != MP_LOG ? RP_CERT_PLAIN','const int why = 0 ? RP_CERT_PLAIN'),
 ('按类开：不看掩码',I,'return g_sm_mode == 1 && (g_sm_mask >> s & 1); }','return g_sm_mode == 1; }'),
 ('段：不看日志序号',I,'p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY','p->e.dirty != now.dirty ? SMW_DIRTY'),
 ('贴图：不看日志序号',R,'t->lser != vt_lser(&st_) || ',''),
-('段：不看日志写到一半',I,'p->ok = g_sm_mode && !big && !p->e.lbusy; }','p->ok = g_sm_mode && !big; }'),
+('段：不看日志写到一半',I,'        && !a->lbusy && !b->lbusy && !(a->aseq & 1)','        && !(a->aseq & 1)'),
 ('贴图：不看日志写到一半',R,' || (tl->vt.cpu && tl->vt.lbusy)) return 0;',') return 0;'),
 ('段：不看提交',I,'p->e.sub != now.sub ? SMW_SUB','0 ? SMW_SUB'),
 ('段：不看解析代号',I,'p->e.ep != now.ep ? SMW_EPOCH','0 ? SMW_EPOCH'),
@@ -97,7 +117,7 @@ MUT = (lambda I,S,B,R:[
 ('段：不看程序',I,'p->pg != pg ? SMW_PROG','0 ? SMW_PROG'),
 ('段：不看地址表',I,'p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n)','p->key != key || p->n != n || memcmp(p->l, l, sizeof *l * (size_t)n)'),
 ('段：不看长度表',I,' || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT',' ? SMW_INPUT'),
-('段：不看跟踪可靠',I,': nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic','  : !rp_buf_reuse_ok() || __atomic'),
+('段：不看跟踪可靠',I,[(': nvn_dirty_tracking_unreliable() || !rp_buf_reuse_ok() || __atomic','  : !rp_buf_reuse_ok() || __atomic'),('&& !nvn_dirty_tracking_unreliable() && rp_buf_reuse_ok();','&& rp_buf_reuse_ok();')],''),
 ('动态：不看版本',I,'g_sm.dyn_ver != rp_V.dyn || ',''),
 ('动态：不看命令段',I,'g_sm.dyn_c != c || g_sm.dyn_all != rp_V.all ? SMW_CMD','0 ? SMW_CMD'),
 ('动态：不看尺寸',I,'g_sm.tw != tw || g_sm.th != th || ',''),
@@ -110,7 +130,7 @@ MUT = (lambda I,S,B,R:[
 ('解析代号：旧策略翻转不立',B,'g_mirror_cur ^= 1; ep_bump();','g_mirror_cur ^= 1;'),
 ('解析代号：按需换份不立',B,'            i = other;\n            ep_bump();','            i = other;'),
 ('解析代号：登记不立',B,'    ep_bump();\n    g_gw_ep++;   // 跨对象拷贝','    g_gw_ep++;   // 跨对象拷贝'),
-('解析代号：落地不立',B,'    ep_bump();\n    for (int i = s->nlr','    for (int i = s->nlr'),
+# 「解析代号：落地不立」不再列：GPU 写登记在途时证书不签发、登记本身已推代号，落地推代号对 nvk_draw_same 冗余（代码保留给 ib_reuse）
 ('解析代号：别名两处都不立','graphics/nvn/replay/rp_buf_alias.inc',[('pthread_mutex_lock(&g_bmu); ep_bump();','pthread_mutex_lock(&g_bmu);'),('    if (!m->synced) return;\n    ep_bump();','    if (!m->synced) return;')],''),
 ('状态：贴图不换号',S,'        ARGS(stage); VERL(tex[stage]);\n        if (first + n','        ARGS(stage);\n        if (first + n'),
 ('状态：视口不换号',S,"if (memcmp(S->vp[b->first + i], b->v[i], 16)) VERL(dyn); ",""),
@@ -122,7 +142,7 @@ MUT = (lambda I,S,B,R:[
 ('状态：深度状态不换号',S,"if (b.kind == 4 || b.kind == 5) VERL(dyn);",""),
 ('状态：视口重排不换号',S,"if (changed) VERL(dyn);\n            return 1; }\n        case OP_BLEND_COLOR:","(void)changed;\n            return 1; }\n        case OP_BLEND_COLOR:"),
 ('动态：不看深度夹取',I,' || g_sm.clamp != (rp_S.depth_clamp != 0)',''),
-('解析代号：页作废不立',B,'    ep_bump();\n    if (len > s->size - off) len = s->size - off;','    if (len > s->size - off) len = s->size - off;'),
+# 「解析代号：页作废不立」不再列：页作废只发生在不受跟踪的池（证书不签发）与落地（落地前登记在途、证书不签发），对 nvk_draw_same 冗余
 
 ('全部重发不换号',S,'args_dirty_all(); VER(all); }','args_dirty_all(); }'),
 ('跟踪：CPU 内容不看写代号',R,"t->dnow != nvn_dirty_now() || ",""),
@@ -171,7 +191,7 @@ def mutant(job):   # 各用各的目录，可并行
         ex = ['-I' + W, '-Igraphics/nvn/replay']
     else: host = f; src = W + '/mut_' + os.path.basename(f); open(src, 'w').write(s); ex = ['-Igraphics/nvn/replay']
     comp(src, W + '/m.o', ex); objs[host] = W + '/m.o'; link([objs[g] for g in srcs], W + '/mut')
-    why = test(W + '/mut')
+    why = test(W + '/mut', name == IB_MUT)
     if not why: die('负对照没变红：' + name)
     kind, rc, detail = why
     if kind != 'FAIL': die('负对照发生非预期崩溃而非目标断言：%s -> %s rc=%d %s' % (name, kind, rc, detail))
