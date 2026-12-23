@@ -52,6 +52,7 @@
 #include "../../../graphics/nvn/gfx/tex/nvn_deswizzle.h"
 #include "backend_vulkan_deswizzle_spv.h"
 #include "nvn_vk_gs_claim.h"   // GS 单次写认领（Adreno 840 对同一 primitive 跑多次几何着色器；nvk_gs_claim）
+#include "nvn_vk_spirv_mem2reg.h"
 #include "nvn_vk_gpl_sets.h"   // GPL 阶段独立描述符集重映射（PRE {0,1} / FS {2,3}）
 #include "nvn_vk_pool_set.h"   // 整池数组挪进独立整池组（set 4）
 // 认领缓冲的组 / 绑定号：set 0 上靠后的一位，程序自己的绑定从 ReservedConstantBuffers(1) 起、到不了 63。
@@ -7645,6 +7646,8 @@ static void shader_content_key(const nvn_gpu_shader_src *s, const uint8_t blob_s
     s2a_sha256_update(&h, head, sizeof head);
     if (shader_uses_subgroup64(s))
         key_str(&h, NVK_SG64_CACHE_VERSION);
+    if (!g.cold_enabled && nvn_plat_flag("nvk_spirv_mem2reg", 1))
+        key_str(&h, "mem2reg-v1");
     if (g.dynrender || g.gpl_eds) {
         const char *tag = (g.dynrender && g.gpl_eds)
                               ? (g.gpl_stage_sets ? "gpl-dr-eds-v3" : "gpl-dr-eds-s0-v3")
@@ -8233,7 +8236,7 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
         }
         // 提前退出后还有 barrier 的计算着色器（Maxwell 上 EXIT 的线程不计入 BAR.SYNC；Vulkan 下是非一致控制流里的 barrier，未定义行为，
         //   有的驱动报 MISC_CTRL FAULT_BARRIER、整卡重置丢设备）。只改认得的形状，没退出的线程执行的指令不变；认不得的原样交驱动并报红。
-        //   链式改写的最后一步（控制流改写，接在前面各改写的结果上）。nvk_cs_exit_barrier=0 可关（只作定因对照）。
+        //   在局部量提升前完成控制流改写。nvk_cs_exit_barrier=0 可关（只作定因对照）。
         if (s->stage == NVN_GPU_SH_CS && ci.codeSize / 4 <= UINT32_MAX && nvn_plat_flag("nvk_cs_exit_barrier", 1)) {
             uint32_t xb_words = 0, xb_rets = 0; const char *why = "";
             uint32_t *xb_code = nvn_vk_cs_exit_barrier(ci.pCode, (uint32_t)(ci.codeSize / 4), &xb_words, &xb_rets, &why);
@@ -8304,6 +8307,35 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                     snprintf(line, sizeof line, "【红】FS DepthReplacing NoContraction 改写失败（%.200s）：原样交驱动", fdp_why);
                     nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
+            }
+        }
+        // 先让子组、退出屏障、GS 与深度精度改写识别原图，再消掉 Function 临时量。
+        // set 重映射、摘要、主模块与 dirty 变体共用改后字节。冷守卫开启时跳过以保持原始摘要；开关仅供同包排障。
+        if (!g.cold_enabled && nvn_plat_flag("nvk_spirv_mem2reg", 1) && ci.codeSize % sizeof(uint32_t) == 0) {
+            const size_t in_words = ci.codeSize / sizeof(uint32_t);
+            uint32_t *ssa = NULL;
+            size_t words = 0;
+            int promoted = nvn_vk_spirv_mem2reg(ci.pCode, in_words, &ssa, &words);
+            if (promoted < 0) {
+                // 可选优化内存不足时保留原模块交驱动，不判整份程序失败
+                static unsigned m2r_oom_said;
+                if (__atomic_fetch_add(&m2r_oom_said, 1, __ATOMIC_RELAXED) < 8) {
+                    char line[160];
+                    snprintf(line, sizeof line, "【黄】SPIR-V 局部量提升内存不足（stage %d）：原样交驱动", s->stage);
+                    nvn_plat_log(NVN_PLAT_LOG_WARN, "gpu", line);
+                }
+            } else if (promoted > 0) {
+                static unsigned m2r_said;
+                if (__atomic_fetch_add(&m2r_said, 1, __ATOMIC_RELAXED) < 8) {
+                    char line[160];
+                    snprintf(line, sizeof line, "nvk mem2reg: stage=%d promoted=%d words=%zu->%zu",
+                             s->stage, promoted, in_words, words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+                free(array_code);
+                array_code = ssa;
+                ci.pCode = ssa;
+                ci.codeSize = words * sizeof(uint32_t);
             }
         }
         // CANON_UBO8: GPL 阶段独立 set + 稠密 UBO binding 重映射（仅 VS 与 FS）：

@@ -550,6 +550,10 @@ s2a_gate_step "$out/spv-compliance-test"
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" -I "$repo_dir/graphics/third_party/spirv_cross" \
     "$android_dir/tests/t_spv_fs_depth_precise.c" -o "$out/spv-fs-depth-precise-test"
 s2a_gate_step "$out/spv-fs-depth-precise-test"
+# SPIR-V 局部量提升：支配关系、逃逸、字面量、链式替换和损坏输入。
+s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
+    "$android_dir/tests/nvn_vk_spirv_mem2reg_test.c" -o "$out/spv-mem2reg-test"
+s2a_gate_step "$out/spv-mem2reg-test"
 # Gather 子纹素偏移：二维与数组、层号和操作数保留、精度夹取、无 Gather 零分配与重复改写。
 s2a_gate_step "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$android_dir/native/direct" \
     "$android_dir/tests/t_spv_gather_bias.c" -o "$out/spv-gather-bias-test"

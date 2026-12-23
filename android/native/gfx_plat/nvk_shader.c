@@ -1927,6 +1927,9 @@ static inline int nvk_gpl_dynrender_on(void) {
 static inline int nvk_gpl_eds_on(void) {
     return nvn_vk_gpl_eds_on ? nvn_vk_gpl_eds_on() : 0;
 }
+static inline int nvk_spirv_mem2reg_on(void) {
+    return !nvn_plat_flag("nvk_cold_guard", 0) && nvn_plat_flag("nvk_spirv_mem2reg", 1) != 0;
+}
 static _Atomic uint64_t g_lp_link_padded;
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
 // 64 位程序对象的上限包含 C1 落位表、读扫描和存储访问事实。取图倍率证明只留片元阶段，
@@ -6172,6 +6175,8 @@ static void lp_warm_marker(char dir[512], uint8_t mark[32], const char *root,
         s2a_sha256_update(&sha, "gpl-sets-v2", sizeof "gpl-sets-v2");
     else if (nvk_lp_dynset_limit() > 0)
         s2a_sha256_update(&sha, "dynset-v1", sizeof "dynset-v1");
+    if (nvk_spirv_mem2reg_on())
+        s2a_sha256_update(&sha, "mem2reg-v1", sizeof "mem2reg-v1");
     s2a_sha256_update(&sha, name + 8, 64);
     s2a_sha256_update(&sha, cache->uuid, sizeof cache->uuid);
     s2a_sha256_update(&sha, pc->profile_hash, strlen(pc->profile_hash) + 1);
