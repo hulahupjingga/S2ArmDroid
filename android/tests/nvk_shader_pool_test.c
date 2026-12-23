@@ -512,6 +512,7 @@ static int32_t fake_peek_compile(uint64_t session, uint64_t gen, s2a_direct_byte
 s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_peek ? fake_peek_compile : fixture_parallel_compile ? fake_parallel_compile : fake_compile; }
 static int fixture_mesh, fixture_mesh_error;
 static nvn_gpu_stage fixture_mesh_fail_stage;
+uint32_t nvn_vk_lp_dynset_limit(void) { return fixture_mesh ? 8u : 0u; }
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, nvn_gpu_err *e) {
     (void)e;
     if (fake_gs_success && (unsigned)s->stage < 6) {
@@ -535,6 +536,9 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
                 if (le->src_kind == NVN_RB_SBUFP && le->src_reg == 2 && le->binding == 5 && dp_candidate(le)) guest++;
             }
             CHECK(xo == (s->stage != NVN_GPU_SH_FS) && guest == compute, "dm_xo separate from guest slot 2");
+            if (s->stage == NVN_GPU_SH_FS && s->layout && s->layout->nent)
+                CHECK(s->bytes == sizeof libpack_support_v2_frag_spv && !memcmp(s->blob, libpack_support_v2_frag_spv, s->bytes),
+                      "mesh FS descriptor decorations remain unchanged");
             if (s->stage == fixture_mesh_fail_stage && fixture_mesh_error) return (nvn_gpu_rc){fixture_mesh_error};
         }
 #ifdef S2A_TEST_WARM_FOUT
@@ -3497,10 +3501,13 @@ static int mesh_source(unsigned slot, int task, int change, uint8_t key[8]) {
 static int mesh_pool_test(void) {
     fake_depth_clip = fake_gs_success = fixture_mesh = 1;
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
+    CHECK(!nvk_shader_open(), "mesh with storage reflection enabled");
     bind_pools(7);
-    uint8_t k[5][8];   // FS / TS / MS / 无 TS 的 MS / 阶段标错的 FS
+    enum { MIXED_FS = 5, MEMBERS = 6, RECORDS = MEMBERS * 2 };
+    uint8_t k[MEMBERS][8];   // FS / TS / MS / 无 TS 的 MS / 阶段标错的 FS / 混合绑定的 FS
     gs_source(1, 0, k[0]);
     gs_source(1, 1, k[4]);
+    gs_source(1, 2, k[MIXED_FS]);
     CHECK(!mesh_source(3, 1, 0, k[1]) && !mesh_source(4, 1, 0, k[2]) && !mesh_source(4, 0, 0, k[3]), "NVN2 snapshots");
     char root[256], dir[600];
     snprintf(root, sizeof root, "%s/nvk_mesh.XXXXXX", getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
@@ -3510,11 +3517,18 @@ static int mesh_pool_test(void) {
     snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN); mkdir(dir, 0700);
     uint32_t ts[sizeof mesh_raw_comp / 4], prim[sizeof mesh_raw_comp / 4];
     mesh_fixture_compute(ts, 12); mesh_fixture_compute(prim, 170);
-    const int slots[] = {1, 3, 4, 4, 1};
-    const void *spv[] = {mesh_raw_frag, ts, mesh_raw_comp, prim, mesh_raw_frag};
-    char json[5][512]; int order[] = {0, 1, 2, 3, 4};
-    for (int i = 0; i < 5; i++) {
-        mesh_fixture_json(json[i], lp_key(k[i]), slots[i], i != 3);
+    const int slots[] = {1, 3, 4, 4, 1, 1};
+    const void *spv[] = {mesh_raw_frag, ts, mesh_raw_comp, prim, mesh_raw_frag, libpack_support_v2_frag_spv};
+    char json[MEMBERS][512]; int order[MEMBERS];
+    for (int i = 0; i < MEMBERS; i++) {
+        order[i] = i;
+        if (i == MIXED_FS) {
+            // set 0 的 UBO 与非 UBO 共存才会进入 dynset 的逐阶段核对。support_buffer 由 SPIR-V 补出。
+            snprintf(json[i], sizeof json[i], "{\"stage\":\"ps\",\"dm_ctl\":\"%016llx\",\"bindings\":["
+                "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+                "{\"msl_name\":\"fp_t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":1},"
+                "{\"msl_name\":\"fp_i2\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}", (unsigned long long)lp_key(k[i]));
+        } else mesh_fixture_json(json[i], lp_key(k[i]), slots[i], i != 3);
         if (i == 4) {
             char *stage = strstr(json[i], "\"ps\"");
             CHECK(stage, "FS mutation anchor");
@@ -3528,14 +3542,15 @@ static int mesh_pool_test(void) {
             rp_S.skey_ok |= 1u << slots[i]; rp_S.bser[slots[i]] = 101;
         }
     }
-    uint64_t keys[10]; uint8_t kind[10]; const uint8_t *data[10]; size_t lengths[10];
-    for (int i = 0; i < 5; i++) {
+    uint64_t keys[RECORDS]; uint8_t kind[RECORDS]; const uint8_t *data[RECORDS]; size_t lengths[RECORDS];
+    for (int i = 0; i < MEMBERS; i++) {
         int j = order[i], a = 2 * i;
         keys[a] = keys[a + 1] = lp_key(k[j]); kind[a] = 1; kind[a + 1] = 52;
         data[a] = (const uint8_t *)json[j]; lengths[a] = strlen(json[j]);
-        data[a + 1] = spv[j]; lengths[a + 1] = slots[j] == 1 ? sizeof mesh_raw_frag : sizeof ts;
+        data[a + 1] = spv[j];
+        lengths[a + 1] = j == MIXED_FS ? sizeof libpack_support_v2_frag_spv : slots[j] == 1 ? sizeof mesh_raw_frag : sizeof ts;
     }
-    CHECK(!lp_write(dir, keys, kind, data, lengths, 10) && !setenv("S2A_SHADER_REVISION_ROOT", root, 1), "mesh library");
+    CHECK(!lp_write(dir, keys, kind, data, lengths, RECORDS) && !setenv("S2A_SHADER_REVISION_ROOT", root, 1), "mesh library");
     const struct rp_shader_req q = {.prim = DM_PRIM_MESH_TASKS, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
     const struct rp_prog *p = NULL, *first = NULL;
     char shard[640], saved[640];
@@ -3656,6 +3671,31 @@ static int mesh_pool_test(void) {
           "FS OOM releases both compute stages and pull VS");
     fixture_mesh_error = 0;
     CHECK(!rp_shader_resolve(&q, &p) && p && p->mesh && shader_load_count == before + 7, "same identity recovers after OOM");
+
+    gs_source(1, 2, rp_S.skey[1]);
+    bind_pools(100);
+    separate_fixture = 1;
+    rp_S.tex[1][0] = 78;
+    before = shader_load_count;
+    last_red[0] = 0;
+    first = NULL;
+    int rc = rp_shader_resolve(&q, &first);
+    int cached = rp_shader_resolve(&q, &p);
+    CHECK(!rc && !cached && first && first->mesh && first == p && shader_load_count == before + 4 && !compiler_calls &&
+          !nvn_unimpl_count("shader", "lp_dynset_corrupt") && !last_red[0],
+          "mesh dynset limit 8: rc=%d cached=%d loads=%d lp_dynset_corrupt=%llu red=%s", rc, cached,
+          shader_load_count - before, (unsigned long long)nvn_unimpl_count("shader", "lp_dynset_corrupt"), last_red);
+    if (first) {
+        const nvn_gpu_layout_ent *vs = first->ent[0], *fs = first->ent[1];
+        CHECK(first->nent[0] == 2 && vs[0].src_kind == NVN_RB_SUPPORT && !vs[0].set && vs[0].binding == 28 &&
+              vs[1].src_kind == NVN_RB_MESH_XO && !vs[1].set && !vs[1].binding && (first->fu_readonly_stages & 1),
+              "pull VS keeps read-only dm_xo at (0,0) alongside shared support");
+        CHECK(first->nent[1] == 4 && fs[0].src_kind == NVN_RB_CBUF && !fs[0].set && fs[0].binding == 4 &&
+              fs[1].src_kind == NVN_RB_TEX && !fs[1].set && fs[1].binding == 10 &&
+              fs[2].src_kind == NVN_RB_IMG && !fs[2].set && fs[2].binding == 16 &&
+              fs[3].src_kind == NVN_RB_SUPPORT && !fs[3].set && fs[3].binding == 28,
+              "mesh FS preserves set 0 cbuf, texture, image and support");
+    }
     rp_shader_reset(); s2a_source_clear(); unsetenv("S2A_SHADER_REVISION_ROOT");
     CHECK(shader_release_count == shader_load_count, "mesh load/release balance");
     alias_rmdir(dir);

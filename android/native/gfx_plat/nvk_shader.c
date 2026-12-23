@@ -2097,7 +2097,9 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         }
     }
     { static _Atomic int said; if (nst >= 2 && nvn_plat_flag("nvk_drawlog", 0) && atomic_fetch_add(&said, 1) < 40) { char m[96]; snprintf(m, sizeof m, "片元输出映射 %#x（片元代码 %zu 字节）", (unsigned)e->prog.color_out_mask, fp.stage[1].spirv_bytes); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", m); } }
-    if (lib) {
+    // 拆组要求所有阶段的描述符都在 fp.bindings 中。拉取 VS 的宿主 dm_xo (0,0) 由 mesh_xo_add 另补并检查冲突，
+    // 因此保留原 set 0 布局，动态 UBO 偏移仍由后端按上限决定。
+    if (lib && !(opt && opt->mesh_pull)) {
         const uint32_t dynset_limit = nvk_lp_dynset_limit();
         if (dynset_limit > 0) {
             enum nvk_lp_dynset_reason dynset_reason = NVK_LP_DYNSET_OK;
