@@ -497,9 +497,12 @@ static int device_create_once(struct s2a_vk_device *out, char *why, size_t why_s
     border.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
     // 图形管线库缺省：ARM（vendorID 0x13B5）关，其他厂商开；显式设了属性照属性走。
     // 列出该扩展的 Mali 驱动（r54p1）164 局里 80 局报显卡致命错误，没有该扩展的 r32–r49 共 372 局为 0；因果未证，先退回整条建管线。
+    // 高通 Adreno 829（vendorID 0x5143 / 驱动 0x8034a02b）建库或链接返回 VK_ERROR_UNKNOWN，随后整局画面过曝；
+    // 默认与 ARM 一样退回整条建管线，debug.s2a.nvk_pipe_gpl=1 可显式打开。
     const int gpl_prop = s2a_debug_prop_int("debug.s2a.nvk_pipe_gpl", INT_MIN);
     const int gpl_prop_set = gpl_prop != INT_MIN;
-    const int want_gpl = gpl_prop_set ? gpl_prop == 1 : out->properties.vendorID != 0x13B5u;
+    const int want_gpl = gpl_prop_set ? gpl_prop == 1 :
+                         (out->properties.vendorID != 0x13B5u && out->properties.vendorID != 0x5143u);
     int gpl_fast_link = 0;
     const int probe_gpl = want_gpl &&
         has_device_extension(out->physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
