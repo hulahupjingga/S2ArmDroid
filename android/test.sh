@@ -458,6 +458,8 @@ s2a_gate_step "$out/ts-queue-test"
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/gfx_plat" \
     "$android_dir/tests/spirv_lit_word_test.c" -o "$out/spirv-lit-word-test"
 s2a_gate_step "$out/spirv-lit-word-test"
+# NVN2 阶段内存改写、拉取顶点和两支内置计算核，逐模块校验 Vulkan 1.1。
+s2a_gate_step "$PY" "$android_dir/tests/spirv_mesh_stage_test.py"
 # #653：逐报告时间戳校准纯数学（不建 Vulkan device，不替代真机/VVL 验证）。
 s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror -I "$android_dir/native/nvn" \
     "$android_dir/tests/report_ts_test.c" -o "$out/report-ts-test"

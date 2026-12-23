@@ -1,0 +1,70 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 S2Arm contributors
+#extension GL_GOOGLE_include_directive : require
+#define NVK_MESH_GLSL
+#include "spirv_mesh_xo.h"
+
+// Dispatch exactly one group. Bind a valid dummy SSBO at 1 for non-indirect modes.
+layout(local_size_x=64) in;
+layout(std430, binding=0) buffer Exchange { nvk_mesh_xo_hdr h; uint data[]; };
+layout(std430, binding=1) readonly buffer Indirect { uint args[]; };
+layout(push_constant) uniform Options { uint mode, indirect_word; };
+shared uint prefix[64];
+
+uint emitted(uint t) {
+    return min(data[h.task_slice_base - NVK_MESH_HEADER_WORDS + t * h.task_slice_words +
+                    h.task_out_word + 1], 1024u);
+}
+
+void publish(uint total) {
+    h.actual_mesh_groups = total;
+    h.mesh_dispatch[0] = min(total, h.mesh_cap);
+    h.mesh_dispatch[1] = h.mesh_dispatch[2] = 1;
+    // With zero groups the expander never runs.
+    h.draw[0] = h.draw[2] = h.draw[3] = h.draw[4] = 0;
+    h.draw[1] = 1;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (mode != NVK_MESH_SCAN) {
+        if (lane == 0) {
+            if (mode != NVK_MESH_ONLY) {
+                h.requested = args[indirect_word];
+                h.first = args[indirect_word + 1];
+            }
+            if (mode == NVK_MESH_CLAMP_TASKS) {
+                h.task_count = min(h.requested, h.task_cap);
+                h.task_dispatch[0] = h.task_count;
+                h.task_dispatch[1] = h.task_dispatch[2] = 1;
+            } else {
+                publish(h.requested);
+            }
+        }
+        return;
+    }
+
+    // Contiguous task ranges keep ordering deterministic. Only the 64 partial sums are serial.
+    uint n = min(h.task_count, h.task_cap), per = (n + 63) / 64;
+    uint begin = lane * per, end = min(begin + per, n), sum = 0;
+    for (uint t = begin; t < end; ++t) sum += emitted(t);
+    prefix[lane] = sum;
+    barrier();
+    if (lane == 0) {
+        uint total = 0;
+        for (uint i = 0; i < 64; ++i) {
+            uint part = prefix[i];
+            prefix[i] = total;
+            total += part;
+        }
+        publish(total);
+    }
+    barrier();
+    uint g = prefix[lane];
+    for (uint t = begin; t < end && g < h.mesh_cap; ++t) {
+        uint count = min(emitted(t), h.mesh_cap - g);
+        for (uint j = 0; j < count; ++j)
+            data[h.map_base - NVK_MESH_HEADER_WORDS + g++] = (t << 10) | j;
+    }
+}

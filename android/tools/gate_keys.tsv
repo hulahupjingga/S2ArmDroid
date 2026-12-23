@@ -54,6 +54,7 @@ rule	shader-misc	android/tests/nvk_shown_timing_test.sh
 rule	shader-misc	android/tests/nvk_wsi_prerot_test.sh
 rule	shader-misc	android/tools/nvk_wsi_easu_select_test.sh
 rule	shader-misc	android/tests/spirv_lit_word_test.c
+rule	shader-misc	android/tests/spirv_mesh_stage_test.py
 rule	shader-misc	$out/spirv-lit-word-test
 rule	shader-misc	android/tests/nvk_flag_cache_test.sh
 rule	shader-misc	android/tests/nvk_border_nearest_test.sh
