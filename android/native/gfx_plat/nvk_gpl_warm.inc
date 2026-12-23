@@ -21,7 +21,7 @@
 //   · Warm-2 命中 lp_warm_marker（eds-v3 缓存域）直接 skip_reason=marker（wall_ms≈0）；
 //     若驱动缓存起局即超预算则直接 skip_reason=budget_prev（免每局重跑）；
 //   · 核心上限按频点聚类（全大核/同频取 ncpu，big.LITTLE 剔除 min_f 小核群），cap=clamp(big-1,1,4)，
-//     缺省 workers=3、nice=5、前台首遇让路 + 相对效率 <0.65 自动降 1 路；
+//     缺省 workers=3、nice=5、前台首遇让路 + 相对效率 <0.65 逐级降档，降到单路才冷却 10/20/40 秒各重探一次；
 //   · 每插 200 个子库核查驱动缓存 live_bytes，超 75% NVK_DRIVER_CACHE_MAX（48 MiB）即 stop_reason=blob_budget；
 //   · Stop / 停局唤醒并 join 全部后台线程，释放队列中尚未消费的着色器引用。
 
@@ -99,12 +99,13 @@ struct gpl_warm_state {
     _Atomic size_t skip_dedup, skip_items;
     _Atomic size_t padded_pairs;
 
-    // 相对并发效率自适应降档（口径同 nvn_vk_pipe_demand.c：eff_conc / eff_solo < 0.65 -> 1 路）
-    _Atomic int eff_limit;
-    _Atomic int eff_active;
-    _Atomic uint64_t eff_conc_seq;
-    _Atomic uint64_t eff_solo_samples, eff_solo_cpu_ns, eff_solo_wall_ns;
-    _Atomic uint64_t eff_conc_samples, eff_conc_cpu_ns, eff_conc_wall_ns;
+    // eff_mu 保护并发门和采样窗口。每次切档或开始重校都换代，只有降到单路才进入退避。
+    int eff_limit, eff_active, eff_cooling;
+    unsigned eff_epoch, eff_reprobes;
+    uint64_t eff_throttled_ns, eff_conc_seq;
+    double eff_throttled_conc;   // 冷却期摘要保留末次判档读数，不复用旧窗口
+    uint64_t eff_solo_samples, eff_solo_cpu_ns, eff_solo_wall_ns;
+    uint64_t eff_conc_samples, eff_conc_cpu_ns, eff_conc_wall_ns;
     pthread_mutex_t eff_mu;
     pthread_cond_t eff_cv;
 };
@@ -246,40 +247,70 @@ static void gpl_warm_read_tsv(struct gpl_warm_state *p, int fd, int manifest,
     fclose(f);
 }
 
-static void gpl_warm_eff_maybe_throttle(struct gpl_warm_state *p) {
-    if (p->workers_max <= 1) return;
-    const uint64_t solo_n = atomic_load_explicit(&p->eff_solo_samples, memory_order_acquire);
-    int lim = atomic_load_explicit(&p->eff_limit, memory_order_acquire);
-    // 校准阶段：前 4 次有效编译串行采集 eff_solo，达标后解锁到 workers_max
-    if (lim == 1 && solo_n >= 4u && atomic_load_explicit(&p->eff_conc_samples, memory_order_relaxed) == 0u) {
-        if (atomic_compare_exchange_strong_explicit(&p->eff_limit, &lim, p->workers_max,
-                                                    memory_order_acq_rel, memory_order_acquire)) {
-            pthread_mutex_lock(&p->eff_mu);
+enum { GPL_WARM_MAX_REPROBES = 3 };
+
+// 仅在拿到编译名额时检查（持 eff_mu）。冷却期照常单路干活，不另起定时器，也不因长时间空队列错过重探。
+static void gpl_warm_eff_maybe_reprobe(struct gpl_warm_state *p) {
+    if (p->eff_limit != 1 || !p->eff_cooling || p->eff_reprobes >= GPL_WARM_MAX_REPROBES) return;
+    const uint64_t now = now_ns();
+    const uint64_t cooldown = 10000000000ull << p->eff_reprobes;
+    if (now < p->eff_throttled_ns || now - p->eff_throttled_ns < cooldown ||
+        nvn_vk_pipe_demand_pending() != 0) return;
+    p->eff_cooling = 0;
+    ++p->eff_reprobes;
+    ++p->eff_epoch;
+    p->eff_solo_samples = p->eff_solo_cpu_ns = p->eff_solo_wall_ns = 0;
+    p->eff_conc_samples = p->eff_conc_cpu_ns = p->eff_conc_wall_ns = 0;
+}
+
+// 归还名额、入账、判档在同一临界区。旧代和冷却期编译只记产量，不参与效率判定。
+static void gpl_warm_eff_maybe_throttle(struct gpl_warm_state *p, unsigned epoch, int concurrent,
+                                        uint64_t dc, uint64_t dw) {
+    if (epoch != p->eff_epoch || p->eff_cooling) return;
+    if (p->eff_limit == 1) {
+        if (concurrent) return;
+        p->eff_solo_cpu_ns += dc;
+        p->eff_solo_wall_ns += dw;
+        if (++p->eff_solo_samples == 4 && p->workers_max > 1) {
+            p->eff_limit = p->workers_max;
+            ++p->eff_epoch;
+            if (p->eff_reprobes) {
+                char msg[128];
+                snprintf(msg, sizeof msg, "nvk gpl warm re-probing workers 1 -> %d (attempt %u/%d)",
+                         p->workers_max, p->eff_reprobes, GPL_WARM_MAX_REPROBES);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", msg);
+            }
             pthread_cond_broadcast(&p->eff_cv);
-            pthread_mutex_unlock(&p->eff_mu);
         }
         return;
     }
-    if (lim <= 1) return;
-    const uint64_t conc_n = atomic_load_explicit(&p->eff_conc_samples, memory_order_acquire);
-    if (conc_n < 12u || solo_n < 4u) return;
-    const uint64_t conc_c = atomic_load_explicit(&p->eff_conc_cpu_ns, memory_order_relaxed);
-    const uint64_t conc_w = atomic_load_explicit(&p->eff_conc_wall_ns, memory_order_relaxed);
-    const uint64_t solo_c = atomic_load_explicit(&p->eff_solo_cpu_ns, memory_order_relaxed);
-    const uint64_t solo_w = atomic_load_explicit(&p->eff_solo_wall_ns, memory_order_relaxed);
+
+    // 同轮各档共用四个单路样本，每档只累计实际重叠的编译，满 12 个后持续比较。
+    if (!concurrent) return;
+    p->eff_conc_cpu_ns += dc;
+    p->eff_conc_wall_ns += dw;
+    if (++p->eff_conc_samples < 12) return;
+    const uint64_t conc_c = p->eff_conc_cpu_ns, conc_w = p->eff_conc_wall_ns;
+    const uint64_t solo_c = p->eff_solo_cpu_ns, solo_w = p->eff_solo_wall_ns;
     if (!conc_w || !solo_w || !solo_c) return;
     // eff_conc / eff_solo < 0.65 -> (conc_c * solo_w) * 100 < (solo_c * conc_w) * 65
     if ((__uint128_t)conc_c * solo_w * 100u < (__uint128_t)solo_c * conc_w * 65u) {
-        const int prev = atomic_exchange_explicit(&p->eff_limit, 1, memory_order_acq_rel);
-        if (prev > 1) {
-            char msg[192];
-            const double ec = (double)conc_c / (double)conc_w;
-            const double es = (double)solo_c / (double)solo_w;
-            snprintf(msg, sizeof msg,
-                     "nvk gpl warm auto-throttled workers %d -> 1 (eff=%.2f/%.2f ratio=%.2f < 0.65)",
-                     prev, ec, es, es > 0.0 ? ec / es : 0.0);
-            nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", msg);
+        const int prev = p->eff_limit, next = prev - 1;
+        p->eff_limit = next;
+        ++p->eff_epoch;
+        p->eff_conc_samples = p->eff_conc_cpu_ns = p->eff_conc_wall_ns = 0;
+        char msg[192];
+        const double ec = (double)conc_c / (double)conc_w;
+        const double es = (double)solo_c / (double)solo_w;
+        if (next == 1) {
+            p->eff_cooling = 1;
+            p->eff_throttled_ns = now_ns();
+            p->eff_throttled_conc = ec;
         }
+        snprintf(msg, sizeof msg,
+                 "nvk gpl warm auto-throttled workers %d -> %d (eff=%.2f/%.2f ratio=%.6f threshold=0.65)",
+                 prev, next, ec, es, ec / es);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", msg);
     }
 }
 
@@ -322,11 +353,10 @@ static void gpl_warm_compile_pair(struct gpl_warm_state *p, nvn_gpu_shader sh_vs
     desc.st[NVN_GPU_SH_VS].sh = sh_vs;
     desc.st[NVN_GPU_SH_FS].sh = sh_fs;
 
-    // 遵守 eff_limit 并发门控并采样 solo/conc 线程 CPU 效率
+    // 旧代仍占名额。3 -> 2 时若还剩两路在途，须等一路归还才能放行；
+    // 新旧重叠时总数仍不超过 2，只有新代的编译能计入两路窗口。
     pthread_mutex_lock(&p->eff_mu);
-    while (!gpl_warm_halting(p) &&
-           atomic_load_explicit(&p->eff_active, memory_order_acquire) >=
-               atomic_load_explicit(&p->eff_limit, memory_order_acquire)) {
+    while (!gpl_warm_halting(p) && p->eff_active >= p->eff_limit) {
         struct timespec dl = s2a_mono_after_ns(5000000ull);   // 单调钟截止（s2a_mono_wait.h）：墙钟跳变不提前醒 / 不拉长
         (void)s2a_cond_wait_mono(&p->eff_cv, &p->eff_mu, &dl);
     }
@@ -334,23 +364,20 @@ static void gpl_warm_compile_pair(struct gpl_warm_state *p, nvn_gpu_shader sh_vs
         pthread_mutex_unlock(&p->eff_mu);
         return;
     }
-    const uint64_t cseq0 = atomic_load_explicit(&p->eff_conc_seq, memory_order_acquire);
-    const int active_enter = atomic_fetch_add_explicit(&p->eff_active, 1, memory_order_acq_rel) + 1;
-    if (active_enter >= 2) atomic_fetch_add_explicit(&p->eff_conc_seq, 1, memory_order_release);
+    gpl_warm_eff_maybe_reprobe(p);
+    const unsigned epoch = p->eff_epoch;
+    const uint64_t cseq0 = p->eff_conc_seq;
+    if (++p->eff_active >= 2) ++p->eff_conc_seq;   // 自己与别人重叠，或稍后另一路进入，序号都会改变
     pthread_mutex_unlock(&p->eff_mu);
 
     const uint64_t w0 = gpl_warm_clock_ns(CLOCK_MONOTONIC);
     const uint64_t c0 = gpl_warm_clock_ns(CLOCK_THREAD_CPUTIME_ID);
     uint8_t hit[2] = {0, 0};
+    const long demand_before = nvn_vk_pipe_demand_pending();
     const nvn_gpu_rc r = nvn_gpu_vk_gpl_warm_parts(&desc, part_mask, hit, NULL);
+    const long demand_after = nvn_vk_pipe_demand_pending();
     const uint64_t c1 = gpl_warm_clock_ns(CLOCK_THREAD_CPUTIME_ID);
     const uint64_t w1 = gpl_warm_clock_ns(CLOCK_MONOTONIC);
-
-    pthread_mutex_lock(&p->eff_mu);
-    const int active_exit = atomic_fetch_sub_explicit(&p->eff_active, 1, memory_order_acq_rel);
-    const uint64_t cseq1 = atomic_load_explicit(&p->eff_conc_seq, memory_order_acquire);
-    pthread_cond_signal(&p->eff_cv);
-    pthread_mutex_unlock(&p->eff_mu);
 
     uint64_t compiled_now = 0;
     if (nvn_gpu_ok(r)) {
@@ -365,6 +392,14 @@ static void gpl_warm_compile_pair(struct gpl_warm_state *p, nvn_gpu_shader sh_vs
     } else if (r.code != NVN_GPU_E_STOPPED) {
         atomic_fetch_add_explicit(&p->skip_items, 1, memory_order_relaxed);
     }
+
+    pthread_mutex_lock(&p->eff_mu);
+    --p->eff_active;
+    // 首遇可能在取活后才排队，或编译返回时已经让完路。任一端有排队都只记产量，不算效率。
+    if (compiled_now && !demand_before && !demand_after && w1 > w0 && w1 - w0 >= 200000ull && c1 >= c0)
+        gpl_warm_eff_maybe_throttle(p, epoch, p->eff_conc_seq != cseq0, c1 - c0, w1 - w0);
+    pthread_cond_signal(&p->eff_cv);
+    pthread_mutex_unlock(&p->eff_mu);
 
     if (compiled_now) {
         // 驱动缓存硬预算闸：每 200 次新建子库置检查标志，仅在前台无首遇管线排队时才调
@@ -394,22 +429,6 @@ static void gpl_warm_compile_pair(struct gpl_warm_state *p, nvn_gpu_shader sh_vs
                         pthread_mutex_unlock(&p->eff_mu);
                     }
                 }
-            }
-        }
-        if (w1 > w0 && c1 >= c0) {
-            const uint64_t dw = w1 - w0;
-            const uint64_t dc = c1 - c0;
-            if (dw >= 200000ull) {
-                if (active_enter >= 2 || active_exit >= 2 || cseq1 != cseq0) {
-                    atomic_fetch_add_explicit(&p->eff_conc_wall_ns, dw, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&p->eff_conc_cpu_ns, dc, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&p->eff_conc_samples, 1, memory_order_acq_rel);
-                } else {
-                    atomic_fetch_add_explicit(&p->eff_solo_wall_ns, dw, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&p->eff_solo_cpu_ns, dc, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&p->eff_solo_samples, 1, memory_order_acq_rel);
-                }
-                gpl_warm_eff_maybe_throttle(p);
             }
         }
     }
@@ -516,11 +535,12 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
     const char *stop_reason = atomic_load_explicit(&p->budget_stop, memory_order_acquire) ? "blob_budget"
                               : gpl_warm_stopping(p) ? "stop" : "done";
 
-    const uint64_t conc_c = atomic_load_explicit(&p->eff_conc_cpu_ns, memory_order_relaxed);
-    const uint64_t conc_w = atomic_load_explicit(&p->eff_conc_wall_ns, memory_order_relaxed);
-    const uint64_t solo_c = atomic_load_explicit(&p->eff_solo_cpu_ns, memory_order_relaxed);
-    const uint64_t solo_w = atomic_load_explicit(&p->eff_solo_wall_ns, memory_order_relaxed);
-    const double eff_c = conc_w ? (double)conc_c / (double)conc_w : 0.0;
+    pthread_mutex_lock(&p->eff_mu);
+    const int workers_eff = p->eff_limit;
+    const uint64_t conc_c = p->eff_conc_cpu_ns, conc_w = p->eff_conc_wall_ns;
+    const uint64_t solo_c = p->eff_solo_cpu_ns, solo_w = p->eff_solo_wall_ns;
+    const double eff_c = p->eff_cooling ? p->eff_throttled_conc : (conc_w ? (double)conc_c / (double)conc_w : 0.0);
+    pthread_mutex_unlock(&p->eff_mu);
     const double eff_s = solo_w ? (double)solo_c / (double)solo_w : 0.0;
     const size_t blob_b = atomic_load_explicit(&p->last_blob_bytes, memory_order_relaxed);
     const double bc_ms = (double)atomic_load_explicit(&p->budget_check_ns, memory_order_relaxed) / 1e6;
@@ -542,9 +562,7 @@ static void gpl_warm_log_summary(struct gpl_warm_state *p, const char *skip_over
              atomic_load_explicit(&p->skip_dedup, memory_order_relaxed) +
                  atomic_load_explicit(&p->skip_items, memory_order_relaxed),
              atomic_load_explicit(&p->padded_pairs, memory_order_relaxed),
-             wall_ms, p->cap_w,
-             atomic_load_explicit(&p->eff_limit, memory_order_relaxed),
-             eff_c, eff_s,
+             wall_ms, p->cap_w, workers_eff, eff_c, eff_s,
              (double)blob_b / (1024.0 * 1024.0),
              bc_ms,
              (double)rss_d_kb / 1024.0,
@@ -731,7 +749,7 @@ static struct gpl_warm_state *gpl_warm_alloc(int (*stopping)(void *), void *user
     if (want_w < 1) want_w = 1;
     if (want_w > p->cap_w) want_w = p->cap_w;
     p->workers_max = want_w;
-    atomic_store_explicit(&p->eff_limit, 1, memory_order_relaxed); // 前 4 次校准 solo 基线后再放开到 workers_max
+    p->eff_limit = 1; // 前 4 次校准 solo 基线后再放开到 workers_max
 
     const int budget_kb = nvn_plat_flag("nvk_gpl_warm_blob_budget_kb", 0);
     p->blob_budget_bytes = budget_kb > 0 ? ((size_t)budget_kb * 1024u) : ((NVK_DRIVER_CACHE_MAX * 3u) / 4u);
@@ -804,14 +822,14 @@ int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
     if (root && root[0] && have_pc && have_cache) {
         lp_warm_marker(p->mark_dir, p->mark, root, "libpack-gpl-warm", "nvk-gpl-warm-v1", &p->before, &p->pc);
         if (p->mark_dir[0] && lp_warm_mark_hit(p->mark_dir, p->mark, &p->before)) {
-            atomic_store_explicit(&p->eff_limit, 0, memory_order_relaxed);
+            p->eff_limit = 0;
             gpl_warm_log_summary(p, "marker");
             goto abort_clean;
         }
     }
     // 兜底：measure=0 仅填 loaded_bytes（不调 vkGetPipelineCacheData）；起局已载入缓存超 75% 预算即直接跳过
     if (have_cache && p->before.loaded_bytes > p->blob_budget_bytes) {
-        atomic_store_explicit(&p->eff_limit, 0, memory_order_relaxed);
+        p->eff_limit = 0;
         gpl_warm_log_summary(p, "budget_prev");
         goto abort_clean;
     }
@@ -836,7 +854,7 @@ int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
 
     // 清单按开局快照冻结。没有程序和 TSV 对时，连等待封口的线程也不需要。
     if (!have_programs && !p->tsv_count) {
-        atomic_store_explicit(&p->eff_limit, 0, memory_order_relaxed);
+        p->eff_limit = 0;
         gpl_warm_log_summary(p, "no_pairs");
         goto abort_clean;
     }
