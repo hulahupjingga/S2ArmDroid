@@ -35,6 +35,16 @@ if [ "${1:-}" = --prepare-sources ]; then
         python3 /src/runtime/rewriter/prepare_deps.py /src/build/rewriter-deps
     '
 fi
+if [ "${1:-}" = --bootstrap ]; then
+    # Canonical full build, including Android native libraries and Gradle wrapper.
+    # The engine template calls this before selecting its release/debug task.
+    exec docker run "${args[@]}" "$image" -c '
+        set -euo pipefail
+        mkdir -p "$HOME" "$GRADLE_USER_HOME" "$ANDROID_USER_HOME"
+        bash cs/build.sh
+        bash openssl/build.sh
+    '
+fi
 if [ "${1:-}" = --direct-identity ]; then   # 只出 build/android-direct/identity.json（安卓出包器用）
     # shellcheck disable=SC2016
     exec docker run "${args[@]}" "$image" -c 'mkdir -p "$HOME" && exec bash cs/build.sh --direct-identity'
