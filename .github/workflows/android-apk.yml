@@ -56,7 +56,7 @@ jobs:
             --env GRADLE_USER_HOME=/cache/gradle \
             --env ANDROID_USER_HOME=/cache/android-user \
             --env S2A_ANDROID_BUILD_TOOLS=36.0.0 \
-            --env S2ARM_ANDROID_CS_SERVICES=0 \
+            --env S2ARM_ANDROID_CS_SERVICES=static \
             --env S2ARM_ANDROID_VK_ENGINE=1 \
             --env S2ARM_ANDROID_VK_BACKEND=nvk \
             --env GRADLE_TASK="$GRADLE_TASK" \
@@ -76,7 +76,7 @@ jobs:
               fi
               bash cs/build.sh
               bash openssl/build.sh
-              gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK"
+              gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK" -Ps2arm.nativeMode=game
               python3 verify-apk.py "$APK"
               "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "$APK"
             '
