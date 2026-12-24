@@ -132,15 +132,12 @@ def main():
     p.add_argument('--out', required=True)
     p.add_argument('--variant', choices=('release', 'debug'), default='release', help='Android build variant (default: release)')
     g = p.add_mutually_exclusive_group()
-    g.add_argument('--payload-dir', help='build_payload.sh 的输出目录（payload-stamp + manifest.json）；对外发的 APK 必给')
-    g.add_argument('--without-payload', action='store_true', help='内部一次性测试包：不带手机出包环境（这样的 APK 不得对外发）')
+    g.add_argument('--payload-dir', help='兼容旧构建：把 payload-stamp + manifest.json 放进 APK；新版本不需要')
+    g.add_argument('--without-payload', action='store_true', help='不把环境包戳记写进 APK；更新时复用本机 pack-env')
     a = p.parse_args()
-    if not a.payload_dir and not a.without_payload:
-        print('【红】没给 --payload-dir：对外发的 APK 必须带手机出包环境（先跑 android/builder/build_payload.sh）；'
-              '内部一次性测试包才显式给 --without-payload', file=sys.stderr)
+    if a.without_payload and a.payload_dir:
+        print('【红】--payload-dir 与 --without-payload 不能同时使用', file=sys.stderr)
         return 2
-    if a.without_payload:
-        print('【黄】--without-payload：这个 APK 不带手机出包环境，只能内部测试用，不得对外发', file=sys.stderr)
     try:
         doc = build(a.out, a.payload_dir, a.variant)
     except subprocess.CalledProcessError as error:
