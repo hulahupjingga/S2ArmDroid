@@ -154,7 +154,7 @@ jobs:
           cp "build/android-engine-$BUILD_TYPE/identity.json" dist/identity.json
           # Delta is optional manual material; the APK never downloads it.
           python3 android/tools/make_payload_delta.py \
-            --base "$(git rev-parse HEAD^)" --head "$GITHUB_SHA" \
+            --base "d72494c282d8a0e67e990067388787c155110584" --head "$GITHUB_SHA" \
             --payload build/android-builder/payload.pkg --out dist/payload-delta
           sha256sum dist/S2Arm-"$BUILD_TYPE"-universal.apk dist/identity.json | tee dist/SHA256SUMS.txt
 
