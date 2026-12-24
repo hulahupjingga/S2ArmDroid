@@ -250,13 +250,25 @@ public final class PackService extends Service {
         } catch (IOException invalid) {
             return false;
         }
+        File[] fonts = payload.fonts().listFiles((dir, name) -> name.endsWith(".bfttf"));
+        File prepare = payload.prepare();
+        File engine = new File(payload.s2a(), "Binaries/Android/engine");
         return payload.python().isFile()
             && new File(payload.rootfs(), "usr/bin/bash").isFile()
             && new File(payload.tool(), "tools/fd_exec.py").isFile()
             && new File(payload.tool(), "tools/two_piece.py").isFile()
             && new File(payload.s2a(), "pack/oneclick/oneclick.sh").isFile()
-            && payload.fonts().isDirectory()
-            && new File(payload.s2a(), "Binaries/Android/engine/identity.json").isFile();
+            && fonts != null && fonts.length > 0
+            && new File(payload.tool(), "nx_unpack/nx_unpack").isFile()
+            && new File(payload.toolBin(), "zstd").isFile()
+            && new File(payload.toolBin(), "xxd").isFile()
+            && new File(payload.toolBin(), "xz").isFile()
+            && new File(prepare, "rewriter/s2a-rewrite").isFile()
+            && new File(prepare, "dsh_vklib/dsh_vklib").isFile()
+            && new File(prepare, "dsh_vklib/libdsx.so").isFile()
+            && new File(prepare, "host/s2arm-host").isFile()
+            && new File(engine, "identity.json").isFile()
+            && new File(engine, "engine.json").isFile();
     }
 
     /** 执行内核的环境（环境包解开之后才齐）。 */
