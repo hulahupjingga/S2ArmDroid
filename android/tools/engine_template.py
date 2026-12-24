@@ -89,15 +89,10 @@ def build(out, payload_dir=None, variant='release'):
                 shutil.copyfile(supplied_payload / name, payload_root / name)
         backend = pkg.build_backend(env)
         builder = src / ('android/docker/build.sh' if backend == 'docker' else 'android/host/build.sh')
-        # Explicitly prepare dependencies in the same cache/backend that will
-        # compile the APK. Docker owns /cache, so preparing codec archives on
-        # the host would populate a different cache and the offline build would
-        # fail to find them. The Docker command also creates the rewriter tree
-        # under this exported /src mount; the host backend prepares both locally.
+        # Explicitly prepare pinned source archives. Codec caches belong to
+        # the selected backend; the rewriter dependency archives are copied
+        # into the payload builder's guest-tool staging directory separately.
         if backend == 'docker':
-            # Pass an explicit cache volume to the Docker backend. The host
-            # helper's default volume name differs from the release workflow's
-            # shared build volume; keep this aligned with env S2ARM_ANDROID_CACHE.
             subprocess.run(['bash', str(builder), '--prepare-sources'], env=env, check=True)
         else:
             subprocess.run(['bash', str(src / 'android/codecs/build.sh'), '--prepare-sources'],
