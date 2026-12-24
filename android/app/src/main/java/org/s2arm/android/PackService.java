@@ -241,7 +241,7 @@ public final class PackService extends Service {
     private static boolean environmentReady(PackPayload payload, File apk) {
         try {
             envOf(payload, apk); // validates the guest linker and execve shim
-        } catch (OnDevicePack.Failure invalid) {
+        } catch (IOException invalid) {
             return false;
         }
         return payload.python().isFile()
