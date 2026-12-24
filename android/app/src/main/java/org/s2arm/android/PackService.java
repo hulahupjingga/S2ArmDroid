@@ -186,6 +186,12 @@ public final class PackService extends Service {
 
     private File[] run(File files, File media, OnDevicePack.Listener listener) throws IOException, InterruptedException {
         PackPayload payload = new PackPayload(new File(files, "pack-env"));
+        File apk = new File(getApplicationInfo().sourceDir);
+        ActivityManager.MemoryInfo mem = new ActivityManager.MemoryInfo();
+        getSystemService(ActivityManager.class).getMemoryInfo(mem);
+        Map<String, String> guest = payload.guestVariables(
+            Math.round(mem.totalMem / (double) (1L << 30)), mem.availMem >> 20,
+            Runtime.getRuntime().availableProcessors());
         // Reuse an existing, usable app-private environment regardless of the
         // APK's payload stamp. The stamp is only needed to provision a missing
         // or incomplete environment; an ordinary app update must not rebuild it.
