@@ -22,6 +22,18 @@ args=(--rm --user "$(id -u):$(id -g)"
     --env "S2ARM_ANDROID_VK_ENGINE=${S2ARM_ANDROID_VK_ENGINE:-1}"
     --env "S2ARM_ANDROID_VK_BACKEND=${S2ARM_ANDROID_VK_BACKEND:-nvk}"
     --workdir /src/android --entrypoint bash)
+if [ "${1:-}" = --prepare-sources ]; then
+    # Keep explicitly prepared codec archives and Capstone/LZ4 dependencies in
+    # the same persistent /cache volume used by subsequent Docker builds.
+    # Normal build invocations remain offline and never fetch sources.
+    # shellcheck disable=SC2016
+    exec docker run "${args[@]}" "$image" -c '
+        set -euo pipefail
+        mkdir -p "$HOME" "$GRADLE_USER_HOME" "$ANDROID_USER_HOME"
+        bash codecs/build.sh --prepare-sources
+        python3 /src/runtime/rewriter/prepare_deps.py /src/build/rewriter-deps
+    '
+fi
 if [ "${1:-}" = --direct-identity ]; then   # 只出 build/android-direct/identity.json（安卓出包器用）
     # shellcheck disable=SC2016
     exec docker run "${args[@]}" "$image" -c 'mkdir -p "$HOME" && exec bash cs/build.sh --direct-identity'
