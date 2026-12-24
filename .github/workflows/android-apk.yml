@@ -128,7 +128,7 @@ jobs:
           esac
           python3 android/tools/engine_template.py \
             --out "build/android-engine-$BUILD_TYPE" \
-            --without-payload \
+            --payload-dir build/android-builder \
             --variant "$BUILD_TYPE"
 
           APK="build/android-engine-$BUILD_TYPE/universal-unsigned.apk"
