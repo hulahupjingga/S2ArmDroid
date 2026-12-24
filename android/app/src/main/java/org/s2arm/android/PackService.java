@@ -220,7 +220,7 @@ public final class PackService extends Service {
             payload.rebuild(pkg[0], stamp, OnDevicePack.payloadBytes(manifest), OnDevicePack.payloadSha(manifest),
                 (program, args, out) -> {
                     OnDevicePack.Run run = guest(payload, envOf(payload, apk), guest, program, args,
-                        t -> { out.append(t).append('\\n'); listener.line(t); });
+                        t -> { out.append(t).append('\n'); listener.line(t); });
                     return run.code;
                 },
                 percent -> listener.step(OnDevicePack.Step.PREPARE, percent));
