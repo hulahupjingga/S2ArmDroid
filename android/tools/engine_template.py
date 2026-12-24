@@ -87,18 +87,22 @@ def build(out, payload_dir=None, variant='release'):
             payload_root.mkdir(parents=True, exist_ok=True)
             for name in ('payload-stamp', 'manifest.json'):
                 shutil.copyfile(supplied_payload / name, payload_root / name)
-        # Prepare pinned native source dependencies in the exported tree. The
-        # official backend builder performs the C# probe and OpenSSL build, but
-        # codec archives and the game-mode rewriter's Capstone/LZ4 sources are
-        # explicit preparation steps and are not part of git archive.
-        subprocess.run(['bash', str(src / 'android/codecs/build.sh'), '--prepare-sources'],
-                       cwd=str(src / 'android'), env=env, check=True)
-        rewriter_deps = src / 'build' / 'rewriter-deps'
-        subprocess.run([sys.executable, str(src / 'runtime/rewriter/prepare_deps.py'),
-                        str(rewriter_deps)], env=env, check=True)
-        env['S2A_REWRITER_DEPS'] = str(rewriter_deps)
         backend = pkg.build_backend(env)
         builder = src / ('android/docker/build.sh' if backend == 'docker' else 'android/host/build.sh')
+        # Explicitly prepare dependencies in the same cache/backend that will
+        # compile the APK. Docker owns /cache, so preparing codec archives on
+        # the host would populate a different cache and the offline build would
+        # fail to find them. The Docker command also creates the rewriter tree
+        # under this exported /src mount; the host backend prepares both locally.
+        if backend == 'docker':
+            subprocess.run(['bash', str(builder), '--prepare-sources'], env=env, check=True)
+        else:
+            subprocess.run(['bash', str(src / 'android/codecs/build.sh'), '--prepare-sources'],
+                           cwd=str(src / 'android'), env=env, check=True)
+            rewriter_deps = src / 'build' / 'rewriter-deps'
+            subprocess.run([sys.executable, str(src / 'runtime/rewriter/prepare_deps.py'),
+                            str(rewriter_deps)], env=env, check=True)
+            env['S2A_REWRITER_DEPS'] = str(rewriter_deps)
         subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
         subprocess.run(['bash', str(builder)], env=env, check=True)
         start_ns = time.time_ns()
