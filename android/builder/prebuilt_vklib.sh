@@ -42,9 +42,10 @@ SYSROOT=${S2A_DSX_SYSROOT:-${S2A_BUILDER_CACHE:-${HOME}/.s2arm/android/builder-c
 CLANG=${S2A_DSX_CLANG:-/opt/homebrew/opt/llvm/bin}           # full LLVM (Apple clang has no linux target)
 OUT=${S2A_PREBUILT_VKLIB_OUT:-/tmp/s2a-vklib-prebuilt}
 # Homebrew 新版 llvm 不再带 ld.lld（lld 单独成包：brew install lld）；-fuse-ld=lld 先找 clang 同目录再找 PATH
-LLD_DIR=${S2A_LLD_DIR:-$([[ -x $CLANG/ld.lld ]] && echo "$CLANG" || echo /opt/homebrew/opt/lld/bin)}
-[[ -x $LLD_DIR/ld.lld ]] || { echo "找不到 ld.lld（brew install lld，或设 S2A_LLD_DIR）" >&2; exit 1; }
-export PATH="$LLD_DIR:$PATH"
+LLD_DIR=${S2A_LLD_DIR:-$([[ -x $CLANG/ld.lld ]] && echo "$CLANG" || dirname "$(command -v ld.lld 2>/dev/null || echo /nonexistent)")}
+[[ -x $CLANG/clang && -x $CLANG/llvm-strip && -x $CLANG/llvm-readelf && -x $CLANG/llvm-nm && -x $LLD_DIR/ld.lld ]] \
+    || { echo "需要完整 LLVM 工具集（clang/llvm-strip/llvm-readelf/llvm-nm）及 ld.lld；可设 S2A_DSX_CLANG / S2A_LLD_DIR" >&2; exit 1; }
+export PATH="$LLD_DIR:$CLANG:$PATH"
 
 # ---- source snapshot -----------------------------------------------------------------------
 if [[ ! -d $SRC/.git ]] || [[ $(git -C "$SRC" rev-parse HEAD 2>/dev/null) != "$REF" ]]; then
@@ -59,7 +60,7 @@ SRC=$(cd "$SRC" && pwd -P)
 OUT=$(mkdir -p "$OUT" && cd "$OUT" && pwd -P)
 STAGE=$OUT/dsh_vklib
 
-DOTNET=$(bash "$SRC/android/cs/build.sh" --print-dotnet | tail -1)
+DOTNET=${S2A_DOTNET:-$(bash "$SRC/android/cs/build.sh" --print-dotnet | tail -1)}
 [[ -x $DOTNET ]] || { echo "no dotnet from android/cs/build.sh --print-dotnet" >&2; exit 1; }
 DN_ENV=(DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1)
 echo ">> dotnet: $DOTNET / ref: $REF"
