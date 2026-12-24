@@ -53,6 +53,7 @@ jobs:
           export S2A_DSX_SYSROOT="$S2A_BUILDER_CACHE/arm64-sysroot"
           export S2A_DSX_CLANG=/usr/bin
           export S2A_LLD_DIR=/usr/bin
+          export S2A_LLD_DIR=/usr/bin
           export S2A_REWRITER_DEPS="$RUNNER_TEMP/s2arm-rewriter-deps"
           export S2ARM_ANDROID_IMAGE=s2arm-android-build:1
           export S2ARM_ANDROID_CACHE=s2arm-android-build-cache
@@ -87,8 +88,9 @@ jobs:
           # Prebuild guest binaries against the pinned Debian 13 sysroot. Avoid
           # Ubuntu's bare aarch64-linux-gnu-gcc: it has no libc startup objects.
           python3 runtime/rewriter/prepare_deps.py "$S2A_REWRITER_DEPS"
-          export S2A_REWRITE_CC=/usr/bin/clang
-          # build_payload_bin uses the clang branch when S2A_DSX_CLANG is set.
+          # The pinned sysroot is the complete Debian 13 guest link environment.
+          # Select its clang/LLD pair explicitly; do not use the bare Ubuntu
+          # aarch64 cross-GCC that caused Scrt1.o/crti.o link failures.
           bash android/builder/build_payload_bin.sh
           bash android/builder/prebuilt_vklib.sh
           bash android/builder/prebuilt_host.sh
