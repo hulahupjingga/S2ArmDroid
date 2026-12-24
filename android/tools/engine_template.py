@@ -13,10 +13,8 @@ Gradle 正式构建用的是构建机本地钥，这里按条目重写一遍 ZIP
   universal-unsigned.apk  通用 App（未签名），发版签成 S2Arm-android.apk
   identity.json           App 里直连编译器的构建身份（同一次构建的 --direct-identity）；随启动器发（<引擎>/Binaries/Android/engine/），
                           出包时直连描述符绑它（pack/targets/android/package.py）
---payload-dir：手机出包环境包的戳记与清单（payload-stamp、manifest.json）打进 APK 的 assets/payload/（app/build.gradle 的
-  -Ps2arm.payloadDir，App 解包前按它核环境包）。必给：对外发的 APK 不带它，玩家点「在手机上出包」只会失败，所以缺了判红、不出 APK。
-  只有内部一次性测试包（不对外发）显式给 --without-payload 才不带，构建时打黄提醒。环境包里的 identity.json 要与本 APK
-  同一份直连身份：先出身份（android/host/build.sh --direct-identity），再出环境包，最后带 --payload-dir 构建本 APK。
+--payload-dir：用于首次安装时引导完整基础环境；payload-stamp 与 manifest.json 打进 APK。已有可用 pack-env 时，
+  App 不比较戳记、不下载、不重建。每次构建仍生成 payload.pkg 供 delta 生成器提取当前文件；普通更新附件不上传整个 pkg。
 """
 import argparse
 import json
