@@ -163,12 +163,16 @@ fi
 python3 "$SRC/runtime/rewriter/prepare_deps.py" "$work/rewrite-deps" > /dev/null
 CC_BIN=${S2A_REWRITE_CC:-$(command -v aarch64-linux-gnu-gcc || true)}
 TC=$work/cross.cmake
-if [[ -n ${CC_BIN:-} ]]; then
-    echo "   交叉编译器：${CC_BIN}（gcc 口径，CI/ubuntu 交叉包）"
+# A bare Ubuntu cross-GCC package lacks its matching arm64 libc startup
+# objects (Scrt1.o/crti.o). Use it only with an explicit complete sysroot.
+if [[ -n ${CC_BIN:-} && -n ${S2A_REWRITE_SYSROOT:-} ]]; then
+    echo "   交叉编译器：${CC_BIN} + sysroot ${S2A_REWRITE_SYSROOT}"
     cat > "$TC" <<EOF
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 set(CMAKE_C_COMPILER $CC_BIN)
+set(CMAKE_SYSROOT $S2A_REWRITE_SYSROOT)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "--sysroot=$S2A_REWRITE_SYSROOT")
 EOF
 elif [[ -x ${S2A_DSX_CLANG:-/opt/homebrew/opt/llvm/bin}/clang ]]; then
     # macOS 本机口径：brew llvm clang + arm64 sysroot（Debian 13 glibc）（Debian 13 glibc/gcc-14），与
@@ -196,7 +200,7 @@ EOF
     [[ -x $LLD_DIR/ld.lld ]] || { echo "找不到 ld.lld（brew install lld，或设 S2A_LLD_DIR）" >&2; exit 1; }
     export PATH="$LLD_DIR:$CLANGBIN:$PATH"
 else
-    echo "找不到交叉编译器：装 gcc-aarch64-linux-gnu（CI），或 brew install llvm + arm64 sysroot（Debian 13 glibc）（S2A_REWRITE_CC 可显式指定）" >&2
+    echo "找不到交叉编译器：装 brew llvm + arm64 sysroot（或设 S2A_REWRITE_CC 与 S2A_REWRITE_SYSROOT）（Debian 13 glibc）（S2A_REWRITE_CC 可显式指定）" >&2
     exit 1
 fi
 cmake -S "$SRC/runtime/rewriter" -B "$work/rewrite-build" \
