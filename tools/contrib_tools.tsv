@@ -4,6 +4,7 @@
 钩子 services/gate.sh	.NET 10 SDK
 单测 csproj_closure_test	.NET 10 SDK
 单测 multirange_test	.NET 10 SDK
+单测 ns2_bare_parity_test	.NET 10 SDK
 单测 services_lifecycle_test	.NET 10 SDK
 单测 libhac_horizon_dispose_test	.NET 10 SDK
 单测 macrogen_synthetic_test	.NET 10 SDK

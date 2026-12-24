@@ -660,7 +660,7 @@ public sealed partial class ShaderSplit
             foreach (long m in d.FindAll("NDSR"u8.ToArray())) o.AddRange(NdsrShaders(d, $"{label}@{Py.Hx(m)}", m));
             var claimed = new HashSet<string>();
             for (int i = n0; i < o.Count; i++) if (Ns2.IsNvn2(o[i].Ctl)) claimed.Add(Convert.ToHexString(Ns2.KeyCtlBytes(o[i].Ctl)));
-            o.AddRange(Ns2.BarePrograms(d, label, claimed));
+            o.AddRange(Ns2.BarePrograms(d, label, claimed, Log));
         }
     }
 

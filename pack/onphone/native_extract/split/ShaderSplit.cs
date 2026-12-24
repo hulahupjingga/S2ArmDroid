@@ -511,8 +511,12 @@ public sealed partial class ShaderSplit
             return Empty(rel);
         else
         {
-            ScanBlob(d, "/" + rel, found);
-            if (found.Count == 0 && !d.StartsWith("MSHD"u8) && d.Contains(GLSLC_MAGIC)) found.AddRange(GlslcShaders(d, "/" + rel, need: false));
+            string label = "/" + rel;
+            ScanBlob(d, label, found);
+            // 裸命中不能排除同文件的 GLSLC 输出。同键优先取有明确段表的那一支，MSHD 已自行读取。
+            if ((found.Count == 0 || found.Exists(sh => sh.Where.Contains("#NVN2@", StringComparison.Ordinal)))
+                && !d.StartsWith("MSHD"u8) && d.Contains(GLSLC_MAGIC))
+                found.InsertRange(0, GlslcShaders(d, label, need: false));
         }
         return Done(rel, found, trees);
     }

@@ -70,19 +70,104 @@ public static class Ns2
         return o;
     }
 
-    public static List<Sh> BarePrograms(Mem d, string label, HashSet<string> claimed)
+    // 仅裸程序没有容器给的代码指针。图形 SPH v4 的版本 / 阶段位见 ShaderHeader.cs，任务与网格见 MeshStage.cs。
+    static bool BareCode(string st, Mem ctl, Mem code)
     {
-        var o = new List<Sh>();
+        if (st == null || Check(st, ctl, code) != null) return false;
+        long start = st == "cs" ? 0 : 0x80, end = ctl.U32(0x38);   // 含 SPH，不含对齐填充与 c1
+        long c1 = ctl.U32(0x40);
+        if (!(start < end && end <= code.N) || end % 16 != 0) return false;
+        if (c1 != 0 && !(end <= c1 && c1 <= code.N)) return false;
+        if (start != 0)
+        {
+            uint w = code.U32(0), sph = (w >> 10) & 15;
+            if (sph == 0 && (w & 31) == 1) sph = 1;   // VTG 顶点，同 SphStage
+            if (((w >> 5) & 31) != 4) return false;
+            bool matches = st switch
+            {
+                "vs" => sph == 1, "hs" => sph == 2, "ds" => sph == 3, "gs" => sph == 4, "ps" => sph == 5,
+                "ts" or "ms" => sph is 1 or 3, _ => false
+            };
+            if (!matches) return false;
+        }
+        // DecoderAmpere.AmpereInstSize = 16，AmpereOp.Opcode = Lo & 0xfff，位 12 起是谓词。
+        while (end > start)
+        {
+            end -= 16;
+            int op = code.U16(end) & 0xfff;
+            if (op != 0x918) return op is 0x94d or 0x947;   // 去掉 NOP 后须为 EXIT / BRA
+        }
+        return false;
+    }
+
+    // 与 translator/ns2_shaders.py bare_programs 同步。短控制段（也见于 BNSH）两侧都判方向，只允许按前置代码输出。
+    public static List<Sh> BarePrograms(Mem d, string label, HashSet<string> claimed, Action<string> log = null)
+    {
+        var blocks = new List<(long c, long end, long n)>();
         foreach (long c in d.FindAll(CtlMagicVer))
         {
-            if (c + 0xe0 > d.N) continue;
+            if (c + 0xd8 > d.N) continue;
             long blk = d.U32(c + 0x30), n = d.U32(c + 0x44);
-            if (!(0xe0 < blk && blk < 1 << 20) || !(0 < n && n < 1 << 24) || c + blk + n > d.N) continue;
-            Mem ctl = d.Sl(c, c + 0xe0), code = d.Sl(c + blk, c + blk + n);
-            string st = Stage(ctl);
-            if (claimed.Contains(Convert.ToHexString(KeyCtlBytes(ctl))) || st == null || Check(st, ctl, code) != null) continue;
-            o.Add(new Sh($"{label}#NVN2@{Py.Hx(c)}", st, ctl, code));
+            if (!(0xd8 <= blk && blk < 1 << 20) || !(0 < n && n < 1 << 24) || c + blk > d.N) continue;
+            blocks.Add((c, c + blk, n));
         }
+
+        var o = new List<Sh>();
+        var run = new List<(long c, long end, long n, string st, Mem ctl)>();
+        int skipped = 0, runs = 0;
+        bool before = true, after = true, prevRight = false;
+        void Emit()
+        {
+            if (before == after)
+            {
+                if (before || run.Count > 1) { runs++; skipped += run.Count; }
+            }
+            else
+            {
+                foreach (var (c, end, n, st, ctl) in run)
+                {
+                    if (after && end - c <= 0xe0) continue;
+                    long k = before ? c - n : end;
+                    o.Add(new Sh($"{label}#NVN2@{Py.Hx(c)}", st, ctl, d.Sl(k, k + n)));
+                }
+            }
+            run.Clear();
+            before = after = true;
+        }
+
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            var (c, end, n) = blocks[i];
+            Mem ctl = d.Sl(c, Math.Min(end, c + 0xe0));
+            if (claimed.Contains(Convert.ToHexString(KeyCtlBytes(ctl))))
+            {
+                if (run.Count > 0) Emit();
+                continue;
+            }
+            // 切片不能跨过相邻控制段，尤其计算阶段只看指令尾可能误收。
+            string st = Stage(ctl);
+            long lo = i > 0 ? blocks[i - 1].end : 0, hi = i + 1 < blocks.Count ? blocks[i + 1].c : d.N;
+            bool left = c - n >= lo && BareCode(st, ctl, d.Sl(c - n, c));
+            // 短控制段右侧的代码也能排除误落在前一支程序里的左侧候选。
+            bool right = end + n <= hi && BareCode(st, ctl, d.Sl(end, end + n));
+            if (run.Count > 0)
+            {
+                // 控制块间距须等于前一支（代码后置）或本支（前置）的代码长。相接 / 争用同一片代码的混排整段跳过。
+                long gap = c - lo, prev = run[^1].n;
+                if (gap == 0 || gap == prev || gap == n || (prevRight && left && gap <= prev + n))
+                {
+                    before &= gap == n;
+                    after &= gap == prev;
+                }
+                else Emit();
+            }
+            before &= left;
+            after &= right;
+            prevRight = right;
+            run.Add((c, end, n, st, ctl));
+        }
+        if (run.Count > 0) Emit();
+        if (runs > 0) log?.Invoke($"[WARN] {label}: skipped {skipped} bare NVN2 programs in {runs} ambiguous or inconsistent runs");
         return o;
     }
 }

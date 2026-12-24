@@ -83,21 +83,94 @@ def glslc_shaders(d, label, at=None):
     return out
 
 
+# ShaderHeader.cs word 0: version [5:10], stage [10:14]. MeshStage.cs: task / mesh use vertex or domain.
+_SPH_STAGES = {'vs': (1,), 'hs': (2,), 'ds': (3,), 'gs': (4,), 'ps': (5,), 'ts': (1, 3), 'ms': (1, 3)}
+
+
+def _bare_code(st, ctl, code):
+    """Only bare programs need this evidence: container readers have explicit code pointers."""
+    if not st or check(st, ctl, code): return False
+    start = 0 if st == 'cs' else 0x80
+    end = struct.unpack_from('<I', ctl, 0x38)[0]   # includes the SPH, excludes padding and c1
+    c1 = struct.unpack_from('<I', ctl, 0x40)[0]
+    if not start < end <= len(code) or end % 16: return False
+    if c1 and not end <= c1 <= len(code): return False
+    if start:
+        w = struct.unpack_from('<I', code)[0]
+        sph = (w >> 10) & 15
+        if sph == 0 and (w & 31) == 1: sph = 1   # VTG vertex, as in shader_split.sph_stage
+        if ((w >> 5) & 31) != 4 or sph not in _SPH_STAGES[st]: return False
+    # DecoderAmpere.AmpereInstSize = 16, AmpereOp.Opcode = Lo & 0xfff (the predicate starts at bit 12).
+    while end > start:
+        end -= 16
+        op = struct.unpack_from('<H', code, end)[0] & 0xfff
+        if op != 0x918: return op in (0x94d, 0x947)   # skip NOPs, require EXIT or BRA
+    return False
+
+
 def bare_programs(d, label, claimed=(), at=None):
-    """NVN2 programs stored bare, outside any container the other readers know: a control block (the control section, then its reflection data) whose +0x30 holds the block's
-    length, and the code area right after it (11-06 Ocarina of Time's Movie/Ndve/*.dat: its video decoder's 19 compute shaders sit so in the file's second section, in blocks
-    of their own tables; the game submits them as they are, so the library never had them and the device translated them on first use, a 30-second stall on the opening).
-    Only blocks longer than a bare control section (+0x30 > 0xe0) count: BNSH files hold 0xd8 / 0xe0 there with the code somewhere else, agl's BAHS / NDSR packs and memory 0.
-    claimed = key_ctl of the control sections another reader already took in this blob (their code is where that reader says).
-    at = the offsets of CTL_MAGIC + CTL_VERSION in d when the caller already has them (shader_split.at: a big mapped file's are noted in its one pass, so this does not scan the whole mapping again).
-    → [(where, stage, control section, code area)]"""
-    out = []
-    for c in (at if at is not None else [m.start() for m in re.finditer(re.escape(CTL_MAGIC + CTL_VERSION), d)]):
-        if c + 0xe0 > len(d): continue
+    """Bare NVN2: [control block][code] (e.g. NDVE) or [code][control block]. +0x30 includes reflection,
+    +0x44 the whole code area. Short controls (0xd8 / 0xe0, also found in BNSH) give evidence in both directions
+    but only qualify for emission with code before.
+    claimed = key_ctl of controls already read by a container. at = sorted magic offsets from the one-pass scan.
+    Keep in sync with pack/onphone/native_extract/split/Keys.cs."""
+    blocks = []
+    for c in (at if at is not None else (m.start() for m in re.finditer(re.escape(CTL_MAGIC + CTL_VERSION), d))):
+        if c + 0xd8 > len(d): continue
         blk, n = struct.unpack_from('<I', d, c + 0x30)[0], struct.unpack_from('<I', d, c + 0x44)[0]
-        if not 0xe0 < blk < 1 << 20 or not 0 < n < 1 << 24 or c + blk + n > len(d): continue
-        ctl, code = d[c:c + 0xe0], d[c + blk:c + blk + n]
-        st = stage(ctl)
-        if key_ctl(ctl) in claimed or not st or check(st, ctl, code): continue
-        out.append((f'{label}#NVN2@{c:#x}', st, ctl, code))
+        if not 0xd8 <= blk < 1 << 20 or not 0 < n < 1 << 24 or c + blk > len(d): continue
+        blocks.append((c, c + blk, n))
+
+    out, run = [], []
+    skipped = runs = 0
+    before = after = True
+    prev_right = False
+
+    def emit():
+        nonlocal skipped, runs, before, after
+        if before == after:
+            if before or len(run) > 1:
+                runs += 1; skipped += len(run)
+        else:
+            for c, end, n, st, ctl in run:
+                if after and end - c <= 0xe0: continue
+                k = c - n if before else end
+                out.append((f'{label}#NVN2@{c:#x}', st, ctl, d[k:k + n]))
+        run.clear()
+        before = after = True
+
+    # A slice spanning another control can have a plausible tail, especially for compute. Bound both sides first.
+    # Compare the candidates without copying both code areas. Only emit() takes a copy for the selected direction.
+    with memoryview(d) as data:
+        def candidate(st, ctl, k, n):
+            # A traceback can keep the slice alive past mmap.close() even after the parent view is released.
+            with data[k:k + n] as code:
+                return _bare_code(st, ctl, code)
+
+        for i, (c, end, n) in enumerate(blocks):
+            ctl = d[c:min(end, c + 0xe0)]
+            if key_ctl(ctl) in claimed:
+                if run: emit()
+                continue
+            st = stage(ctl)
+            lo = blocks[i - 1][1] if i else 0
+            hi = blocks[i + 1][0] if i + 1 < len(blocks) else len(d)
+            left = c - n >= lo and candidate(st, ctl, c - n, n)
+            # Even a short control's right candidate can rule out a false left match in the previous program.
+            right = end + n <= hi and candidate(st, ctl, end, n)
+            if run:
+                # The gap is the previous length for [ctl][code], the current one for [code][ctl].
+                # Touching controls or competing slices meeting/overlapping in the gap cannot form a uniform run.
+                gap, prev = c - lo, run[-1][2]
+                if gap in (0, prev, n) or (prev_right and left and gap <= prev + n):
+                    before &= gap == n
+                    after &= gap == prev
+                else: emit()
+            before &= left
+            after &= right
+            prev_right = right
+            run.append((c, end, n, st, ctl))
+    if run: emit()
+    if runs:
+        print(f'[WARN] {label}: skipped {skipped} bare NVN2 programs in {runs} ambiguous or inconsistent runs', flush=True)
     return out

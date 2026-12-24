@@ -1672,10 +1672,12 @@ def scan_plain(path, rel, d, found, trees):
             return rel, {}, set(), 'defer'
     elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and ns2.CTL_MAGIC + ns2.CTL_VERSION not in d and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 members
     else:
-        scan_blob(d, '/' + rel, found)
-        # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
-        # main's 49). Metroid Dread's MSHD files hold GLSLC outputs too, which mshd_shaders already reads; no other profile's loose files hold any
-        if not found and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: found += glslc_shaders(d, '/' + rel, need=False)
+        label = '/' + rel
+        scan_blob(d, label, found)
+        # Bare hits do not account for a file's GLSLC outputs. Prefer explicit section pointers on a key tie.
+        # MSHD already reads its own embedded outputs.
+        if (not found or any('#NVN2@' in row[0] for row in found)) and d[:4] != b'MSHD' and ns2.GLSLC_MAGIC in d:
+            found[:0] = glslc_shaders(d, label, need=False)
     return rel, uniq_keys(found), var_pairs(found), trees
 
 def uniq_keys(found):
