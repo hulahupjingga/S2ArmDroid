@@ -53,7 +53,6 @@ jobs:
           export S2A_DSX_SYSROOT="$S2A_BUILDER_CACHE/arm64-sysroot"
           export S2A_DSX_CLANG=/usr/bin
           export S2A_LLD_DIR=/usr/bin
-          export S2A_LLD_DIR=/usr/bin
           export S2A_REWRITER_DEPS="$RUNNER_TEMP/s2arm-rewriter-deps"
           export S2ARM_ANDROID_IMAGE=s2arm-android-build:1
           export S2ARM_ANDROID_CACHE=s2arm-android-build-cache
@@ -75,11 +74,10 @@ jobs:
           mkdir -p "$S2A_BUILD_CACHE" "$S2A_BUILDER_CACHE"
           bash android/builder/fetch_inputs.sh nixport-sysroot-arm64
 
-          # This is the SDK for host-side publishing tools (linux-x64), installed
-          # and SHA-512 checked by the project's own cs/build.sh helper.
+          # Use the pinned host SDK bootstrap for host-side publish tools.
           bash android/cs/build.sh --prepare-sdk
-          export S2A_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
-          test -x "$S2A_DOTNET"
+          export S2A_ANDROID_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
+          test -x "$S2A_ANDROID_DOTNET"
 
           # Build compiler identity using the official pinned Docker backend.
           bash android/docker/build.sh --direct-identity
