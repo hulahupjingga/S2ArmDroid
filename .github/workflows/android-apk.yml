@@ -38,17 +38,13 @@ jobs:
       - name: Compile and verify APK
         env:
           BUILD_TYPE: {{ inputs.build_type }}
+          RELEASE_KEYSTORE_B64: {{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEYSTORE_PASSWORD: {{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
           case "$BUILD_TYPE" in
-            release)
-              GRADLE_TASK=:app:assembleRelease
-              APK=app/build/outputs/apk/release/app-release.apk
-              ;;
-            debug)
-              GRADLE_TASK=:app:assembleDebug
-              APK=app/build/outputs/apk/debug/app-debug.apk
-              ;;
+            release) GRADLE_TASK=:app:assembleRelease; APK=app/build/outputs/apk/release/app-release.apk ;;
+            debug) GRADLE_TASK=:app:assembleDebug; APK=app/build/outputs/apk/debug/app-debug.apk ;;
             *) echo "Unsupported build type: $BUILD_TYPE" >&2; exit 2 ;;
           esac
           docker volume create s2arm-android-build-cache >/dev/null
@@ -65,10 +61,19 @@ jobs:
             --env S2ARM_ANDROID_VK_BACKEND=nvk \
             --env GRADLE_TASK="$GRADLE_TASK" \
             --env APK="$APK" \
+            --env RELEASE_KEYSTORE_B64 \
+            --env RELEASE_KEYSTORE_PASSWORD \
             --workdir /src/android \
             --entrypoint bash \
             s2arm-android-build:1 -euc '
               mkdir -p "$HOME" "$GRADLE_USER_HOME" "$ANDROID_USER_HOME"
+              if [ -n "${RELEASE_KEYSTORE_B64:-}" ] || [ -n "${RELEASE_KEYSTORE_PASSWORD:-}" ]; then
+                test -n "${RELEASE_KEYSTORE_B64:-}" && test -n "${RELEASE_KEYSTORE_PASSWORD:-}" || { echo "Both release signing secrets are required" >&2; exit 2; }
+                printf %s "$RELEASE_KEYSTORE_B64" | base64 -d > "$ANDROID_USER_HOME/s2arm-release.p12"
+                printf %s "$RELEASE_KEYSTORE_PASSWORD" > "$ANDROID_USER_HOME/s2arm-release.p12.pass"
+                chmod 600 "$ANDROID_USER_HOME/s2arm-release.p12" "$ANDROID_USER_HOME/s2arm-release.p12.pass"
+                export S2ARM_ANDROID_RELEASE_KEYSTORE="$ANDROID_USER_HOME/s2arm-release.p12"
+              fi
               bash cs/build.sh
               bash openssl/build.sh
               gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK"
@@ -81,7 +86,7 @@ jobs:
           sha256sum "dist/S2Arm-${BUILD_TYPE}-universal.apk" | tee dist/SHA256SUMS.txt
 
       - name: Upload APK
-        uses: actions/upload-artifact@0b7f8abb1508181956e8e162db84b466c27e18ce # v4.4.3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: S2Arm-{{ inputs.build_type }}-universal-apk
           path: |
