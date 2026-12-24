@@ -152,11 +152,11 @@ jobs:
           mkdir -p dist
           cp "$APK" "dist/S2Arm-$BUILD_TYPE-universal.apk"
           cp "build/android-engine-$BUILD_TYPE/identity.json" dist/identity.json
-          cp build/android-builder/payload.pkg dist/payload.pkg
-          cp build/android-builder/payload-stamp dist/payload-stamp
-          cp build/android-builder/manifest.json dist/payload-manifest.json
-          sha256sum dist/S2Arm-"$BUILD_TYPE"-universal.apk dist/identity.json \
-            dist/payload.pkg dist/payload-stamp dist/payload-manifest.json | tee dist/SHA256SUMS.txt
+          # Delta is optional manual material; the APK never downloads it.
+          python3 android/tools/make_payload_delta.py \
+            --base "$(git rev-parse HEAD^)" --head "$GITHUB_SHA" \
+            --payload build/android-builder/payload.pkg --out dist/payload-delta
+          sha256sum dist/S2Arm-"$BUILD_TYPE"-universal.apk dist/identity.json | tee dist/SHA256SUMS.txt
 
       - name: Upload APK and optional manual payload delta
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -165,9 +165,7 @@ jobs:
           path: |
             dist/S2Arm-${{ inputs.build_type }}-universal.apk
             dist/identity.json
-            dist/payload.pkg
-            dist/payload-stamp
-            dist/payload-manifest.json
+            dist/payload-delta/
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
