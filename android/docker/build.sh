@@ -17,6 +17,7 @@ args=(--rm --user "$(id -u):$(id -g)"
     --mount "type=volume,source=$cache,target=/cache"
     --env 'HOME=/cache/home' --env 'S2A_BUILD_CACHE=/cache' --env 'GRADLE_USER_HOME=/cache/gradle'
     --env 'ANDROID_USER_HOME=/cache/android-user'
+    --env "S2ARM_ANDROID_RELEASE_KEYSTORE=${S2ARM_ANDROID_RELEASE_KEYSTORE:-}"
     --env "S2ARM_ANDROID_CS_SERVICES=${S2ARM_ANDROID_CS_SERVICES:-0}"
     --env "S2ARM_ANDROID_GAME_DIR=${S2ARM_ANDROID_GAME_DIR:-}"   # per-game APK: tools/game_apk.py output, repo-relative
     --env "S2ARM_ANDROID_VK_ENGINE=${S2ARM_ANDROID_VK_ENGINE:-1}"
