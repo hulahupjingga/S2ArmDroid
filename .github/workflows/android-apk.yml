@@ -48,6 +48,7 @@ jobs:
           S2ARM_REF: ${{ github.sha }}
           RELEASE_KEYSTORE_B64: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          S2ARM_ANDROID_RELEASE_KEYSTORE: /cache/android-user/s2arm-release.p12
         run: |
           set -euo pipefail
           export S2A_BUILD_CACHE="$RUNNER_TEMP/s2arm-build-cache"
@@ -160,13 +161,14 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/src" \
             --mount type=volume,source=s2arm-android-build-cache,target=/cache \
+            --env APK --env SIGNED_APK \
             --entrypoint bash s2arm-android-build:1 -euc '
               "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
                 --ks "$ANDROID_USER_HOME/s2arm-release.p12" \
                 --ks-pass "file:$ANDROID_USER_HOME/s2arm-release.p12.pass" \
                 --key-pass "file:$ANDROID_USER_HOME/s2arm-release.p12.pass" \
-                --ks-key-alias s2arm --out "/src/'"$SIGNED_APK"'" "/src/'"$APK"'"
-              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "/src/'"$SIGNED_APK"'"
+                --ks-key-alias s2arm --out "/src/$SIGNED_APK" "/src/$APK"
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "/src/$SIGNED_APK"
             '
           mv "$SIGNED_APK" "$APK"
 
