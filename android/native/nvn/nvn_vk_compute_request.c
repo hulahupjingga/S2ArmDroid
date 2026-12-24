@@ -207,8 +207,9 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
             s->stages, s->ubo_use[5], s->ubo_use_overflow ? 1 : 0);
         REJECT(message);
     }
+    // 快照已经过回放分桶。身份和 JSON 共用这两个值，禁止把还没换算的声明长度送进编译器。
     if (!s->tex_pool_seen || !s->samp_pool_seen || !s->tex_pool_n || !s->samp_pool_n ||
-        s->tex_pool_n > 1048576 || s->samp_pool_n > 1048576)
+        s->tex_pool_n >= 0xffff || s->samp_pool_n >= 0xffff)
         { REJECT("missing or out-of-range descriptor-pool facts"); }
     if (!textures->complete || textures->count < 0 || textures->count > S2A_COMPILE_TEXTURE_MAX ||
         (textures->count && !textures->items)) { REJECT("missing complete CS texture facts"); }

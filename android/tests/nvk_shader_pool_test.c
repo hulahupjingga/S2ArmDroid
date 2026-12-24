@@ -251,6 +251,11 @@ static int fake_ubo_sep_missing;   // 1：请求里没有这份打包坐标的�
 static char fake_len_missing[16];   // "阶段:槽"（如 "cs:6"）：请求里没有这个槽的句柄数组长度就报 QueryTextureArrayLengthFromBuffer 缺事实（同编译器原文）
 static int fake_cs_ubo_missing;   // 1：计算请求里没有 (cs, 40, c6) 的事实就照真机那条报 MISSING_FACT（#1594 片 9）
 static int fake_cs_ubo_many;      // N > 0：计算请求要 (cs, 40 .. 40+N−1, c6) 全部 N 个事实，缺哪个先报哪个（真机编译器一次只报第一个缺的）
+static int fake_tex_max = -1, fake_samp_max = -1;
+int rp_pool_max_id(int samp, int base, int n, enum rp_pool_query query) {
+    (void)base; (void)n; (void)query;
+    return samp ? fake_samp_max : fake_tex_max;
+}
 static uint64_t fake_reg_generation;
 static int fake_reg_changes = 1, gs_sep_hash_calls;
 uint64_t rp_tex_reg_gen(void) { return fake_reg_changes ? ++fake_reg_generation : fake_reg_generation; }
@@ -767,6 +772,12 @@ static void bind_pools(int n) {
     CHECK(rp_state_op(OP_SET_SAMP_POOL, &s, sizeof s), "sampler pool bind handled");
     CHECK(rp_S.tex_pool_n == n && rp_S.samp_pool_n == 9, "bound state retains pool sizes %d/9", n);
 }
+static void bind_large_pools(void) {
+    bind_pools(1048576);
+    const dpool_t sp = {.n = 65535};
+    const p_set_pool sb = {&sp};
+    rp_state_op(OP_SET_SAMP_POOL, &sb, sizeof sb);
+}
 static void bind_separate(int stage, int first, int count, uint64_t handle) {
     while (count) {
         p_bind_handles b = {0}; b.stage = stage; b.first = 128 + first; b.n = count > 32 ? 32 : count;
@@ -798,7 +809,7 @@ static void run_case(int compute, int pool, int want_called, const char *expecte
     CHECK(rc == -1 && !prog, "%s n=%d returns failure (fake compiler)", compute ? "cs" : "gfx", pool);
     CHECK(compiler_calls == want_called, "%s n=%d compiler calls=%d expected=%d", compute ? "cs" : "gfx", pool, compiler_calls, want_called);
     if (want_called) {
-        char needle[80]; snprintf(needle, sizeof needle, "\"textureArrayLength\":%d,", pool);
+        char needle[80]; snprintf(needle, sizeof needle, "\"textureArrayLength\":%d,", pool >= 65535 ? 8192 : pool);
         CHECK(strstr(captured, needle) != NULL, "%s n=%d request retains exact capacity", compute ? "cs" : "gfx", pool);
         CHECK(strstr(captured, "\"samplerArrayLength\":9") != NULL, "%s n=%d sampler stays 9", compute ? "cs" : "gfx", pool);
     } else {
@@ -808,6 +819,43 @@ static void run_case(int compute, int pool, int want_called, const char *expecte
             CHECK(strstr(last_red, num) && strstr(last_red, "1048576"), "%s n=%d error states actual and limit: %s", compute ? "cs" : "gfx", pool, last_red);
         }
     }
+}
+// 同一声明、同一程序、同一未登记号：只换最高登记号。池外默认事实会给 2d，池内应仍是 1d。
+static void effective_pool_test(int cs) {
+    rp_state_reset(); rp_shader_reset(); nvn_unimpl_reset(); source();
+    const struct rp_prog *p = NULL;
+    struct rp_shader_req q = {.prim = 4};
+    compiler_calls = 0;
+    bind_large_pools();
+    rp_S.tex[cs ? 5 : 0][3] = 90000;
+    const int ids[] = {-1, 8190, 8191, 16383, 32767};
+    const int lengths[] = {8192, 8192, 16384, 32768, 65534};
+    for (int i = 0; i < 5; i++) {
+        fake_tex_max = ids[i];
+        const dpool_t tp = {.n = 1048576};
+        const p_set_pool tb = {&tp};
+        rp_state_op(OP_SET_TEX_POOL, &tb, sizeof tb);
+        int rc = cs ? rp_shader_resolve_compute(&p) : rp_shader_resolve(&q, &p);
+        char needle[64]; snprintf(needle, sizeof needle, "\"textureArrayLength\":%d,", lengths[i]);
+        CHECK(rc == -1 && !p && compiler_calls == (i ? i : 1) && strstr(captured, needle) &&
+              strstr(captured, "\"samplerArrayLength\":4096"), "%s declared=1048576 max=%d expected %d/4096, calls=%d",
+              cs ? "cs" : "gfx", ids[i], lengths[i], compiler_calls);
+        CHECK(rp_S.tex_pool_n == 1048576 && rp_S.samp_pool_n == 65535 &&
+              fact_matches_at(cs ? "cs" : "vs", 14, -1, "1d", 0), "default fact uses declared length (cs=%d)", cs);
+    }
+    // 编译前不知道是否用整池数组。两池同时越界时，零绑定程序仍能按顶档长度编译并装载。
+    rp_shader_reset(); nvn_unimpl_reset();
+    fake_tex_max = 70000; fake_samp_max = 4095;
+    bind_large_pools();
+    fake_cs_success = cs; fake_gs_success = !cs; fake_gs_result_mode = 4;
+    compiler_calls = 0; captured[0] = 0; p = NULL;
+    int rc = cs ? rp_shader_resolve_compute(&p) : rp_shader_resolve(&q, &p);
+    CHECK(!rc && p && !p->nent[0] && compiler_calls == 1 &&
+          strstr(captured, "\"textureArrayLength\":65534,") && strstr(captured, "\"samplerArrayLength\":4096"),
+          "%s non-pool overflow compiles with 65534/4096 (rc=%d calls=%d red=%s)", cs ? "cs" : "gfx", rc, compiler_calls, last_red);
+    fake_cs_success = fake_gs_success = fake_gs_result_mode = 0;
+    fake_tex_max = fake_samp_max = -1;
+    rp_state_reset(); rp_shader_reset();
 }
 // 计算程序快路：正向路径 + 负对照。夹具让编译器替身对计算请求回一份合法程序（零绑定），第一次派发编成，
 // 之后看「不再走完整请求」——两个证据：编译器没再被调用，且 nvk_shader_cs_fast_hits() 加一（只有快路命中才加）。
@@ -1128,13 +1176,28 @@ static int emit_nowindow_pair, execute_nowindow_pair;
 static const char *arms_root, *arms_manifest;   // --nowindow-arms：种子目录树根 / 程序清单目录（非空 = 执行完后接着跑补件各臂）
 static void test_nowindow_seed(const char *root, const char *manifest, const struct rp_shader_req *q);
 
+enum { EMIT_POOL = 10, LOAD_POOL = 11 };
+static int check_pool_layout(const struct rp_prog *prog, int rc, int cs) {
+    int tex = 0, samp = 0;
+    const int row = cs ? 0 : 1, sampler_len = cs ? 4096 : 9;
+    if (!rc && prog) for (uint32_t i = 0; i < prog->nent[row]; i++) {
+        const nvn_gpu_layout_ent *e = &prog->ent[row][i];
+        if (e->src_kind == NVN_RB_TEXP && e->count == 8193) tex++;
+        if (e->src_kind == NVN_RB_SAMPP && e->count == sampler_len + 1) samp++;
+    }
+    const int ok = tex == 1 && samp == 1 && compiler_calls == 1 && gs_loads[cs ? NVN_GPU_SH_CS : NVN_GPU_SH_FS] == 1;
+    fprintf(stderr, "%s: %s declared=1048576 effective=8192/%d layout=8193/%d (rc=%d red=%s)\n",
+            ok ? "PASS" : "FAIL", cs ? "CS" : "FS", sampler_len, sampler_len + 1, rc, last_red);
+    return !ok;
+}
 static int emit_real_request(const char *profile_path, const char *closure, const char *dir, const char *output, int tbuf) {
     if (load_fixture_profile(profile_path, closure)) return 1;
     // GS 整链（--emit-real 及其复用变体）：生成的请求要与 vk/t_replay_gs 在 lavapipe 上发出的逐字节相同；lavapipe 有 VK_EXT_depth_clip_control，
     //   有这项能力时现编不改写 z（nvk_shader.c fill_facts），所以这里同样报有（设备没有时 t_replay_gs 的逐字节比对会直接红）
     fake_depth_clip = tbuf == 0 || tbuf >= 3;   // GS 整链的基准（0）、执行复用（3）、三种宽松输入（4–6）同一口径，内容才可比；贴图缓冲链（1 / 2）不变
     rp_state_reset(); rp_shader_reset(); s2a_source_clear();
-    unsigned stages = emit_nowindow_pair || execute_nowindow_pair ? 2 : 3;
+    const int large_pool = tbuf == EMIT_POOL || tbuf == LOAD_POOL;
+    unsigned stages = emit_nowindow_pair || execute_nowindow_pair || large_pool ? 2 : 3;
     uint8_t keys[3][8];
     for (unsigned st = 0; st < stages; st++) {
         char path[1024]; snprintf(path, sizeof path, "%s/%s.bin", dir, (const char *const[]){"vs","fs","gs"}[st]);
@@ -1151,17 +1214,17 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
     for (unsigned st = 0; st < stages; st++) { gs_stages[st] = (uint8_t)st; memcpy(gs_keys[st], keys[st], 8); }
     gs_keys_ok = (uint8_t)((1u << stages) - 1); p_bind_program_id bind = {&gs_program, gs_program.serial, 0x1f, 0};
     if (!rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8)) return 1;
-    bind_pools(tbuf == 1 || tbuf == 2 || tbuf == 7 || tbuf >= 8 ? 100 : 7);
-    if (tbuf >= 8) { separate_fixture = 1; rp_S.img[1][0] = 78; }
+    bind_pools(large_pool ? 1048576 : (tbuf == 1 || tbuf == 2 || tbuf >= 7 ? 100 : 7));
+    if (tbuf == 8 || tbuf == 9) { separate_fixture = 1; rp_S.img[1][0] = 78; }
     if (tbuf == 1 || tbuf == 2 || tbuf == 7) { separate_fixture = 3; bind_separate(1, 0, 1, 77); }
-    if (stages == 2) {   // 普通 VS/FS：存储缓冲基址取非对齐的，请求带 hasUnalignedStorageBuffer
+    if (stages == 2 && !large_pool) {   // 普通 VS/FS：存储缓冲基址取非对齐的，请求带 hasUnalignedStorageBuffer
         fixture_ssbo_align = 16;
         fixture_warm_capture = execute_nowindow_pair;
         rp_S.ssbo[0][0].addr = 0x10004;
         rp_S.ssbo[0][0].size = 64;
         if (execute_nowindow_pair && nvk_prog_warm_load() != 0) return 1;
     }
-    if (execute_nowindow_pair || tbuf == 2 || tbuf == 3 || tbuf == 7 || tbuf == 9) { fake_compile_file = output; fake_gs_success = 1; nvn_unimpl_reset(); memset(gs_loads, 0, sizeof gs_loads); }
+    if (execute_nowindow_pair || tbuf == 2 || tbuf == 3 || tbuf == 7 || tbuf == 9 || tbuf == LOAD_POOL) { fake_compile_file = output; fake_gs_success = 1; nvn_unimpl_reset(); memset(gs_loads, 0, sizeof gs_loads); }
     else capture_output = output;
     if (tbuf == 4) rp_S.tex[0][0] = 99;
     if (tbuf == 6) rp_S.ubo[5][15].size = 16;
@@ -1199,6 +1262,7 @@ static int emit_real_request(const char *profile_path, const char *closure, cons
         fprintf(stderr, "real compiler dependency reuse: checks=%d failures=%d\n", checks, failures);
         return failures != 0;
     }
+    if (tbuf == LOAD_POOL) return check_pool_layout(prog, rc, 0);
     if (tbuf == 9) {
         int found = 0;
         if (prog) for (uint32_t i = 0; i < prog->nent[1]; i++)
@@ -1233,16 +1297,22 @@ static int emit_compute_request(const char *profile_path, const char *closure, c
     FILE *f = fopen(path, "rb"); if (!f) return 1;
     uint8_t code[4096], ctl[0x760] = {0}, digest[32]; size_t n = fread(code, 1, sizeof code, f);
     extra = fgetc(f); fclose(f); if (!n || extra != EOF) return 1;
+    const int large_pool = replay == EMIT_POOL || replay == LOAD_POOL;
+    if (large_pool) { wr(ctl + 0x754, 32); wr(ctl + 0x758, 32); }
     wr(ctl + 0x20, sizeof ctl); wr(ctl + 0x748, 1); wr(ctl + 0x74c, 1); wr(ctl + 0x750, 1);
     s2a_sha256 h; s2a_sha256_init(&h); s2a_sha256_update(&h, ctl, sizeof ctl); s2a_sha256_update(&h, code, n); s2a_sha256_final(&h, digest);
     if (s2a_source_keep(digest, 0, code, (uint32_t)n, ctl, sizeof ctl)) return 1;
     memcpy(rp_S.skey[5], digest, 8); rp_S.skey_ok = 1 << 5;
-    bind_pools(100); separate_fixture = 3;
-    p_bind_handles handle = {0}; handle.stage = 5; handle.first = 0; handle.n = 1; handle.h[0] = 77;
-    if (!rp_state_op(OP_BIND_TEX, &handle, sizeof handle)) return 1;
-    if (replay) { fake_compile_file = output; fake_gs_success = 1; nvn_unimpl_reset(); memset(gs_loads, 0, sizeof gs_loads); }
+    if (large_pool) bind_large_pools();
+    else {
+        bind_pools(100); separate_fixture = 3;
+        p_bind_handles handle = {0}; handle.stage = 5; handle.first = 0; handle.n = 1; handle.h[0] = 77;
+        if (!rp_state_op(OP_BIND_TEX, &handle, sizeof handle)) return 1;
+    }
+    if (replay && replay != EMIT_POOL) { fake_compile_file = output; fake_gs_success = 1; nvn_unimpl_reset(); memset(gs_loads, 0, sizeof gs_loads); }
     else capture_output = output;
     compiler_calls = 0; const struct rp_prog *prog = NULL; int rc = rp_shader_resolve_compute(&prog);
+    if (replay == LOAD_POOL) return check_pool_layout(prog, rc, 1);
     if (replay == 2) {
         int rejected = rc == -1 && !prog && compiler_calls == 1 &&
             nvn_unimpl_count("shader", "compute_program_parse_failed") == 1 &&
@@ -1250,7 +1320,7 @@ static int emit_compute_request(const char *profile_path, const char *closure, c
         fprintf(stderr, "%s: compute TBUFU is rejected by parser before shader load (rc=%d red=%s)\n", rejected ? "PASS" : "FAIL", rc, last_red);
         return !rejected;
     }
-    if (replay) {
+    if (replay == 1) {
         int found = 0;
         if (prog) for (uint32_t i = 0; i < prog->nent[0]; i++)
             if (prog->ent[0][i].cls == NVN_GPU_RES_TBUF && prog->ent[0][i].src_reg == 0 &&
@@ -2584,7 +2654,7 @@ static void graphics_active_ubo_test(void) {
 // 真实计算解析 → 跨局缓存 → 下一局后台预热发布；不让第二局依赖再次现场编译。
 static int compute_warm_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
-    source(); bind_pools(7); fake_cs_success = 1; compiler_calls = cs_loads = 0; fake_cs_deps = CS_DEPS;
+    source(); bind_pools(1048576); fake_cs_success = 1; compiler_calls = cs_loads = 0; fake_cs_deps = CS_DEPS;
     const struct rp_prog *first = NULL, *pre = NULL, *again = NULL;
     CHECK(!rp_shader_resolve_compute(&first) && first && first->is_compute && compiler_calls == 1,
           "compute warm first session resolves and compiles");
@@ -2600,6 +2670,8 @@ static int compute_warm_test(void) {
     CHECK(nvk_prog_warm_take(&rec) == 1 && rec.stage_mask == 32 && rec.uses == 1 &&
           !memcmp(rec.identity, identity, 32) && !memcmp(rec.keys[0], rp_S.skey[5], 8) && rec.lp_ok == 2,
           "persisted compute manifest retains identity, CS key, use and aligned libpack fact");
+    CHECK(rec.texture_array_length == 8192 && rec.sampler_array_length == 9,
+          "compute warm restores effective pools (got %u/%u)", rec.texture_array_length, rec.sampler_array_length);
     CHECK(nvk_prog_warm_build(&rec) == 0, "compute program warm builds from prior cache");
     CHECK(rp_shader_prog_borrow(rec.identity, &pre) == 1 && pre && pre->is_compute && pre->sh[0],
           "compute warm publishes borrowable CS");
@@ -3934,6 +4006,22 @@ static int cs_libpack_test(void) {
         CHECK(rc == 0 && p && p->lib_sourced && compiler_calls == calls,
               "compute pool arrays resolve from LibPack with the bound pool lengths (tex %d / samp %d, rc=%d live compiles=%d red=%s)",
               (int)rp_S.tex_pool_n, (int)rp_S.samp_pool_n, rc, compiler_calls - calls, last_red);
+        // 只改池长。快表、预编库备忘和 OpTypeArray 特化都须跟着升档。
+        for (int i = 0; i < 2; i++) {
+            const int len = i ? 16384 : 8192;
+            fake_tex_max = i ? 8191 : -1;
+            bind_pools(1048576);
+            p = NULL;
+            const int status = rp_shader_resolve_compute(&p);
+            int hit = 0;
+            if (!status && p) for (uint32_t j = 0; j < p->nent[0]; j++) {
+                const nvn_gpu_layout_ent *e = &p->ent[0][j];
+                if (e->src_kind == NVN_RB_TEXP && e->count == len + 1) hit++;
+            }
+            CHECK(hit == 1 && p && p->lib_sourced && compiler_calls == calls,
+                  "CS LibPack effective pool count=%d (status=%d, hits=%d)", len + 1, status, hit);
+        }
+        fake_tex_max = -1; bind_pools(100);
         external_profile[0] = 0;
         cs_lib_root_rm(pool_root);
     }
@@ -4650,6 +4738,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 6 && (!strcmp(argv[1], "--emit-high-slot") || !strcmp(argv[1], "--execute-high-slot")))
         return emit_real_request(argv[2], argv[3], argv[4], argv[5], !strcmp(argv[1], "--emit-high-slot") ? 8 : 9);
+    if (argc == 6 && (!strcmp(argv[1], "--emit-effective-pool") || !strcmp(argv[1], "--execute-effective-pool")))
+        return emit_real_request(argv[2], argv[3], argv[4], argv[5], !strcmp(argv[1], "--emit-effective-pool") ? EMIT_POOL : LOAD_POOL);
+    if (argc == 6 && (!strcmp(argv[1], "--emit-effective-cs") || !strcmp(argv[1], "--execute-effective-cs")))
+        return emit_compute_request(argv[2], argv[3], argv[4], argv[5], !strcmp(argv[1], "--emit-effective-cs") ? EMIT_POOL : LOAD_POOL);
     if (argc == 6 && !strcmp(argv[1], "--emit-reuse-texture"))
         return emit_real_request(argv[2], argv[3], argv[4], argv[5], 4);
     if (argc == 6 && !strcmp(argv[1], "--emit-reuse-rt"))
@@ -4731,9 +4823,11 @@ int main(int argc, char **argv) {
     compute_ubo_const_sampler_test();
     unsetenv("S2A_SHADER_REVISION_ROOT"); unsetenv("S2A_DIRECT_CACHE_DIR"); rp_state_reset(); source();
     for (int cs = 0; cs < 2; cs++) {
+        effective_pool_test(cs); source();
         run_case(cs, 0, 0, "texture_pool_missing");
         run_case(cs, -1, 0, "texture_pool_missing");
         run_case(cs, 1, 1, ""); run_case(cs, 7, 1, "");
+        run_case(cs, 4096, 1, ""); run_case(cs, 65534, 1, "");
         run_case(cs, 65535, 1, ""); run_case(cs, 65536, 1, "");
         run_case(cs, 65537, 1, ""); run_case(cs, 524288, 1, "");
         run_case(cs, 1048576, 1, ""); run_case(cs, 1048577, 0, "texture_pool_over_limit");

@@ -217,6 +217,57 @@ struct pinned_pool_table { nvn_gpu_pool_table table; pthread_t owner; struct pin
 static struct pinned_pool_table *g_pinned_pool_tables;
 static int g_npin_pool_tables;   // 持 g_rmu；全局深度归零时仍可能有归属线程未收尾
 static int g_tpool_n;
+
+// 持 g_rmu，按池种类和起点保存最近绑定的水位。撤单号不缩短；缓存被挤掉时按实际登记表重扫。
+// 最常用的池放在首位。推演只能读，不能占槽、调整顺序或消费整池退休标记。
+enum { POOL_HIGH_N = 8 };
+static struct pool_high { int base, n, max_id, retired; } g_pool_high[2][POOL_HIGH_N];
+
+static void pool_high_log(int samp, const struct pool_high *p) {
+    char line[160];
+    snprintf(line, sizeof line, "%s有效池长 declared=%d max_id=%d effective=%d base=%d",
+             samp ? "采样器" : "贴图", p->n, p->max_id, rp_pool_bucket(samp, p->max_id), p->base);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", line);
+}
+
+static void pool_high_register_locked(int samp, int id) {
+    for (int i = 0; i < POOL_HIGH_N; ++i) {
+        struct pool_high *p = &g_pool_high[samp][i];
+        if (!p->n) break;
+        const int rel = id - p->base;
+        if (rel <= p->max_id || rel >= p->n) continue;
+        const int prev = rp_pool_bucket(samp, p->max_id);
+        p->max_id = rel;
+        if (prev != rp_pool_bucket(samp, rel)) pool_high_log(samp, p);
+    }
+}
+
+int rp_pool_max_id(int samp, int base, int n, enum rp_pool_query query) {
+    if (n < 0xffff || base < 0) return -1;
+    res_mu_lock();
+    struct pool_high *row = g_pool_high[samp];
+    int i = 0;
+    while (i < POOL_HIGH_N && row[i].n && row[i].base != base) ++i;
+    const int hit = i < POOL_HIGH_N && row[i].n;
+    struct pool_high p = hit ? row[i] : (struct pool_high){0};
+    if (p.n != n || (p.retired && query != RP_POOL_REFRESH)) {
+        p = (struct pool_high){.base = base, .n = n, .max_id = -1};
+        int slots = (samp ? g_nsreg : g_ntreg) - base;
+        if (slots > n) slots = n;
+        for (int j = slots - 1; j >= 0; --j)
+            if (samp ? g_sreg[base + j].ok : g_treg[base + j].ok) { p.max_id = j; break; }
+        if (query != RP_POOL_PEEK && (!hit || rp_pool_bucket(samp, row[i].max_id) != rp_pool_bucket(samp, p.max_id)))
+            pool_high_log(samp, &p);
+    }
+    if (query != RP_POOL_PEEK) {
+        if (i == POOL_HIGH_N) --i;
+        if (i) memmove(row + 1, row, (size_t)i * sizeof *row);
+        row[0] = p;
+    }
+    res_unlock();
+    return p.max_id;
+}
+
 static nvn_hmap g_by_serial = {.klen = 8};                  // 序号 → struct rp_tex *
 static nvn_hmap g_alias = {.klen = sizeof(alias_key)};      // 键 → struct rp_tex *
 static nvn_hmap g_alias_pools = {.klen = sizeof(uint64_t)}; // 池 → 共用存储链表头，与 g_alias 一起持 g_rmu 修改
@@ -1091,7 +1142,8 @@ void nvn_be_set_tex_pool_n(int n) {
     res_unlock();
 }
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
-    if (id < 0 || id >= (1 << 20) || !t) return;
+    if (id >= (1 << 20)) { nvn_unimpl("tex", "texture_registration_id_over_limit", NULL); return; }
+    if (id < 0 || !t) return;
     res_mu_lock();
     if (id >= g_ntreg) { int n = id + 1024;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -1113,6 +1165,7 @@ void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
     treg_t *r = &g_treg[id];
     int same = r->ok && r->t.serial == t->serial && r->has_v == (v != NULL) && (!v || !memcmp(&r->v, v, sizeof *v));
     if (!same || memcmp(&r->t, t, sizeof *t)) { rev_id(id); g_reg_changes++; }   // 原样重登记：取到的视图不变，不作废   // 负对照锚点：frec-regchg
+    pool_high_register_locked(0, id);
     treg_w_begin(); treg_put(r, t, v); treg_w_end();   // 只存快照：不建图、不建视图
     // 先推登记纪元（SEQ_CST）再读钉住深度（treg_drop_view）：无锁 rp_sample_pin_begin 若在读到零之后打开，必见新纪元而不复用旧视图
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_SEQ_CST), NVN_GPU_POOL_IMAGE, id, 1);
@@ -1121,6 +1174,11 @@ void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
 }
 void nvn_be_unreg_tex_range(int base, int n) {
     res_mu_lock();
+    // dpool_finalize 退休整段后，同址同容量也可能是新池。只在下一次绑池时重查，不缩短当前绑定。
+    for (int k = 0; k < POOL_HIGH_N; ++k) {
+        struct pool_high *p = &g_pool_high[0][k];
+        if (p->n && base == p->base && n >= p->n) p->retired = 1;
+    }
     treg_w_begin();
     for (int i = base < 0 ? 0 : base; i < base + n && i < g_ntreg; i++) { g_reg_changes += g_treg[i].ok; __atomic_store_n(&g_treg[i].ok, (uint8_t)0, __ATOMIC_RELAXED); rev_id(i); }
     treg_w_end();
@@ -1129,7 +1187,8 @@ void nvn_be_unreg_tex_range(int base, int n) {
     res_unlock();
 }
 void nvn_be_reg_samp(int id, const samp_par *p) {
-    if (id < 0 || id >= (1 << 20) || !p) return;
+    if (id >= (1 << 20)) { nvn_unimpl("tex", "sampler_registration_id_over_limit", NULL); return; }
+    if (id < 0 || !p) return;
     res_mu_lock();
     if (id >= g_nsreg) { int n = id + 256; sreg_t *nr = realloc(g_sreg, (size_t)n * sizeof *nr); if (!nr) { res_unlock(); return; }
         memset(nr + g_nsreg, 0, (size_t)(n - g_nsreg) * sizeof *nr); g_sreg = nr; g_nsreg = n; }
@@ -1138,6 +1197,7 @@ void nvn_be_reg_samp(int id, const samp_par *p) {
     const samp_par prev = r->p;
     const uint8_t was_ok = r->ok;
     r->p = *p; r->ok = 1;
+    pool_high_register_locked(1, id);
     // 先作废再读钉住深度：无锁窗口若在读到零之后才打开，必须看见新代号。
     rev_samp(id);   // 负对照锚点：samp-narrow
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_SEQ_CST), NVN_GPU_POOL_SAMPLER, id, 1);
@@ -4318,7 +4378,7 @@ nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pool_base, int pool_
 //   已绑的旧表由后端引用到命令段完成）。贴图项一律走 rp_view_by_id_decl：池内没登记的号 / 类型不符给声明类型的零贴图（#1147，同 Ryujinx），
 //   取不到（已登记但建不出）记 UNAVAILABLE —— 后端按合同拒绑，这一笔具名跳过，不拿零贴图冒充。采样器项取不到记 EMPTY（表尾 dummy）。
 //   线程：[提交]（开通道前，和贴图数组取视图同一处）。
-enum { POOL_CACHE_N = 8 };
+enum { POOL_CACHE_N = 16 };
 struct rp_pool_cache;
 struct pool_watch {
     struct rp_pool_cache *cache;
@@ -4592,6 +4652,16 @@ void rp_pool_unmarked_note(void) {
                      "(offline library built before marks, or a stage that cannot write storage); its pool table is built in full while it is in use");
     g_rtls.pool_full = 1;
 }
+// 撤销反索引和缓存所有权。窗口里已经取走的表要留到收尾，其余由调用者在锁外释放。
+static int pool_retire_locked(struct rp_pool_cache *p, nvn_gpu_pool_table *out, int *count) {
+    nvn_gpu_pool_table t = p->t;
+    if (!pool_defer_release_locked(&t)) return 0;
+    pool_watch_drop_locked(p);
+    memset(p, 0, sizeof *p);
+    if (t) out[(*count)++] = t;
+    return 1;
+}
+
 // 持 g_rmu、不在取视图窗口里（rp_res_tex_evict）：不带标记的程序闲置满窗口 → 全建表放掉（之后只剩按读建的表，没读过的贴图照常回收）。
 //   要放的表写进 out（锁外 nvn_gpu_pool_release），返回张数
 static int pool_full_drop_locked(uint64_t now, nvn_gpu_pool_table out[POOL_CACHE_N]) {
@@ -4601,12 +4671,7 @@ static int pool_full_drop_locked(uint64_t now, nvn_gpu_pool_table out[POOL_CACHE
     for (int k = 0; k < POOL_CACHE_N; k++) {
         struct rp_pool_cache *p = &g_pcache[k];
         if (!p->used || !p->full) continue;
-        nvn_gpu_pool_table t = p->t;
-        if (!pool_defer_release_locked(&t)) continue;
-        pool_watch_drop_locked(p);
-        memset(p, 0, sizeof *p);
-        if (t) out[n++] = t;
-        g_pool_full_drops++;
+        if (pool_retire_locked(p, out, &n)) g_pool_full_drops++;
     }
     return n;
 }
@@ -5010,17 +5075,19 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     res_mu_lock(); sg = rp_tex_ser_gen(); res_unlock();
     g_pool_builds++; g_pool_items += n;
     rp_perf_add(RP_PERF_POOL_FULL, 1); rp_perf_add(RP_PERF_POOL_ITEMS, n); rp_perf_add(RP_PERF_POOL_NS, res_now() - pt0); if (fail) rp_perf_add(fail, 1);
-    if (slot < 0) { for (int k = 0; k < POOL_CACHE_N && slot < 0; k++) if (!g_pcache[k].used) slot = k;
-                    if (slot < 0) slot = (int)(g_pcache_next++ % POOL_CACHE_N); }
+    // 同一池只留当前长度。升档会同时淘汰各声明类型及全建 / 按读建两种旧表。
+    nvn_gpu_pool_table retired[POOL_CACHE_N];
+    int nr = 0;
     res_mu_lock();
-    nvn_gpu_pool_table retired = g_pcache[slot].t;
-    if (!pool_defer_release_locked(&retired)) {
-        res_unlock();
-        nvn_gpu_pool_release(t);
-        *why = "pool_table_pin_alloc_failed";
-        return NULL;
+    for (int k = 0; k < POOL_CACHE_N; ++k) {
+        struct rp_pool_cache *p = &g_pcache[k];
+        if (p->used && p->samp == samp && p->base == base && p->n != n) {
+            if (!pool_retire_locked(p, retired, &nr)) goto pin_failed;
+        }
+        if (slot < 0 && !p->used) slot = k;
     }
-    pool_watch_drop_locked(&g_pcache[slot]);
+    if (slot < 0) slot = (int)(g_pcache_next++ % POOL_CACHE_N);
+    if (g_pcache[slot].used && !pool_retire_locked(&g_pcache[slot], retired, &nr)) goto pin_failed;
     g_pcache[slot].used = 1; g_pcache[slot].samp = samp; g_pcache[slot].full = full; g_pcache[slot].base = base; g_pcache[slot].n = n;
     if (full) g_pool_full_builds++;
     g_pcache[slot].dtt = dtt; g_pcache[slot].dcls = dcls; g_pcache[slot].treg_gen = tg; g_pcache[slot].ser_gen = sg; g_pcache[slot].t = t;
@@ -5032,13 +5099,19 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
         else if (!samp && content != sample_content_load()) g_pcache[slot].backing_gen = 0;
     }
     res_unlock();
-    if (retired) nvn_gpu_pool_release(retired);
+    for (int k = 0; k < nr; ++k) nvn_gpu_pool_release(retired[k]);
     if (!(g_pool_builds & (g_pool_builds - 1))) {   // 到 2 的幂打一行：重建频率与项数（流式加载时若每帧重建，这里看得出）
         char m[160]; snprintf(m, sizeof m, "整池数组快照：第 %llu 次建表，累计 %llu 项（本次 %s 池 %u 项，起点 %d）",
                               (unsigned long long)g_pool_builds, (unsigned long long)g_pool_items, samp ? "采样器" : "贴图", n, base);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", m);
     }
     return t;
+pin_failed:
+    res_unlock();
+    for (int k = 0; k < nr; ++k) nvn_gpu_pool_release(retired[k]);
+    nvn_gpu_pool_release(t);
+    *why = "pool_table_pin_alloc_failed";
+    return NULL;
 }
 // 核心侧视图缓存现存量（后端持有者普查打完分组行后请求、下一次 rp_view_pin_end 入口报，grep "memacct holders core"）：登记表 / 视图表 / 窗口钉住 / 池快照缓存各拿着多少，
 // 池快照里过期（登记纪元或序号纪元已变、还没被同键重建替掉）的有几张——过期表照旧持着建表时每一项的视图。
@@ -5118,6 +5191,7 @@ void rp_res_reset(void) {
     if (g_pmark) nvn_gpu_buf_release(g_pmark, NULL, NULL);   // 整池已读标记（主机贴图副本回收一节）
     g_pmark = NULL; g_pmark_failed = 0; g_pmark_scan_ns = g_pool_unmarked_ns = g_sub_now_ns = 0; memset(g_pseen, 0, sizeof g_pseen); g_pool_gate_off = -1; g_pool_gate_skip = 0; g_pool_unmarked_n = 0; g_pool_full_builds = g_pool_full_drops = 0; g_pmiss_pending = 0; memset(&g_rc, 0, sizeof g_rc);
     g_query_sampler = NULL;
+    memset(g_pool_high, 0, sizeof g_pool_high);
     treg_w_begin(); free(g_treg); __atomic_store_n(&g_treg, (treg_t *)NULL, __ATOMIC_RELAXED); __atomic_store_n(&g_ntreg, 0, __ATOMIC_RELAXED); treg_w_end();
     for (int i = 0; i < g_ntreg_old; i++) free(g_treg_old[i]);
     free(g_treg_old); g_treg_old = NULL; g_ntreg_old = g_ctreg_old = 0; __atomic_fetch_add(&g_treg_gen, 1, __ATOMIC_RELEASE); rev_all(); free(g_sreg); g_sreg = NULL; g_nsreg = 0; g_tpool_n = 0;

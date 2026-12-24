@@ -10,6 +10,8 @@ struct rp_state {
     uint64_t bser[5];          // 各图形阶段绑定时的程序序号，0 表示未绑定
     uint64_t cser;             // 计算阶段单独绑定
     uint8_t skey[6][8]; uint8_t skey_ok;   // 各 NVN 阶段（0 顶点 … 5 计算）绑定当时的着色器键；位 st = 该阶段的键有效
+    // 记录整池数组不能覆盖的高号。使用 restart 前的对齐空位，不挪动帧录里的字段。
+    uint8_t tex_pool_overflow, samp_pool_overflow;
     p_prim_restart restart;
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
     va_st attr[NVN_VATTR_MAX]; int nattr; vs_st stream[16]; int nstream;
@@ -27,8 +29,32 @@ struct rp_state {
     float alpha_ref;
     int patch_size;
     uint8_t push[2][NVN2_PUSH_SLOTS][NVN2_PUSH_BYTES];
+    // 占 push_ver 前原有的 4 字节对齐空位，帧录中其余字段的偏移不变。只在大池用。
+    uint16_t tex_effective, samp_effective;
     uint64_t push_ver[2][NVN2_PUSH_SLOTS];
 };
+// 整池数组另留一格空槽给越界下标，布局还要再加一个表尾 dummy（count 是 uint16_t）。
+// max_id 是相对当前池起点的最高登记号，无登记为 -1。小池直接沿用声明容量，连编译键也不变。
+enum { RP_TEX_POOL_MAX = 65534, RP_SAMP_POOL_MAX = 4096 };
+static inline int rp_pool_overflow(int samp, int max_id) {
+    return max_id > (samp ? RP_SAMP_POOL_MAX : RP_TEX_POOL_MAX) - 2;
+}
+static inline uint16_t rp_pool_bucket(int samp, int max_id) {
+    if (samp) return RP_SAMP_POOL_MAX;
+    if (max_id <= 8190) return 8192;
+    if (max_id <= 16382) return 16384;
+    if (max_id <= 32766) return 32768;
+    return RP_TEX_POOL_MAX;
+}
+static inline int rp_tex_pool_len(const struct rp_state *s) {
+    return s->tex_pool_n < 0xffff ? s->tex_pool_n : s->tex_effective;
+}
+static inline int rp_samp_pool_len(const struct rp_state *s) {
+    return s->samp_pool_n < 0xffff ? s->samp_pool_n : s->samp_effective;
+}
+// 取程序前定下本笔绘制 / 派发的长度。返回是否改变，推演只改传入的副本。
+int rp_pool_lengths_refresh(struct rp_state *S);
+
 struct rp_target { p_scissor sc; int has_sc; };
 
 extern struct rp_state rp_S;

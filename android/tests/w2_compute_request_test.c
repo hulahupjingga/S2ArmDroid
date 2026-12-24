@@ -37,6 +37,15 @@ int main(void) {
     memcpy(identity,r.identity,32);
     puts(r.json);printf("canonical=");for(size_t i=0;i<r.canonical_bytes;i++)printf("%02x",r.canonical[i]);puts("");
     nvk_compute_request_release(&r);nvk_compute_request_release(&r);
+    // 回放已把声明容量换成有效池长。请求与身份必须同长，不能再把百万项声明送给编译器。
+    s.tex_pool_n=8192;s.samp_pool_n=4096;
+    CHECK(!PREP() && strstr(r.json,"\"textureArrayLength\":8192,\"samplerArrayLength\":4096"),
+          "CS effective lengths reach REQUEST");
+    uint8_t bucket[32]; memcpy(bucket,r.identity,32);nvk_compute_request_release(&r);
+    s.tex_pool_n=16384;
+    CHECK(!PREP() && memcmp(bucket,r.identity,32),"bucket step changes CS identity");nvk_compute_request_release(&r);
+    s.tex_pool_n=1048576;BAD("declared texture length must be resolved first");s.tex_pool_n=7;
+    s.samp_pool_n=65535;BAD("declared sampler length must be resolved first");s.samp_pool_n=9;
     // 计算源指令流偏移（与 graphics/tools/direct/dsh/Dsh.cs:149-155 同一口径）：
     //   · 79 56 34 12（计算 magic）头 + 0x30..0x100 零填充 → 指令从 +0x100 起；
     //   · 78 56 34 12（图形 magic）出现在计算源里 → 明确拒绝；

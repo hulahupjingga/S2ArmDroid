@@ -99,6 +99,7 @@ static void t_pool_scope_probe(void) {
 }
 
 // ---------- 平台替身 ----------
+static int g_pool_length_logs;
 static int g_red_lines; static char g_last_red[200];
 static int g_pf_red; static char g_pf_last[640];   // 图形管线失败分类的红行（rp_pfail_note）
 static int g_arena_truncated_lines;
@@ -112,7 +113,7 @@ static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型�
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
 static char g_rc_line[600]; static int g_rc_lines;   // 最近一行「[贴图回收]」常驻计数行
-void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "tex") && strstr(text, "[贴图回收]")) { g_rc_lines++; snprintf(g_rc_line, sizeof g_rc_line, "%s", text); } if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
+void nvn_plat_log(int level, const char *cls, const char *text) { if (text && strstr(text, "有效池长")) g_pool_length_logs++; if (cls && text && !strcmp(cls, "tex") && strstr(text, "[贴图回收]")) { g_rc_lines++; snprintf(g_rc_line, sizeof g_rc_line, "%s", text); } if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_reclaim_mb = -1;   // 用例设：开关 nvk_tex_reclaim_mb（主机贴图副本回收的余量门槛，-1 = 产品缺省）
 static int g_flag_pool_rb = -1;       // 用例设：开关 nvk_pool_read_build（读到才建，-1 = 产品缺省）
 static int g_flag_budget_pm = -1;     // 用例设：开关 nvk_tex_budget_permille（主机贴图副本回收的预算千分比，-1 = 产品缺省）
@@ -267,7 +268,10 @@ static int g_safepoints; void nvn_plat_safepoint(void) { g_safepoints++; }   // 
 static int g_q_enter, g_piece;
 void nvn_hle_queue_enter(void *q) { (void)q; g_q_enter++; }
 void nvn_hle_piece_begun(void) { g_piece++; }
-int nvn_dpool_base(const void *pool, int tex) { return (int)(uintptr_t)pool + (tex ? 0 : 1000); }
+static dpool_t g_test_pool;
+int nvn_dpool_base(const void *pool, int tex) {
+    return (pool == &g_test_pool ? (int)g_test_pool.off : (int)(uintptr_t)pool) + (tex ? 0 : 1000);
+}
 // 程序快照替身：宿主表默认没有快照；按阶段绑定的用例按需给出 stage_of / kok / nstage。
 static const prog_t *g_snap_prog;
 static uint8_t g_snap_ok;
@@ -4544,7 +4548,7 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
 // 每次绑表的记录（阶段、布局项号、表指针与它的种类 / 项数）：用例把 g_pool_bind_n 清零后读
-static struct { int st; uint32_t ent, kind, count; nvn_gpu_pool_table t; } g_pool_bind_log[16]; static int g_pool_bind_n;
+static struct { int st; uint32_t ent, kind, count; nvn_gpu_pool_table t; } g_pool_bind_log[17]; static int g_pool_bind_n;
 nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_gpu_pool_table t, nvn_gpu_err *err) {
     (void)c; (void)err; g_pool_binds++;
     if (t && t == g_pool_retired) {
@@ -4553,7 +4557,7 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
     }
     if (g_color_sample_test && st == NVN_GPU_SH_FS && ent == 0 && t && t->kind == NVN_GPU_POOL_IMAGE)
         g_color_image_table = t;
-    if (g_pool_bind_n < 16) {
+    if (g_pool_bind_n < 17) {
         g_pool_bind_log[g_pool_bind_n].st = (int)st; g_pool_bind_log[g_pool_bind_n].ent = ent; g_pool_bind_log[g_pool_bind_n].t = t;
         g_pool_bind_log[g_pool_bind_n].kind = t ? t->kind : 0; g_pool_bind_log[g_pool_bind_n].count = t ? t->count : 0; g_pool_bind_n++;
     }
@@ -12528,15 +12532,235 @@ static void t_compute_pool(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     rp_S.tex_pool_n = rp_S.samp_pool_n = 0; rp_S.samp_base = 0; nvn_be_unreg_tex_range(0, 8); nvn_be_set_tex_pool_n(0); pass_fresh(); res_fresh(); nvn_unimpl_reset();
 }
+#ifdef S2A_TEST_REPLAY_PERF
+int rp_test_peek_pool_step(void);
+#endif
+static void effective_pool_lifetime(void) {
+    pass_fresh();
+    const int base = 256;
+    const p_set_pool bind = {&g_test_pool};
+    g_test_pool.n = 65535;
+    tex_t a = mk_tex(88913, 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_reg_tex(base + 8191, &a, NULL);
+    const int logs = g_pool_length_logs;
+    int correct = 1;
+    for (int i = 0; i < 200; ++i) {
+        g_test_pool.off = i & 1 ? 0x20000 : base;
+        rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+        correct &= rp_tex_pool_len(&rp_S) == (i & 1 ? 8192 : 16384);
+    }
+    printf("pool alternating: 200 binds, %d bucket logs (expected 2)\n", g_pool_length_logs - logs);
+    CHECK(correct && g_pool_length_logs - logs == 2);
+    // 换走后撤单号，不退休整池；重新绑回仍有原水位。
+    nvn_be_unreg_tex_range(base + 8191, 1);
+    g_test_pool.off = base;
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    CHECK(rp_tex_pool_len(&rp_S) == 16384);
+
+    // 只在推演看到的第三个池不能占用真回放的水位。撤掉该号后第一次真绑应从空池起算。
+    g_test_pool.off = 0x30000;
+    nvn_be_reg_tex(0x30000 + 16383, &a, NULL);
+    struct rp_state peek = rp_S;
+    struct rp_target target = rp_R;
+    const int before = g_pool_length_logs;
+    peek.tex_base = 0x30000;
+    CHECK(rp_pool_lengths_refresh(&peek) && rp_tex_pool_len(&peek) == 32768);
+    CHECK(rp_tex_pool_len(&rp_S) == 16384 && g_pool_length_logs == before);
+    peek = rp_S;
+    rp_state_apply(&peek, &target, OP_SET_TEX_POOL, &bind, sizeof bind, NULL);
+    CHECK(rp_tex_pool_len(&peek) == 32768 && g_pool_length_logs == before);
+    nvn_be_unreg_tex_range(0x30000 + 16383, 1);
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    CHECK(rp_tex_pool_len(&rp_S) == 8192 && g_pool_length_logs == before + 1);
+
+    // 挤掉旧记录再绑回：从登记表恢复最高号，不混入相邻池。
+    nvn_be_reg_tex(0x30000 + 32767, &a, NULL);
+    for (int i = 0; i < 16; ++i)
+        CHECK(rp_pool_max_id(0, 0x40000 + i * 65536, 65535, RP_POOL_BIND) == -1);
+    CHECK(rp_pool_max_id(0, 0x30000, 65535, RP_POOL_BIND) == 32767);
+    rp_pool_lengths_refresh(&rp_S);
+    CHECK(rp_tex_pool_len(&rp_S) == 65534);
+    // 状态复位不改登记纪元。恢复一份旧的池长，首次刷新不能拿上一局的纪元跳过。
+    rp_state_reset();
+    rp_S.tex_base = 0x30000; rp_S.tex_pool_n = 65535; rp_S.tex_effective = 8192;
+    CHECK(rp_pool_lengths_refresh(&rp_S) && rp_tex_pool_len(&rp_S) == 65534);
+    pass_fresh();
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    CHECK(rp_tex_pool_len(&rp_S) == 8192);   // 会话重开，同址同容量不继承水位
+
+    // 登记表绝对上限：重复错误逐次计数，每类只报首行，不推进登记纪元。
+    const int red = g_red_lines;
+    const uint64_t gen = rp_tex_reg_gen();
+    samp_par sp = {0};
+    for (int i = 0; i < 2; ++i) {
+        nvn_be_reg_tex((1 << 20) + i, &a, NULL);
+        nvn_be_reg_samp((1 << 20) + i, &sp);
+    }
+    CHECK(nvn_unimpl_count("tex", "texture_registration_id_over_limit") == 2);
+    CHECK(nvn_unimpl_count("tex", "sampler_registration_id_over_limit") == 2);
+    CHECK(g_red_lines - red == 2 && rp_tex_reg_gen() == gen);
+    printf("pool registration limit: red=%d expected=2\n", g_red_lines - red);
+    pass_fresh();
+
+    // 固定登记纪元，每次只改长度。窗口内旧表仍然可用，窗口结束立即放掉。
+    const uint32_t lengths[] = {8192, 16384, 32768, 65534};
+    const char *why = NULL;
+    const int released = g_pool_releases;
+    nvn_be_sub_begin();
+    for (int i = 0; i < 4; ++i) {
+        rp_view_pin_begin();
+        CHECK(rp_pool_table(&g_fake_cmd, 0, base, lengths[i], NVN_TEXTURE_TARGET_2D + 1, 0, &why) && !why);
+        CHECK(g_pool_releases - released == (i ? i - 1 : 0));
+        rp_view_pin_end();
+        CHECK(g_pool_releases - released == i);
+    }
+    printf("pool step-up: released=%d expected=3\n", g_pool_releases - released);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+}
+static void *effective_pool_register(void *tex) {
+    const int ids[] = {8191, 16383, 32767};
+    for (int i = 0; i < 3; ++i) nvn_be_reg_tex((int)g_test_pool.off + ids[i], tex, NULL);
+    return NULL;
+}
+// 同一提交内连续绘制，中间只做登记。按手算边界给替身新布局，旧程序沿用或拿声明长度建表都会红。
+static void t_effective_pool(void) {
+    effective_pool_lifetime();
+    pass_fresh(); g_arena_used = 0; g_resolve_rc = g_cresolve_rc = 0;
+    nvn_be_sub_begin();
+    stream first = {0}; q_env(&first); dirty_exec(&first);
+    const int base = 256;
+    g_test_pool.n = 4096; g_test_pool.off = base;
+    const p_set_pool bind = {&g_test_pool};
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    tex_t a = mk_tex(88912, 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_set_tex_pool_n(1048576);
+    nvn_gpu_layout_ent *te = &g_fprog.ent[1][0];
+    g_fprog.nent[1] = 1;
+    *te = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX, .src_kind = NVN_RB_TEXP, .src_reg2 = UINT16_MAX, .access = NVN_GPU_ACC_R};
+    g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
+    const int ids[] = {-1, -1, 8190, 8191, 16382, 16383, 32766, 32767, 65532, -2};
+    const int want[] = {4096, 8192, 8192, 16384, 16384, 32768, 32768, 65534, 65534, 65534};
+    for (int i = 0; i < 10; i++) {
+        if (i == 1) { g_test_pool.n = 1048576; rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind); }
+        if (ids[i] >= 0) nvn_be_reg_tex(base + ids[i], &a, NULL);
+        if (ids[i] == -2) nvn_be_unreg_tex_range(base, 65534);
+        const int before = g_resolves, draws = g_gdraws;
+        te->count = (uint16_t)(want[i] + 1); g_pool_bind_n = 0;
+        stream next = {0}; q_draw(&next); dirty_exec(&next);
+        CHECK(rp_S.tex_pool_n == g_test_pool.n && rp_S.tex_base == base);
+        CHECK(g_gdraws == draws + 1 && g_pool_bind_n == 1 && g_pool_bind_log[0].count == (uint32_t)want[i]);
+        CHECK(g_resolves == before + (!i || want[i] != want[i - 1]));
+        printf("pool gfx: max=%d expected=%d bound=%u resolve=%d\n", ids[i], want[i],
+               g_pool_bind_n ? g_pool_bind_log[0].count : 0, g_resolves - before);
+    }
+    const p_dispatch one = {.x = 1, .y = 1, .z = 1};
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.ent[0][0] = *te; g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_2D + 1;
+    for (int i = 0; i < 2; ++i) {
+        const int id = i ? 70000 : 65533;
+        const int draws = g_gdraws, dispatches = g_ndisp, binds = g_pool_binds;
+        const int red = g_red_lines;
+        rp_dirty_all();
+        nvn_be_reg_tex(base + id, &a, NULL);
+        CHECK(g_red_lines == red);
+        g_fprog.nent[1] = g_cprog.nent[0] = 1;
+        stream bad = {0}; q_draw(&bad); dirty_exec(&bad);
+        rp_dispatch(&g_fake_cmd, &one, NULL);
+        CHECK(rp_tex_pool_len(&rp_S) == 65534 && g_gdraws == draws && g_ndisp == dispatches && g_pool_binds == binds);
+        CHECK(nvn_unimpl_count("draw", "texture_pool_id_overflow") == 2u * (i + 1));
+        g_fprog.nent[1] = g_cprog.nent[0] = 0;
+        rp_dirty_all();
+        stream good = {0}; q_draw(&good); dirty_exec(&good);
+        rp_dispatch(&g_fake_cmd, &one, NULL);
+        CHECK(g_gdraws == draws + 1 && g_ndisp == dispatches + 1 && g_pool_binds == binds);
+        printf("pool overflow max=%d: refused=%llu non-pool draw=%d dispatch=%d\n", id,
+               (unsigned long long)nvn_unimpl_count("draw", "texture_pool_id_overflow"), g_gdraws - draws, g_ndisp - dispatches);
+    }
+    // 整段退休只在下一次显式绑池时重置；复用同一段编号的新池不继承旧池越界。
+    nvn_be_unreg_tex_range(base, g_test_pool.n);
+    rp_pool_lengths_refresh(&rp_S);
+    CHECK(rp_tex_pool_len(&rp_S) == 65534 && rp_S.tex_pool_overflow);
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    CHECK(rp_tex_pool_len(&rp_S) == 8192 && !rp_S.tex_pool_overflow);
+    pthread_t th;
+    int started = pthread_create(&th, NULL, effective_pool_register, &a) == 0;
+    CHECK(started);
+    if (started) {
+        int last = 8192, monotonic = 1;
+        for (int i = 0; i < 100; ++i) {
+            rp_pool_lengths_refresh(&rp_S);
+            const int now = rp_tex_pool_len(&rp_S);
+            if (now < last) monotonic = 0;
+            last = now;
+            sched_yield();
+        }
+        pthread_join(th, NULL);
+        rp_pool_lengths_refresh(&rp_S);
+        CHECK(monotonic && rp_tex_pool_len(&rp_S) == 65534);
+    }
+    g_test_pool.off = 0x20000;
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    CHECK(rp_tex_pool_len(&rp_S) == 8192 && rp_S.tex_base == 0x20000);
+    g_test_pool.off = base;
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+
+    // 先登记再绑定，异池高号不得串入。计算先消费升档，图形仍须重取程序。
+    nvn_be_sub_begin();
+    g_test_pool.n = 65535;
+    nvn_be_reg_tex(base + 65535, &a, NULL);
+    nvn_be_reg_tex(base + 8191, &a, NULL);
+    rp_state_op(OP_SET_TEX_POOL, &bind, sizeof bind);
+    rp_state_op(OP_SET_SAMP_POOL, &bind, sizeof bind);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cprog.nent[0] = 2;
+    te = &g_cprog.ent[0][0];
+    *te = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX, .src_kind = NVN_RB_TEXP, .src_reg2 = UINT16_MAX, .count = 16385, .access = NVN_GPU_ACC_R};
+    g_cprog.dtt[0][0] = NVN_TEXTURE_TARGET_2D + 1;
+    g_cprog.ent[0][1] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SAMP, .src_kind = NVN_RB_SAMPP, .src_reg2 = UINT16_MAX, .count = 4097, .access = NVN_GPU_ACC_R};
+    const p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+    const int disp = g_ndisp, resolves = g_cresolves;
+    samp_par sp = {0};
+    nvn_be_reg_samp(base + 1000 + 4094, &sp);
+    g_pool_bind_n = 0; rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == disp + 1 && g_pool_bind_n == 2 && g_pool_bind_log[0].count == 16384 && g_pool_bind_log[1].count == 4096);
+    CHECK(rp_S.tex_pool_n == 65535 && rp_S.samp_pool_n == 65535);
+    rp_pso_dirty = 0;
+    nvn_be_reg_tex(base + 16383, &a, NULL);
+    CHECK(!rp_pso_dirty);
+#ifdef S2A_TEST_REPLAY_PERF
+    CHECK(rp_test_peek_pool_step() == 32768);
+#endif
+    struct rp_state preview = rp_S;
+    CHECK(rp_pool_lengths_refresh(&preview) && rp_tex_pool_len(&preview) == 32768);
+    CHECK(!rp_pso_dirty && rp_tex_pool_len(&rp_S) == 16384);
+    te->count = 32769;
+    g_pool_bind_n = 0; rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(rp_pso_dirty && g_ndisp == disp + 2 && g_cresolves == resolves + 2 && g_pool_bind_n == 2 && g_pool_bind_log[0].count == 32768);
+    te->count = 16385; g_pool_bind_n = 0; rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == disp + 2 && !g_pool_bind_n && nvn_unimpl_count("draw", "pool_length_mismatch") == 1);
+    te->count = 32769;
+    nvn_be_reg_samp(base + 1000 + 4095, &sp);
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == disp + 2 && nvn_unimpl_count("draw", "sampler_pool_id_overflow") == 1);
+    CHECK(rp_samp_pool_len(&rp_S) == 4096 && rp_S.samp_pool_overflow && !g_pool_bind_n);
+    g_cprog.nent[0] = 1;   // 只用贴图数组，不受采样器池越界影响。
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == disp + 3 && g_pool_bind_n == 1 && g_pool_bind_log[0].count == 32768);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+}
+
 static void t_compute_pool_lifetime(void) {
     pass_fresh();
-    const int targets[] = {NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP};
+    const int targets[] = {NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP,
+                           NVN_TEXTURE_TARGET_1D, NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY};
     rp_S.tex_base = 0;
     rp_S.tex_pool_n = 1;
     memset(&g_cprog, 0, sizeof g_cprog);
     g_cprog.is_compute = 1;
     g_cprog.sh[0] = &g_fsh[0];
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 17; i++) {
         g_cprog.ent[0][i] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX, .src_kind = NVN_RB_TEXP,
             .src_reg2 = UINT16_MAX, .count = 2, .access = NVN_GPU_ACC_R};
         g_cprog.dtt[0][i] = targets[i / 3] + 1;
@@ -12545,22 +12769,22 @@ static void t_compute_pool_lifetime(void) {
     p_dispatch dp = {.x = 1, .y = 1, .z = 1};
     nvn_be_sub_begin();
     int dispatched = g_ndisp, created = g_pool_creates, released = g_pool_releases;
-    g_cprog.nent[0] = 8;
+    g_cprog.nent[0] = 16;
     rp_dispatch(&g_fake_cmd, &dp, NULL);
-    CHECK(g_ndisp == dispatched + 1 && g_pool_creates == created + 8 && g_pool_releases == released);
+    CHECK(g_ndisp == dispatched + 1 && g_pool_creates == created + 16 && g_pool_releases == released);
 
-    // 第九项需要新表，淘汰本笔前八项中的一张；九项都须可绑定，淘汰表收尾只放一次。
-    g_cprog.nent[0] = 9;
+    // 第十七项需要新表，淘汰本笔前十六项中的一张；十七项都须可绑定，淘汰表收尾只放一次。
+    g_cprog.nent[0] = 17;
     g_pool_track_retire = 1;
     g_pool_bind_retired = 0;
     g_pool_bind_n = 0;
     rp_dispatch(&g_fake_cmd, &dp, NULL);
     g_pool_track_retire = 0;
-    printf("pool snapshot lifetime: dispatch=%d bind=%d stale=%d retired=%d expected=1/9/0/1\n",
+    printf("pool snapshot lifetime: dispatch=%d bind=%d stale=%d retired=%d expected=1/17/0/1\n",
            g_ndisp - dispatched - 1, g_pool_bind_n, g_pool_bind_retired, g_pool_releases - released);
     CHECK(g_ndisp == dispatched + 2);
-    CHECK(g_pool_bind_n == 9 && g_pool_bind_retired == 0);
-    CHECK(g_pool_creates == created + 9 && g_pool_releases == released + 1 && g_pool_retired);
+    CHECK(g_pool_bind_n == 17 && g_pool_bind_retired == 0);
+    CHECK(g_pool_creates == created + 17 && g_pool_releases == released + 1 && g_pool_retired);
     free(g_pool_retired);
     g_pool_retired = NULL;
     nvn_be_sub_commit();
@@ -12570,10 +12794,11 @@ static void t_compute_pool_lifetime(void) {
 static void t_pool_snapshot_owner(void) {
     pass_fresh();
     nvn_be_sub_begin();
-    const int targets[] = {NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP};
+    const int targets[] = {NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP,
+                           NVN_TEXTURE_TARGET_1D, NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY};
     const int released = g_pool_releases, pending = rp_view_pin_pending();
     rp_view_pin_begin();
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 17; i++) {
         const char *why = NULL;
         CHECK(rp_pool_table(&g_fake_cmd, 0, 0, 1, targets[i / 3] + 1, i % 3, &why) && !why);
     }
@@ -16933,6 +17158,11 @@ int main(int argc, char **argv) {
         printf("pool tbuf: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--effective-pool")) {
+        t_effective_pool();
+        printf("effective pool: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--pool-snapshot-lifetime")) {
         t_compute_pool_lifetime();
         t_pool_snapshot_owner();
@@ -17290,6 +17520,7 @@ int main(int argc, char **argv) {
     CASE(t_gs_bind); CASE(t_tessellation); CASE(t_ub_fill_async); CASE(t_ub_fill_steal_all); CASE(t_ub_fill_hot_predictor); CASE(t_storage_null_binding); CASE(t_storage_sync_before_pass); CASE(t_vtx_store_war); CASE(t_stage_dropped_clears_binds); CASE(t_gmem_lookup); CASE(t_sbuf_window); CASE(t_sbuf_past_pool_end);
     CASE(t_graphics_high_slots);
     CASE(t_graphics_pool);
+    CASE(t_effective_pool);
     CASE(t_tbuf_replay);
     CASE(t_tbufu_replay);
     CASE(t_image_tbuf_replay);

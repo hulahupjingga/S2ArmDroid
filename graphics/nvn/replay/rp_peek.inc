@@ -364,6 +364,9 @@ static void pk_walk(struct pk_walk *k, const uint8_t *p) {
 // 走一段（新起或接着截断处），收尾：截断在排队提交中途的记下接着推的位置，那次提交不算推过
 static void pk_go(struct pk_walk *k, const uint8_t *p, uint64_t t0, uint64_t budget) {
     k->deadline = t0 + budget; k->cut = 0; k->kicks = 0; k->fetches = 0;
+    // 提交之间可能只有登记、没有再绑池。首笔取程序前也要在推演副本上更新有效池长。
+    if ((k->S.tex_pool_n >= 0xffff || k->S.samp_pool_n >= 0xffff) && rp_pool_lengths_refresh(&k->S))
+        k->dirty |= RP_CHG_PIPE;
     pk_walk(k, p);
     k->resumable = 0;
     if (k->cut) {
@@ -376,6 +379,14 @@ static void pk_go(struct pk_walk *k, const uint8_t *p, uint64_t t0, uint64_t bud
     g_pkt.runs++; g_pkt.ns += dt; if (dt > g_pkt.ns_max) g_pkt.ns_max = dt;
     if (k->kicks || k->fetches) g_pk_use_until = rp_fu_now() + 2 * PK_WINDOW_NS;
 }
+#ifdef S2A_TEST_REPLAY_PERF
+// 模拟推演续走时没有新命令：只检验 pk_go 在走第一条记录前刷新副本并重新立脏。
+int rp_test_peek_pool_step(void) {
+    struct pk_walk k = {.S = rp_S, .qloaded = 1};
+    pk_go(&k, NULL, rp_fu_now(), PK_BUDGET_SUB_NS);
+    return k.dirty & RP_CHG_PIPE ? rp_tex_pool_len(&k.S) : 0;
+}
+#endif
 static void pk_run_ex(const uint8_t *at, const uint8_t *const *conts, int depth, const uint64_t *rest, int nrest, uint64_t budget, int skip_first) {
     const uint64_t t0 = rp_fu_now();
     struct pk_walk *k = &g_pk;

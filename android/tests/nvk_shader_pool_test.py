@@ -1143,7 +1143,9 @@ void main() {{
         sys.stderr.write(result.stderr)
         return result.returncode
 
-    if len(sys.argv) == 6 and sys.argv[1] in ('--emit-high-slot', '--execute-high-slot', '--emit-reuse-texture', '--emit-reuse-rt', '--emit-reuse-inactive', '--emit-real', '--emit-real-tbuf', '--execute-tbuf', '--emit-compute-tbuf', '--execute-compute-tbuf', '--reject-graphics-tbufu', '--reject-compute-tbufu'):
+    if len(sys.argv) == 6 and sys.argv[1] in ('--emit-effective-pool', '--execute-effective-pool',
+                                             '--emit-effective-cs', '--execute-effective-cs',
+                                             '--emit-high-slot', '--execute-high-slot', '--emit-reuse-texture', '--emit-reuse-rt', '--emit-reuse-inactive', '--emit-real', '--emit-real-tbuf', '--execute-tbuf', '--emit-compute-tbuf', '--execute-compute-tbuf', '--reject-graphics-tbufu', '--reject-compute-tbufu'):
         result = run('emit-real', original, args=sys.argv[1:])
         sys.stdout.write(result.stdout); sys.stderr.write(result.stderr)
         return result.returncode
@@ -1262,9 +1264,9 @@ void main() {{
              'if (0 && !shader_texture_pool_ready()) return -1;', 2, 'expected accounting=texture_pool_over_limit'),
             ('wrong-gfx-length', 'in.texture_array_length = s->tex_pool_n;',
              'in.texture_array_length = 1;', 1, 'gfx n=7 request retains exact capacity'),
-            ('wrong-cs-length', 'st_->tex_pool_n = (uint32_t)S->tex_pool_n;',
+            ('wrong-cs-length', 'st_->tex_pool_n = (uint32_t)rp_tex_pool_len(S);',
              'st_->tex_pool_n = 1;', 1, 'cs n=7 request retains exact capacity'),
-            ('wrong-identity', 'id.texture_array_length = (uint32_t)rp_S.tex_pool_n;',
+            ('wrong-identity', 'id.texture_array_length = (uint32_t)rp_tex_pool_len(&rp_S);',
              'id.texture_array_length = 1;', 1, 'rebind changes request and identity'),
             ('drop-debug-log', 'nvn_plat_flag("nvk_texpool_log", 0)',
              '(0 && nvn_plat_flag("nvk_texpool_log", 0))', 1, 'debug one line records first bound value'),
@@ -1298,7 +1300,7 @@ void main() {{
              '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m & 0); }', 1, 'changed CS constant-buffer use recompiles'),
             ('cs-unaligned-omitted', 'S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
              'S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
-            ('cs-pool-omitted', 'MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tex_base);',
+            ('cs-pool-omitted', 'MIX(rp_tex_pool_len(S)); MIX(rp_samp_pool_len(S)); MIX(S->tex_base);',
              'MIX(0);', 1, 'CS pool size update recompiles'),
             ('cs-combined-omitted', 'MIX(combined_fact_sig(S, 5));', '(void)0;', 1, 'changed CS texture fact recompiles'),
             ('cs-separate-omitted', 'MIX(sep_fact_sig(S, 5));', '(void)0;', 1, 'changed CS separate texture fact recompiles'),

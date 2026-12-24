@@ -114,3 +114,27 @@ subprocess.run(['dotnet', 'run', '--no-build', '-c', 'Release', '--project', str
 subprocess.run([sys.executable, str(root/'android/tests/nvk_shader_pool_test.py'), '--execute-high-slot',
                 str(out/'profile.json'), closure, str(high), str(compiled/'program.json')], check=True)
 print('PASS: original Maxwell TEX c2 word 72 -> real producer/compiler/parser -> FS combined slot 32')
+
+# 从片段输入取动态句柄，强制编译器生成整池数组。声明百万项时仍须能编译并载回含尾槽的布局。
+pool = out / 'effective-pool'
+pool.mkdir()
+(pool/'vs.bin').write_bytes(vs)
+load_handle = 0xefd8000000000000 | (0xff << 39) | (0x90 << 20) | (7 << 16) | (0xff << 8) | 4
+bindless = 0xde80000000000000 | (7 << 16) | (2 << 28) | (15 << 31) | (4 << 20) | (2 << 8)
+fragment = guest(True, [load_handle, fadd(2, 0.5), fadd(3, 0.5), bindless])
+fragment[25] = 0xaa
+(pool/'fs.bin').write_bytes(fragment)
+# 计算阶段从共享内存读句柄，把采样值写回共享内存。这里采样器也绑定大池。
+lds = 0xef48000000000000 | (4 << 48) | (7 << 16) | (0xff << 8) | 4
+sts = 0xef58000000000000 | (4 << 48) | (0x10 << 20) | (7 << 16) | (0xff << 8)
+(pool/'cs.bin').write_bytes(guest(False, [lds, fadd(2, 0.5), fadd(3, 0.5), bindless, sts])[0x50:])
+producer = [sys.executable, root/'android/tests/nvk_shader_pool_test.py']
+inputs = [out/'profile.json', closure, pool]
+for mode, sampler_len in [('effective-pool', 9), ('effective-cs', 4096)]:
+    request = pool/(mode + '.json')
+    compiled = pool/mode
+    subprocess.run([*producer, '--emit-' + mode, *inputs, request], check=True)
+    program = json.loads(request.read_text())['program']
+    assert (program['textureArrayLength'], program['samplerArrayLength']) == (8192, sampler_len)
+    dotnet_chain.run(cli, ['compile', '--request', request, '--output', compiled], out)
+    subprocess.run([*producer, '--execute-' + mode, *inputs, compiled/'program.json'], check=True)

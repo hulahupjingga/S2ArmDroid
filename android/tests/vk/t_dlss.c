@@ -127,7 +127,12 @@ nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, 
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn){(void)pb;(void)pn;return rp_samp_for_tex(sid,tid);}
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 uint32_t rp_fmt_caps(uint32_t f){return nvn_gpu_format_caps(f);}
-uint64_t rp_tex_reg_gen(void){return 1;}uint64_t rp_tex_fact_sig(const uint64_t *h,int n,int b,int c){(void)h;(void)n;(void)b;(void)c;return 0;}
+uint64_t rp_tex_reg_gen(void){return 1;}
+int rp_pool_max_id(int samp, int base, int n, enum rp_pool_query query) {
+    (void)samp; (void)base; (void)n; (void)query;
+    return -1;
+}
+uint64_t rp_tex_fact_sig(const uint64_t *h,int n,int b,int c){(void)h;(void)n;(void)b;(void)c;return 0;}
 int rp_tex_debug_state(uint64_t s){(void)s;return 0;}
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s){(void)s;return NULL;}
 static p_set_rt target;

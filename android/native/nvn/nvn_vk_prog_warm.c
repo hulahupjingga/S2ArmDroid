@@ -670,9 +670,10 @@ int nvk_prog_warm_load(void) {
             memcpy(s.rec.identity, now_id, 32);
             remapped++;
         }
+        // 计算和图形的预编库都按规范输入里的有效池长特化整池数组。
+        s.rec.texture_array_length = dec->id.texture_array_length;
+        s.rec.sampler_array_length = dec->id.sampler_array_length;
         if (s.rec.stage_mask != 32u) {
-            s.rec.texture_array_length = dec->id.texture_array_length;
-            s.rec.sampler_array_length = dec->id.sampler_array_length;
             s.rec.draw.topology = nvk_topology_from_name(dec->gfx.topology);
             for (unsigned j = 0; j < 8; j++)
                 nvk_warm_output_type(&s.rec.draw, j, dec->gfx.fragment_output_types[j]);

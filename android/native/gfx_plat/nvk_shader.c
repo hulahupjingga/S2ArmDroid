@@ -902,7 +902,7 @@ static void array_unsupported(const char *why) {
 }
 
 // 编译器 DirectProgram 的 program.textureArrayLength 合同：1..1048576。
-// 不修改池值；零/负数是没有有效绑定，超限的真实值必须留在错误里。
+// 这里只校验声明容量。现编和出库都用封顶的有效长度，实际绑定整池数组时才由回放判最高号。
 static int shader_texture_pool_ready(void) {
     const int n = rp_S.tex_pool_n;
     if (n > 0 && !g_texpool_logged) {
@@ -4219,7 +4219,7 @@ static uint64_t input_sig(const struct rp_state *S, const struct rp_shader_req *
         }
         MIX(m);
     }
-    MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tf_on); MIX(S->tex_base);
+    MIX(rp_tex_pool_len(S)); MIX(rp_samp_pool_len(S)); MIX(S->tf_on); MIX(S->tex_base);
     if (with_tex_facts) {
         MIX(combined_fact_sig(S, 0));
         if (!canon || (stages & 2u)) MIX(combined_fact_sig(S, 1));
@@ -4638,7 +4638,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     id.source_present = (uint8_t)((1u << source_count) - 1);
     memcpy(id.ubo_use, f->ubo_use, sizeof id.ubo_use);
     memcpy(id.ubo_bytes, f->ubo_bytes, sizeof f->ubo_bytes);
-    id.texture_array_length = (uint32_t)rp_S.tex_pool_n; id.sampler_array_length = (uint32_t)rp_S.samp_pool_n; id.transform_feedback_enabled = rp_S.tf_on;
+    id.texture_array_length = (uint32_t)rp_tex_pool_len(&rp_S); id.sampler_array_length = (uint32_t)rp_samp_pool_len(&rp_S); id.transform_feedback_enabled = rp_S.tf_on;
     id.gfx = &f->gfx; id.textures = f->tex; id.texture_count = f->ntex;
     static uint8_t idbuf[S2A_INPUT_IDENTITY_MAX]; size_t idlen = 0; uint8_t sha[32];
     if (s2a_input_identity_encode(&id, idbuf, sizeof idbuf, &idlen)) { nvn_unimpl("shader", "identity_encode_failed", NULL); return -1; }
@@ -5001,7 +5001,7 @@ static uint64_t compute_input_sig(const struct rp_state *S, const struct s2a_dir
         if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）
     } MIX(m); }
     { int un = 0; for (int i = 0; i < 16; i++) if (S->ssbo[5][i].addr && pc->storage_buffer_offset_alignment && S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un); MIX(pc->storage_buffer_offset_alignment); }
-    MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tex_base);
+    MIX(rp_tex_pool_len(S)); MIX(rp_samp_pool_len(S)); MIX(S->tex_base);
     MIX(combined_fact_sig(S, 5)); MIX(sep_fact_sig(S, 5));
     { uint32_t m = 0; for (int i = 0; i < 8; i++) if (S->img[5][i]) m |= 1u << i; MIX(m); MIX(rp_tex_fact_sig(S->img[5], 8, S->tex_base, S->tex_pool_n)); }   // 图像事实（同请求：只出已绑的槽）
     if (g_ubo_need_n) MIX(ubo_fact_sig(S, 5));   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）：学过坐标的计算着色器，句柄指向的贴图换了事实就要换键；没学过任何坐标时一步不多走
@@ -5080,7 +5080,8 @@ static int cs_request_build(const struct rp_state *S, const struct s2a_direct_co
         m |= 1u << i;
         if (lm >> i & 1u) st_->ubo_bytes[i] = ubo_len_bytes(S, 5, i);   // 同图形：只有学过的槽（见 ubo_len_mask）
     } st_->ubo_use[5] = m << 3; }   // 用户常量缓冲从 c3 起
-    st_->tex_pool_n = (uint32_t)S->tex_pool_n; st_->samp_pool_n = (uint32_t)S->samp_pool_n; st_->tex_pool_seen = S->tex_pool_n > 0; st_->samp_pool_seen = S->samp_pool_n > 0; st_->tex_pool_base = S->tex_base;
+    st_->tex_pool_n = (uint32_t)rp_tex_pool_len(S); st_->samp_pool_n = (uint32_t)rp_samp_pool_len(S);
+    st_->tex_pool_seen = S->tex_pool_n > 0; st_->samp_pool_seen = S->samp_pool_n > 0; st_->tex_pool_base = S->tex_base;
     // 贴图事实：计算阶段的 32 个组合槽，取法同图形（没绑过的槽读作池里的第 0 项）
     // 168 = 32 组合 + 128 分离 + 8 图像；再留 UBO_NEED_COORDS 项给句柄在用户常量缓冲里的贴图（ubo_need_learn 学到的坐标，每份着色器至多 UBO_NEED_COORDS 个）
     struct s2a_compile_texture_src *const tex = b->tex; char (*const tfmt)[S2A_TEX_FORMAT_MAX] = b->tfmt, (*const tsmp)[S2A_TEX_SAMPLER_MAX] = b->tsmp; int ntex = 0;
@@ -5200,7 +5201,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         // 出包预编库：口径同图形那条（跨局缓存之后、现编之前；同一句柄、同一张不可用表）。键 = 计算阶段 8 字节控制键 rp_S.skey[5]
         struct entry *lpe = NULL;
         if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, 0, 0, &pc, &bytes, &len,
-                                    (uint32_t)rp_S.tex_pool_n, (uint32_t)rp_S.samp_pool_n, NULL)) {
+                                    rb.st.tex_pool_n, rb.st.samp_pool_n, NULL)) {
             lpe = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 1);
             free(bytes); bytes = NULL; len = 0;
             if (lpe) lpe->prog.lib_sourced = 1;
@@ -5308,7 +5309,7 @@ static int peek_identity(const struct rp_state *S, const struct rp_shader_req *q
     }
     memcpy(id->ubo_use, f->ubo_use, sizeof id->ubo_use);
     memcpy(id->ubo_bytes, f->ubo_bytes, sizeof f->ubo_bytes);   // 源是 [RP_PROG_STAGES][16]，比身份里的 [6][16] 少一行：按源的大小拷（同 resolve_candidate），多拷会把 f->img 读进身份
-    id->texture_array_length = (uint32_t)S->tex_pool_n; id->sampler_array_length = (uint32_t)S->samp_pool_n; id->transform_feedback_enabled = S->tf_on;
+    id->texture_array_length = (uint32_t)rp_tex_pool_len(S); id->sampler_array_length = (uint32_t)rp_samp_pool_len(S); id->transform_feedback_enabled = S->tf_on;
     id->gfx = &f->gfx; id->textures = f->tex; id->texture_count = f->ntex;
     if (s2a_input_identity_encode(id, idbuf, S2A_INPUT_IDENTITY_MAX, idlen)) return -1;
     sha256(idbuf, *idlen, sha);
@@ -5682,7 +5683,7 @@ static void peek_subs_dispatch(const struct peek_sub *subs, int n, int ok, uint6
 static struct cs_req_buf g_peek_crb;   // 提交线程独占（推演在回放线程上，与 resolve_compute_slow 的那份分开）
 int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx,
                            rp_cs_claim_fn claim) {
-    if (!S || !done || !(S->skey_ok >> 5 & 1) || S->tex_pool_n <= 0 || shader_enter()) return -1;
+    if (!S || !done || !(S->skey_ok >> 5 & 1) || S->tex_pool_n <= 0 || S->tex_pool_n > 1048576 || shader_enter()) return -1;
     int rc = -1, have_rq = 0; struct nvk_prog_rec *rec = NULL;
     static struct nvk_compute_request rq;
     struct s2a_direct_compile_context pc; memset(&pc, 0, sizeof pc);
@@ -5713,7 +5714,7 @@ int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, con
     memcpy(rec->identity, ident, 32); rec->stage_mask = 32u; memcpy(rec->keys[0], S->skey[5], 8);
     if (c1n) { memcpy(rec + 1, c1, c1n); (void)rec_c1_put(rec, 0, (const uint8_t *)(rec + 1), c1n); }
     { const int un = cs_unaligned(S, &pc); rec->lp_ok = 2; rec->lp_ssbo_window = (uint8_t)un; }   // 同真派发取库的状态（对齐 / 窗口补偿）
-    rec->texture_array_length = (uint32_t)S->tex_pool_n; rec->sampler_array_length = (uint32_t)S->samp_pool_n;
+    rec->texture_array_length = (uint32_t)rp_tex_pool_len(S); rec->sampler_array_length = (uint32_t)rp_samp_pool_len(S);
     struct nvk_compute_request *crq = NULL;   // 程序不在手：请求（源快照钉 + 请求原文）整份交给后台，库里取不到就在那边现编（nvk_peek_live，同图形）
     if (have_rq && !e && peek_live() && (crq = malloc(sizeof *crq))) { memcpy(crq, &rq, sizeof rq); memset(&rq, 0, sizeof rq); have_rq = 0; }
     if (!pf_push((struct peek_fetch_job){NULL, rec, crq, epoch, -1, done, ctx}, &g_pfc_full)) { rec = NULL; crq = NULL; rc = 0; }

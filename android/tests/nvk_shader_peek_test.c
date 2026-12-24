@@ -14,6 +14,7 @@
 #include <string.h>
 #include "nvn_backend.h"
 #include "rp_state.h"
+#include "rp_res.h"
 #include "rp_shader.h"
 #include "nvn_plat.h"
 
@@ -24,6 +25,10 @@ static int g_checks, g_fail;
 struct rp_state rp_S; struct rp_target rp_R; uint64_t rp_tex_sep_gen[6]; uint8_t rp_ubo_facts_live;
 static uint64_t g_rg = 1; static int g_fact_calls;
 uint64_t rp_tex_reg_gen(void) { return g_rg; }
+int rp_pool_max_id(int samp, int base, int n, enum rp_pool_query query) {
+    (void)samp; (void)base; (void)n; (void)query;
+    return -1;
+}
 static uint64_t fact_sig(const uint64_t *h, int n, int base, int pn) {
     uint64_t x = 1469598103934665603ull ^ (uint64_t)(uint32_t)base ^ ((uint64_t)(uint32_t)pn << 32);
     for (int i = 0; i < n; i++) { x ^= h[i]; x *= 1099511628211ull; }

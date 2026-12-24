@@ -1,5 +1,6 @@
 // 状态类命令的落地（对齐 nvn_mtl.m state_op @10374、state_reset @7222、bind_stages @7177、bb_fresh / bh_fresh @6478）。
 #include "rp_state.h"
+#include "rp_res.h"
 #include "rp_shader.h"
 #include "nvn_plat.h"
 #include "nvn_unimpl.h"
@@ -44,10 +45,40 @@ int rp_shader_stage_key_of(const struct rp_state *S, unsigned st, uint8_t key[8]
 uint32_t rp_shader_graphics_stages(void) { return rp_shader_graphics_stages_of(&rp_S); }
 int rp_shader_stage_key(unsigned st, uint8_t key[8]) { return rp_shader_stage_key_of(&rp_S, st, key); }
 
+// 只在有大池且登记纪元变化时取锁。先读纪元再取最高号，并发的新登记最晚下一笔可见。
+// 图形和计算共用这份快照；即使是派发先消费升档，也要让下一笔绘制重取程序。
+static uint64_t g_pool_gen;
+static int pool_length_update(struct rp_state *S, int samp, enum rp_pool_query query) {
+    const int n = samp ? S->samp_pool_n : S->tex_pool_n;
+    const int base = samp ? S->samp_base : S->tex_base;
+    uint16_t *len = samp ? &S->samp_effective : &S->tex_effective;
+    const int max_id = rp_pool_max_id(samp, base, n >= 0xffff ? n : 0, query);
+    const uint16_t next = n >= 0xffff ? rp_pool_bucket(samp, max_id) : 0;
+    uint8_t *overflow = samp ? &S->samp_pool_overflow : &S->tex_pool_overflow;
+    const int over = n >= 0xffff && rp_pool_overflow(samp, max_id);
+    const int changed = *len != next || *overflow != over;
+    *len = next; *overflow = over;
+    return changed;
+}
+int rp_pool_lengths_refresh(struct rp_state *S) {
+    const int live = S == &rp_S;
+    if (live) {
+        const uint64_t gen = rp_tex_reg_gen();
+        if (gen == g_pool_gen) return 0;
+        g_pool_gen = gen;
+    }
+    const enum rp_pool_query query = live ? RP_POOL_REFRESH : RP_POOL_PEEK;
+    int changed = 0;
+    if (S->tex_pool_n >= 0xffff) changed |= pool_length_update(S, 0, query);
+    if (S->samp_pool_n >= 0xffff) changed |= pool_length_update(S, 1, query);
+    if (live && changed) { rp_pso_dirty = 1; args_dirty_all(); ver_all_tex(); }
+    return changed;
+}
+
 // 变换反馈状态代号：进程内单调（rp_state_reset 清零 rp_S 后也不会和清零前记下的代号撞上）
 static uint64_t g_tf_gen_ctr;
 void rp_state_reset(void) {
-    ubo_dirty_split = -1;
+    ubo_dirty_split = -1; g_pool_gen = UINT64_MAX;
     memset(rp_args_ubo, 0, sizeof rp_args_ubo);
     memset(&rp_S, 0, sizeof rp_S); memset(&rp_R, 0, sizeof rp_R); ver_all_tex(); for (int i = 0; i < 6; i++) { VER(ubo[i]); VER(ssbo[i]); VER(img[i]); } VER(vbuf); VER(dyn); for (int i = 0; i < 6; i++) rp_tex_sep_gen[i]++;
     for (int i = 0; i < 8; i++) rp_S.blend[i] = (blend_st){.target = (unsigned)i, .src_rgb = NVN_BLEND_FUNC_ONE, .dst_rgb = NVN_BLEND_FUNC_ZERO, .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO, .eq_rgb = NVN_BLEND_EQUATION_ADD, .eq_a = NVN_BLEND_EQUATION_ADD};
@@ -213,8 +244,12 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
             return 1; }
         case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: { int tex = op == OP_SET_TEX_POOL, b = nvn_dpool_base(((const p_set_pool *)a)->pool, tex);
             if (b != (tex ? S->tex_base : S->samp_base)) { if (tex) S->tex_base = b; else S->samp_base = b; ARGS_ALL(); LIVE(ver_all_tex()); }
-            { const dpool_t *dp = ((const p_set_pool *)a)->pool; int n = dp ? dp->n : 0;
-              if (tex) { if (S->tex_pool_n != n) { S->tex_pool_n = n; PSO_DIRTY(); LIVE(ver_all_tex()); } } else if (S->samp_pool_n != n) { S->samp_pool_n = n; PSO_DIRTY(); LIVE(ver_all_tex()); } }   // 池容量是着色器编译事实
+            const dpool_t *dp = ((const p_set_pool *)a)->pool;
+            int *declared = tex ? &S->tex_pool_n : &S->samp_pool_n;
+            const int old = *declared, n = dp ? dp->n : 0;
+            *declared = n;
+            const int step = (old >= 0xffff || n >= 0xffff) && pool_length_update(S, !tex, live ? RP_POOL_BIND : RP_POOL_PEEK);
+            if (old != n || step) { PSO_DIRTY(); LIVE(ver_all_tex()); }
             return 1; }
         case OP_BIND_PROGRAM: state_bind_program(S, live, chg, a, size); return 1;
         case OP_BIND_STATE: {

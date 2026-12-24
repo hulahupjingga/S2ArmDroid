@@ -2223,7 +2223,10 @@ static const char *pool_table_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     const int sp = e->src_kind == NVN_RB_SAMPP;
     const uint32_t pn = e->count ? (uint32_t)e->count - 1 : 0;
     if (row < 0 || i >= RP_PROG_ENT_MAX) return "pool_table_unresolved";
-    if (pn != (uint32_t)(sp ? rp_S.samp_pool_n : rp_S.tex_pool_n)) return "pool_length_mismatch";
+    // 现编与出库共用封顶的布局。只拒绝实际使用越界池数组的这一笔，不影响另一种池或单槽。
+    if (sp ? rp_S.samp_pool_overflow : rp_S.tex_pool_overflow)
+        return sp ? "sampler_pool_id_overflow" : "texture_pool_id_overflow";
+    if (pn != (uint32_t)(sp ? rp_samp_pool_len(&rp_S) : rp_tex_pool_len(&rp_S))) return "pool_length_mismatch";
     if (!sp) {   // 读整池贴图却不写已读标记的程序（离线库编的）：回收看不见它读谁，组表里的贴图按老规矩钉住（rp_res.c rp_pool_unmarked_note）
         const nvn_gpu_layout_ent *es = rp_prog_ent(pg, pi); int marked = 0;
         for (uint32_t k = 0; k < pg->nent[pi] && k < RP_PROG_ENT_MAX && !marked; k++) marked = es[k].src_kind == NVN_RB_PMARK;
@@ -3289,6 +3292,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
         rst_rewrite = rst_rv != ones;
     }
     if (rst_rewrite && ind) { skip("indirect_restart_index_not_all_ones", rec); return; }
+    if (rp_S.tex_pool_n >= 0xffff || rp_S.samp_pool_n >= 0xffff) rp_pool_lengths_refresh(&rp_S);
     if (prim != g_prim || quads != g_quads) { g_prim = prim; g_quads = quads; rp_pso_dirty = 1; }
     // 窗口原点、光栅翻转和近裁模式都在状态块之外。近裁模式还会改变着色器变体，须在程序复用前检查。
     const int clip_neg1 = !rp_depth_zero();
@@ -3693,8 +3697,8 @@ afbc_draw_rebind:;
         rp_sample_pin_begin(&prebind_stamp);
         reuse = g_prebind.cmd == c && g_prebind.prog == g_prog && !prebind_stamp.blocked &&
             g_prebind.cpu_write == prebind_cpu_write && g_prebind.tex_base == rp_S.tex_base &&
-            g_prebind.samp_base == rp_S.samp_base && g_prebind.tex_n == rp_S.tex_pool_n &&
-            g_prebind.samp_n == rp_S.samp_pool_n && !memcmp(&g_prebind.stamp, &prebind_stamp, sizeof prebind_stamp);
+            g_prebind.samp_base == rp_S.samp_base && g_prebind.tex_n == rp_tex_pool_len(&rp_S) &&
+            g_prebind.samp_n == rp_samp_pool_len(&rp_S) && !memcmp(&g_prebind.stamp, &prebind_stamp, sizeof prebind_stamp);
     } else rp_view_pin_begin();
     // 中断、切换现编程序或关闭诊断开关的这一笔不会发布取了一半的槽。
     g_prebind.cmd = NULL;
@@ -4331,7 +4335,7 @@ draw_done:
         if (valid) {
             g_prebind.cmd = c; g_prebind.prog = g_prog; g_prebind.stamp = prebind_stamp;
             g_prebind.cpu_write = prebind_cpu_write; g_prebind.tex_base = rp_S.tex_base; g_prebind.samp_base = rp_S.samp_base;
-            g_prebind.tex_n = rp_S.tex_pool_n; g_prebind.samp_n = rp_S.samp_pool_n;
+            g_prebind.tex_n = rp_tex_pool_len(&rp_S); g_prebind.samp_n = rp_samp_pool_len(&rp_S);
         }
     } else rp_view_pin_end();
     return;
@@ -5187,6 +5191,7 @@ void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     rp_perf_add(RP_PERF_DISP_N, 1);   // 派发次数（其余命令里最贵的一项，看它到底多少次）
     const uint64_t t_disp0 = tm ? dt_now() : 0;
     if (!dp->ind && (dp->x <= 0 || dp->y <= 0 || dp->z <= 0)) return;   // 0 组：空操作
+    if (rp_S.tex_pool_n >= 0xffff || rp_S.samp_pool_n >= 0xffff) rp_pool_lengths_refresh(&rp_S);
     if (tensor_take(c)) return;   // 张量核网络的一层：取程序（现编 / 出库编译）与建管线之前就认出、不派发（rp_tensor.inc）
     const struct rp_prog *pg = NULL;
     { const uint64_t sh0 = tm ? dt_now() : 0;

@@ -103,7 +103,12 @@ nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }
 int rp_tex_snap_by_id(int i,tex_t *t,view_t *v,int *h){(void)i;(void)t;(void)v;(void)h;return 0;}
-uint64_t rp_tex_reg_gen(void){return 1;}uint64_t rp_tex_fact_sig(const uint64_t *h,int n,int b,int c){(void)h;(void)n;(void)b;(void)c;return 0;}
+uint64_t rp_tex_reg_gen(void){return 1;}
+int rp_pool_max_id(int samp, int base, int n, enum rp_pool_query query) {
+    (void)samp; (void)base; (void)n; (void)query;
+    return -1;
+}
+uint64_t rp_tex_fact_sig(const uint64_t *h,int n,int b,int c){(void)h;(void)n;(void)b;(void)c;return 0;}
 void rp_tex_mark_gpu_written(const tex_t *t){(void)t;}void rp_tex_mark_gpu_written_multi(const tex_t *const *ts,int n){for(int i=0;i<n;i++)rp_tex_mark_gpu_written(ts[i]);}int rp_tex_debug_state(uint64_t s){(void)s;return 0;}
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s){for(int i=0;i<3;i++)if(textures[i].serial==s)return images[i];return NULL;}
 int rp_tex_is_read(const tex_t *t,const rp_pass_read *reads,int n){(void)t;(void)reads;(void)n;REQUIRE(0);return 0;} // 此夹具没有采样或图像绑定。

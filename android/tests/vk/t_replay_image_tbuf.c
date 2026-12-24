@@ -79,6 +79,10 @@ int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *h) {
     return 1;
 }
 uint64_t rp_tex_reg_gen(void) { return 1; }
+int rp_pool_max_id(int samp, int base, int n, enum rp_pool_query query) {
+    (void)samp; (void)base; (void)n; (void)query;
+    return -1;
+}
 uint64_t rp_tex_fact_sig(const uint64_t *h, int n, int b, int count) { (void)h; (void)n; (void)b; return (uint64_t)count; }
 void rp_tex_mark_gpu_written(const tex_t *t) { (void)t; }
 int rp_tex_debug_state(uint64_t s) { (void)s; return 0; }
