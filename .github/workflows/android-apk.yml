@@ -37,7 +37,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm binutils-aarch64-linux-gnu \
             cmake ninja-build python3-venv
 
       - name: Build pinned Android toolchain image
@@ -55,6 +55,12 @@ jobs:
           export S2A_BUILDER_CACHE="$S2A_BUILD_CACHE/builder-cache"
           export S2A_DSX_SYSROOT="$S2A_BUILDER_CACHE/arm64-sysroot"
           export S2A_DSX_CLANG=/usr/bin
+          export S2A_REWRITER_DEPS="$RUNNER_TEMP/s2arm-rewriter-deps"
+          export S2ARM_ANDROID_IMAGE=s2arm-android-build:1
+          export S2ARM_ANDROID_CACHE=s2arm-android-build-cache
+          export S2ARM_ANDROID_CS_SERVICES=static
+          export S2ARM_ANDROID_VK_ENGINE=1
+          export S2ARM_ANDROID_VK_BACKEND=nvk
           export S2A_PREBUILT_VKLIB_OUT="$RUNNER_TEMP/s2arm-vklib-prebuilt"
           export S2A_PREBUILT_PREPARE="$RUNNER_TEMP/s2arm-prebuilt-tools"
           export S2A_PAYLOAD_BIN_OUT="$RUNNER_TEMP/s2arm-payload-bin"
@@ -115,6 +121,12 @@ jobs:
           test -s "$S2A_ENGINE/identity.json"
 
           # Cross-build all linux-arm64 tools required by the on-device packer.
+          # Supply the same pinned Capstone/LZ4 source archives to the
+          # linux-arm64 rewriter build. Do not let an x86_64 host cross-GCC
+          # without a matching libc sysroot get selected implicitly.
+          python3 runtime/rewriter/prepare_deps.py "$S2A_REWRITER_DEPS"
+          export S2A_REWRITE_CC=/usr/bin/aarch64-linux-gnu-gcc
+          export S2A_REWRITE_SYSROOT="$S2A_DSX_SYSROOT"
           bash android/builder/build_payload_bin.sh
           bash android/builder/prebuilt_vklib.sh
           bash android/builder/prebuilt_host.sh
