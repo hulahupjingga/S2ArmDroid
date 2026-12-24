@@ -2,7 +2,7 @@
 """构建通用 S2Arm 安卓 App（每个引擎提交编一次，在构建机 / 发版时跑；玩家电脑不跑）。
 
   engine_template.py --out <引擎目录> --payload-dir <build_payload.sh 的输出目录>
-  engine_template.py --out <引擎目录> --without-payload      # 只给内部一次性测试包
+  engine_template.py --out <引擎目录> --without-payload      # APK 不携带环境包戳记；环境由用户本机已有 pack-env 提供
 
 从已提交源码导出构建树，同一后端（macOS 宿主原生 / Linux docker）、nativeMode=game 正式构建，不带任何游戏
 （不给游戏目录：包名 org.s2arm.android，没有 assets/game），核游戏运行时链接报告、verify-apk.py、优化参数。
