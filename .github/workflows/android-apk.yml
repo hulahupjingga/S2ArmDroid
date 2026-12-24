@@ -18,12 +18,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-apk-\${{ github.ref }}
+  group: android-apk-{{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build \${{ inputs.build_type }} APK
+    name: Build {{ inputs.build_type }} APK
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -37,33 +37,25 @@ jobs:
 
       - name: Compile and verify APK
         env:
-          BUILD_TYPE: \${{ inputs.build_type }}
+          BUILD_TYPE: {{ inputs.build_type }}
         run: |
           set -euo pipefail
-
           case "$BUILD_TYPE" in
             release)
-              GRADLE_TASK=":app:assembleRelease"
-              APK="app/build/outputs/apk/release/app-release.apk"
+              GRADLE_TASK=:app:assembleRelease
+              APK=app/build/outputs/apk/release/app-release.apk
               ;;
             debug)
-              GRADLE_TASK=":app:assembleDebug"
-              APK="app/build/outputs/apk/debug/app-debug.apk"
+              GRADLE_TASK=:app:assembleDebug
+              APK=app/build/outputs/apk/debug/app-debug.apk
               ;;
-            *)
-              echo "Unsupported build type: $BUILD_TYPE" >&2
-              exit 2
-              ;;
+            *) echo "Unsupported build type: $BUILD_TYPE" >&2; exit 2 ;;
           esac
-
-          REPO_DIR="$PWD"
-          CACHE_VOLUME="s2arm-android-build-cache"
-          docker volume create "$CACHE_VOLUME" >/dev/null
-
+          docker volume create s2arm-android-build-cache >/dev/null
           docker run --rm \
             --user "$(id -u):$(id -g)" \
-            --mount "type=bind,source=$REPO_DIR,target=/src" \
-            --mount "type=volume,source=$CACHE_VOLUME,target=/cache" \
+            --mount "type=bind,source=$PWD,target=/src" \
+            --mount type=volume,source=s2arm-android-build-cache,target=/cache \
             --env HOME=/cache/home \
             --env GRADLE_USER_HOME=/cache/gradle \
             --env ANDROID_USER_HOME=/cache/android-user \
@@ -71,6 +63,8 @@ jobs:
             --env S2ARM_ANDROID_CS_SERVICES=0 \
             --env S2ARM_ANDROID_VK_ENGINE=1 \
             --env S2ARM_ANDROID_VK_BACKEND=nvk \
+            --env GRADLE_TASK="$GRADLE_TASK" \
+            --env APK="$APK" \
             --workdir /src/android \
             --entrypoint bash \
             s2arm-android-build:1 -euc '
@@ -78,21 +72,20 @@ jobs:
               bash cs/build.sh
               bash openssl/build.sh
               gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK"
-              python3 verify-apk.py "'"$APK"'"
-              "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "'"$APK"'"
+              python3 verify-apk.py "$APK"
+              "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "$APK"
             '
-
           test -s "android/$APK"
           mkdir -p dist
-          cp "android/$APK" "dist/S2Arm-\${BUILD_TYPE}-universal.apk"
-          sha256sum "dist/S2Arm-\${BUILD_TYPE}-universal.apk" | tee dist/SHA256SUMS.txt
+          cp "android/$APK" "dist/S2Arm-${BUILD_TYPE}-universal.apk"
+          sha256sum "dist/S2Arm-${BUILD_TYPE}-universal.apk" | tee dist/SHA256SUMS.txt
 
       - name: Upload APK
         uses: actions/upload-artifact@0b7f8abb1508181956e8e162db84b466c27e18ce # v4.4.3
         with:
-          name: S2Arm-\${{ inputs.build_type }}-universal-apk
+          name: S2Arm-{{ inputs.build_type }}-universal-apk
           path: |
-            dist/S2Arm-\${{ inputs.build_type }}-universal.apk
+            dist/S2Arm-{{ inputs.build_type }}-universal.apk
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
