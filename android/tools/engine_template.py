@@ -95,6 +95,9 @@ def build(out, payload_dir=None, variant='release'):
         # fail to find them. The Docker command also creates the rewriter tree
         # under this exported /src mount; the host backend prepares both locally.
         if backend == 'docker':
+            # Pass an explicit cache volume to the Docker backend. The host
+            # helper's default volume name differs from the release workflow's
+            # shared build volume; keep this aligned with env S2ARM_ANDROID_CACHE.
             subprocess.run(['bash', str(builder), '--prepare-sources'], env=env, check=True)
         else:
             subprocess.run(['bash', str(src / 'android/codecs/build.sh'), '--prepare-sources'],
