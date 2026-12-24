@@ -72,15 +72,15 @@ def main():
                 shutil.copy2(src, dst)
             copied.append(installed.as_posix())
 
-    (out / "CHANGED_FILES.txt").write_text("\\n".join(sorted(copied)) + ("\\n" if copied else ""))
-    (out / "DELETIONS.txt").write_text("\\n".join(sorted(deleted)) + ("\\n" if deleted else ""))
-    (out / "SKIPPED.txt").write_text("\\n".join(sorted(skipped)) + ("\\n" if skipped else ""))
+    (out / "CHANGED_FILES.txt").write_text("\n".join(sorted(copied)) + ("\n" if copied else ""))
+    (out / "DELETIONS.txt").write_text("\n".join(sorted(deleted)) + ("\n" if deleted else ""))
+    (out / "SKIPPED.txt").write_text("\n".join(sorted(skipped)) + ("\n" if skipped else ""))
     (out / "README.txt").write_text(
-        "Manual source-file delta only. Merge the contents of files/ into the app's existing pack-env directory, preserving paths.\\n"
-        "Apply DELETIONS.txt manually by removing those relative paths from pack-env.\\n"
-        "This delta covers tracked source files archived under tool/s2a. It does not claim to include generated rootfs,\\n"
-        "prebuilt binaries, fonts, or other build outputs whose source-to-output dependency is not one-to-one.\\n"
-        "Do not use this delta to initialize a missing pack-env; a complete base environment is required.\\n"
+        "Manual source-file delta only. Merge the contents of files/ into the app's existing pack-env directory, preserving paths.\n"
+        "Apply DELETIONS.txt manually by removing those relative paths from pack-env.\n"
+        "This delta covers tracked source files archived under tool/s2a. It does not claim to include generated rootfs,\n"
+        "prebuilt binaries, fonts, or other build outputs whose source-to-output dependency is not one-to-one.\n"
+        "Do not use this delta to initialize a missing pack-env; a complete base environment is required.\n"
     )
     print(f"delta files: {len(copied)}, deletions: {len(deleted)}, skipped: {len(skipped)}")
 
