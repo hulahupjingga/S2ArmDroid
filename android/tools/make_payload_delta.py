@@ -38,6 +38,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix="s2a-payload-delta-") as tmp:
         subprocess.run(["tar", "-xzf", args.payload, "-C", tmp, "tool/s2a"], check=True)
         staged = Path(tmp) / "tool/s2a"
+        # These two files are generated from the current compiler identity and
+        # source commit, not tracked source files. Always include them so the
+        # existing environment can be manually synchronized with this APK.
+        generated = [
+            "Binaries/Android/engine/identity.json",
+            "Binaries/Android/engine/engine.json",
+        ]
+        for rel in generated:
+            src = staged / rel
+            if not src.is_file():
+                raise SystemExit(f"built payload is missing required generated metadata: {rel}")
+            dst = files_root / "tool/s2a" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
         raw = git("diff", "--name-status", "-z", "--find-renames", args.base, args.head, "--", *ROOTS)
         fields = raw.split("\0")
         changes = []
