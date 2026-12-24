@@ -78,6 +78,9 @@ jobs:
               bash codecs/build.sh --prepare-sources
               bash cs/build.sh
               bash openssl/build.sh
+              # Prepare pinned Capstone/LZ4 sources required by the game-mode NRO rewriter.
+              python3 /src/runtime/rewriter/prepare_deps.py /src/build/rewriter-deps
+              export S2A_REWRITER_DEPS=/src/build/rewriter-deps
               gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK" -Ps2arm.nativeMode=game
               python3 verify-apk.py "$APK"
               "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "$APK"
