@@ -77,6 +77,7 @@ jobs:
           # Use the pinned host SDK bootstrap for host-side publish tools.
           bash android/cs/build.sh --prepare-sdk
           export S2A_ANDROID_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
+          export S2A_DOTNET="$S2A_ANDROID_DOTNET"
           test -x "$S2A_ANDROID_DOTNET"
 
           # Build compiler identity using the official pinned Docker backend.
@@ -131,20 +132,15 @@ jobs:
           test -s "$APK"
           # engine_template verifies package identity, no bundled game, payload,
           # game-provider link report, optimized native code and 16 KB alignment.
-          SIGNED_APK="$APK.signed"
+          # engine_template produces the unsigned, ZIP-normalized artifact.
+          # The project release mechanism is apk_sign.py (v2, standard library),
+          # not Gradle's temporary build keystore / a second apksigner pass.
+          python3 android/tools/apk_sign.py sign "$APK"
           docker run --rm --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/src" \
-            --mount type=volume,source=s2arm-android-build-cache,target=/cache \
-            --env "APK=$APK" --env "SIGNED_APK=$SIGNED_APK" \
             --entrypoint bash s2arm-android-build:1 -euc '
-              "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
-                --ks "$ANDROID_USER_HOME/s2arm-release.p12" \
-                --ks-pass "file:$ANDROID_USER_HOME/s2arm-release.p12.pass" \
-                --key-pass "file:$ANDROID_USER_HOME/s2arm-release.p12.pass" \
-                --ks-key-alias s2arm --out "/src/$SIGNED_APK" "/src/$APK"
-              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "/src/$SIGNED_APK"
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "/src/'"$APK"'"
             '
-          mv "$SIGNED_APK" "$APK"
 
           mkdir -p dist
           cp "$APK" "dist/S2Arm-$BUILD_TYPE-universal.apk"
