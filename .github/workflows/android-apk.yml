@@ -107,8 +107,11 @@ jobs:
           bash android/builder/fetch_inputs.sh nixport-sysroot-arm64
           # Exact host SDK version used by the Android compiler/payload scripts.
           bash android/cs/build.sh --prepare-sdk
+          # Host-side .NET 10.0.403 SDK lives in the cache; the Android
+          # identity build runs inside the pinned image and bootstraps its
+          # own linux-x64 SDK cache.
+          test -x "$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
           export S2A_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
-          test -x "$S2A_DOTNET"
 
           # The payload identity and APK identity must come from the same
           # direct-identity build using the pinned Android toolchain image.
