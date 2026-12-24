@@ -189,6 +189,8 @@ s2a_gate_step "$PY" "$android_dir/tests/run_game_tmp_cleanup_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/direct_game_mode_test.py"
 # 宽画布：TextureBuilder 的 Size1D / 2D / 3D 与 SetWidth 同口径（取真实 hle_nvn.c 函数体，宿主编译运行）
 s2a_gate_step "$PY" "$android_dir/tests/nvn_wide_builder_test.py"
+# Switch 2 短控制段：src_diag 按 nctl 守卫边界，不得对 NVN2 短控制段越界读 +0x700（保护页探针）
+s2a_gate_step "$PY" "$android_dir/tests/nvn_src_diag_bounds_test.py"
 # 程序创建信号接线（宿主，只预处理）：ProgramSetShaders 在安卓 / 鸿蒙 / 苹果都调 nvn_be_pair_prefetch（规范预热按程序创建提前建）。
 s2a_gate_step "$PY" "$android_dir/tests/pair_prefetch_signal_test.py"
 # 通用模式编译事件：原生文件生成、丢弃负控及读取器完整性校验。

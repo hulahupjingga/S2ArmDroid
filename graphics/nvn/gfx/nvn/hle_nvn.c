@@ -1429,9 +1429,10 @@ static void prog_pin_release(uint64_t serial, const void *owner) {
 // budget 每进程有限条，但计算阶段（stage>=4）永远打印。
 static _Atomic int g_src_diag_budget = 24;
 static void src_diag(const char *when, int slot, int stage, const uint8_t key[8], const void *data,
-                     uint32_t ncode, const void *ctl, int key_ok) {
+                     uint32_t ncode, const void *ctl, uint32_t nctl, int key_ok) {
     void *mb = NULL; uint64_t mo = 0;
     int mapped = (data && ncode) ? nvn_be_addr((uint64_t)(uintptr_t)data, ncode, &mb, &mo) : 0;
+    int ctl_ok = ctl && (uintptr_t)ctl < (1ull << 47) && nctl >= 4;
     // 关键窗口是「头之后」：0x30 字节头只有 magic 有效，指令从 +0x30 起（图形/计算同一规则）。
     const uint8_t *ins = (const uint8_t *)data + 0x30;
     uint32_t ins_bytes = ncode > 0x30 ? ncode - 0x30 : 0;
@@ -1441,13 +1442,13 @@ static void src_diag(const char *when, int slot, int stage, const uint8_t key[8]
     // 只打印可疑行：头后指令全零 / 阶段未知 / 计算阶段；再加前 24 条样例。
     if (!ins_zero && stage != 5 && stage >= 0 && atomic_fetch_add(&g_src_diag_budget, -1) <= 0) return;
     uint32_t cmagic = 0;
-    if (ctl) memcpy(&cmagic, ctl, 4);
+    if (ctl_ok) memcpy(&cmagic, ctl, 4);
     uint32_t hmagic = 0;
     if (mapped && ncode >= 4) memcpy(&hmagic, data, 4);
     uint64_t key0 = 0; if (key) memcpy(&key0, key, 8);
     // 头/前缀布局取证：计算看 code[0..0x100]，图形看 code[0x30..0x90]，各自只打第一份；
-    // 同一份还打 control 的 0x700..0x760（code 长度、c1 起点、线程组、共享内存等字段）。
-    if (mapped && ncode >= 0x100 && ctl) {
+    // 同一份在控制段足够长（NVN1 >= 0x760；Switch 2 NVN2 只有 0xd8 / 0xe0 字节，不可越界读 +0x700）时才打 control 的 0x700..0x760。
+    if (mapped && ncode >= 0x100 && ctl_ok) {
         static _Atomic int cs_dumped, gfx_dumped;
         if (stage == 5 && atomic_fetch_add(&cs_dumped, 1) == 0) {
             char line[1024]; size_t o = 0;
@@ -1457,13 +1458,15 @@ static void src_diag(const char *when, int slot, int stage, const uint8_t key[8]
             }
             line[o ? o - 1 : 0] = 0;
             LOG("source cs prefix(0x100): %s", line);
-            o = 0;
-            for (unsigned k = 0; k < 24; k++) {
-                uint32_t v; memcpy(&v, (const uint8_t *)ctl + 0x700 + k * 4, 4);
-                o += (size_t)snprintf(line + o, sizeof line - o, "%08x ", v);
+            if (nctl >= 0x760) {
+                o = 0;
+                for (unsigned k = 0; k < 24; k++) {
+                    uint32_t v; memcpy(&v, (const uint8_t *)ctl + 0x700 + k * 4, 4);
+                    o += (size_t)snprintf(line + o, sizeof line - o, "%08x ", v);
+                }
+                line[o ? o - 1 : 0] = 0;
+                LOG("source cs control(0x700..0x760): %s", line);
             }
-            line[o ? o - 1 : 0] = 0;
-            LOG("source cs control(0x700..0x760): %s", line);
         }
         if (stage == 0 && atomic_fetch_add(&gfx_dumped, 1) == 0) {
             char line[1024]; size_t o = 0;
@@ -1473,13 +1476,15 @@ static void src_diag(const char *when, int slot, int stage, const uint8_t key[8]
             }
             line[o ? o - 1 : 0] = 0;
             LOG("source gfx prefix(0x30..0xa0): %s", line);
-            o = 0;
-            for (unsigned k = 0; k < 24; k++) {
-                uint32_t v; memcpy(&v, (const uint8_t *)ctl + 0x700 + k * 4, 4);
-                o += (size_t)snprintf(line + o, sizeof line - o, "%08x ", v);
+            if (nctl >= 0x760) {
+                o = 0;
+                for (unsigned k = 0; k < 24; k++) {
+                    uint32_t v; memcpy(&v, (const uint8_t *)ctl + 0x700 + k * 4, 4);
+                    o += (size_t)snprintf(line + o, sizeof line - o, "%08x ", v);
+                }
+                line[o ? o - 1 : 0] = 0;
+                LOG("source gfx control(0x700..0x760): %s", line);
             }
-            line[o ? o - 1 : 0] = 0;
-            LOG("source gfx control(0x700..0x760): %s", line);
         }
     }
     // 计算阶段：整段扫一遍，给出「非零字节数 + 第一个非零字节偏移 + 头部 4 字」，
@@ -1913,7 +1918,7 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
                 ncode = nvn_ctl_code_len(sd[i].control, v2);
             int st_res = (k->stage[i] == 0xff) ? -1 : k->stage[i];
             src_diag("setshaders", (int)i, st_res, k->key[i], (const void *)(uintptr_t)sd[i].data, ncode,
-                     sd[i].control, (int)((k->ok >> i) & 1));
+                     sd[i].control, nctl, (int)((k->ok >> i) & 1));
         }
         if (dm_shader_survey) dm_shader_survey(k->key[i], sd[i].data, sd[i].control);   // S2Arm: direct runtime bundle survey (Android)
         if (sd[i].control && (uintptr_t)sd[i].control < (1ull << 47)) {
@@ -3200,7 +3205,7 @@ NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p,
                     continue;   // 已有完整快照：不重读 guest control
                 }
                 src_diag("bind", (int)i, (stage[i] == 0xff) ? -1 : stage[i], keys[i],
-                         (const void *)(uintptr_t)sd->data, ncode, ctl, (int)((kok >> i) & 1));
+                         (const void *)(uintptr_t)sd->data, ncode, ctl, nctl, (int)((kok >> i) & 1));
                 if (s2a_source_keep(keys[i], i, (const void *)(uintptr_t)sd->data, ncode, ctl, nctl) == 0 && stage[i] != 0xff && s2a_source_drop_pending_stage)
                     s2a_source_drop_pending_stage(snap.serial, i);   // 源已存好、阶段已知：自持控制段冗余
                 prog_source_pin(snap.serial, p, keys[i]);
