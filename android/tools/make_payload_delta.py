@@ -67,7 +67,8 @@ def main():
                 path = fields[i]; i += 1
                 changes.append((status[0], path))
 
-        copied = ["tool/s2a/" + rel for rel in generated]\n        deleted, skipped, unmapped = [], [], []
+        copied = ["tool/s2a/" + rel for rel in generated]
+        deleted, skipped, unmapped = [], [], []
         for status, rel in changes:
             if not any(rel == root or rel.startswith(root + "/") for root in ROOTS):
                 continue
