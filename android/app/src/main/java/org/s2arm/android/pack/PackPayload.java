@@ -105,7 +105,7 @@ public final class PackPayload {
         }
     }
 
-    /** 要不要重建：期望戳记非空且与本机不同（首次没有环境也算）。 */
+    /** 旧版整包戳记比较，仅供兼容 / 测试；PackService 不用它决定 APK 更新时是否复用环境。 */
     public boolean needsRebuild(String want) {
         return !want.isEmpty() && !want.equals(storedStamp());
     }
