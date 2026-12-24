@@ -527,7 +527,13 @@ du -sm "$DOTNET_DIR" | awk '{print "   裁后 dotnet: "$1" MB"}'
 
 echo ">> python libs (aarch64 / cp313 wheels)"
 # shellcheck disable=SC2086
-python3 -m pip install -q --no-compile --target "$work/tool/pylibs" \
+# CI may supply a dedicated host venv's pip to avoid PEP 668 on
+# externally-managed Ubuntu system Python. The wheels are still selected
+# for the guest's aarch64 / CPython 3.13 target and installed only under
+# the staging payload directory.
+PIP_BIN=${S2A_PIP:-python3 -m pip}
+read -r -a PIP_CMD <<< "$PIP_BIN"
+"${PIP_CMD[@]}" install -q --no-compile --target "$work/tool/pylibs" \
     --platform manylinux_2_28_aarch64 --platform manylinux_2_27_aarch64 \
     --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
     --python-version 3.13 --implementation cp --abi cp313 --only-binary=:all: \
