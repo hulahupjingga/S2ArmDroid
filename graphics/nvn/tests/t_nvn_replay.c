@@ -552,7 +552,7 @@ void nvn_dirty_rw_stats(uint64_t *o) { memset(o, 0, sizeof(uint64_t) * NVN_DIRTY
 
 // 缓冲替身：记每次按 GPU 顺序的写（偏移、长度、首 8 字节）
 struct nvn_gpu_buf_s { uint64_t bytes, access_id; uint8_t *cpu; };
-static int g_buf_cpu_auto;   // 1 = 新建的缓冲各带一块自己的 CPU 可见内存（两份池镜像要分得开的用例用）
+static int g_buf_cpu_auto;   // 1 = 新建的缓冲各带自己的 CPU 可见内存；2 = 未给初值的缓冲填非零
 static int g_buf_creates, g_buf_releases; static uint64_t g_buf_bytes;
 static struct { uint64_t off, len; uint8_t head[8]; int pre; } g_bw[32]; static int g_nbw;
 #ifdef S2A_GPU_LAND_TEST
@@ -562,7 +562,7 @@ static uint8_t g_land_staged[4096], g_land_mask[4096];
 static uint64_t g_buf_fail_bytes;   // 非 0：建这个大小的缓冲时失败（池镜像建不出来的用例用）
 static int g_fail_buf_attempt;   // 一次性分配失败，下一次申请正常
 nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu_buf *out, nvn_gpu_err *err) {
-    (void)mem; (void)init; (void)err;
+    (void)mem; (void)err;
     g_buf_creates++;
     g_buf_bytes = bytes;
     if ((g_buf_fail_bytes && bytes == g_buf_fail_bytes) || g_buf_creates == g_fail_buf_attempt) {
@@ -571,7 +571,11 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
     }
     *out = calloc(1, sizeof **out);
     (*out)->bytes = bytes;
-    if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes);
+    if (g_buf_cpu_auto) {
+        (*out)->cpu = calloc(1, bytes);
+        if (init) memcpy((*out)->cpu, init, bytes);
+        else if (g_buf_cpu_auto == 2) memset((*out)->cpu, 0xa5, bytes);
+    }
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
 static int g_rb_buf_creates, g_rb_inval_calls, g_rb_inval_fail;
@@ -4610,6 +4614,33 @@ static void t_pool_table(void) {
     nvn_be_unreg_tex_range(0, 8);
 }
 
+// 两张 2D 贴图按 3D 声明取用：全量建表、增量补槽只记建表不符。直接取槽另记，三处都绑同一张 3D 零贴图。
+static void t_pool_decl_mismatch(void) {
+    nvn_be_sub_begin(); res_fresh(); nvn_unimpl_reset();
+    const uint8_t dtt = NVN_TEXTURE_TARGET_3D + 1;
+    tex_t a = mk_tex(43, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t b = mk_tex(44, 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    nvn_be_set_tex_pool_n(8); nvn_be_reg_tex(2, &a, NULL);
+    const char *why = NULL;
+    rp_pool_unmarked_note();
+    nvn_gpu_pool_table t = rp_pool_table(&g_fake_cmd, 0, 0, 8, dtt, 0, &why);
+    nvn_gpu_view zero = t ? t->dummy : NULL;
+    CHECK(!why && zero && t->views[2] == zero && zero->of && zero->of->d.d.target == NVN_TEXTURE_TARGET_3D && zero->of->d.d.width == 1);
+    CHECK(nvn_unimpl_count("tex", "pool_decl_type_mismatch") == 1 && nvn_unimpl_count("tex", "decl_type_mismatch") == 0);
+    nvn_be_reg_tex(5, &b, NULL);
+    const unsigned patches = g_pool_patched;
+    rp_pool_unmarked_note();
+    t = rp_pool_table(&g_fake_cmd, 0, 0, 8, dtt, 0, &why);
+    CHECK(t && !why && g_pool_patched == patches + 1 && t->views[5] == zero);
+    CHECK(nvn_unimpl_count("tex", "pool_decl_type_mismatch") == 2 && nvn_unimpl_count("tex", "decl_type_mismatch") == 0);
+    const int lines = g_mm_lines;
+    CHECK(rp_view_by_id_decl(2, dtt, 0, 0, &g_fake_cmd, NULL) == zero);
+    CHECK(rp_view_by_id_decl(5, dtt, 0, 0, &g_fake_cmd, NULL) == zero);
+    CHECK(nvn_unimpl_count("tex", "decl_type_mismatch") == 2 && nvn_unimpl_count("tex", "pool_decl_type_mismatch") == 2);
+    CHECK(g_mm_lines == lines + 2);   // 建表不占用直接取槽的首次组合诊断
+    nvn_be_unreg_tex_range(0, 8);
+}
+
 // 整池纹素缓冲（pool = "buffer-texture"）：池里 target=BUFFER 且数值类与声明浮点一致的贴图项建缓冲视图；非缓冲 / 数值类不符 / 未登记项 EMPTY（后端绑零缓冲）。
 //   建表后回放把临时视图全部 release 掉（池快照各持一份引用）；表按整表缓存，同键同纪元不重建。
 static void t_pool_table_tbuf(void) {
@@ -8185,8 +8216,9 @@ static void t_storage_null_binding(void) {
     q_draw(&missing); end(&missing); submit1(&missing); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "storage_buffer_unresolved") == 1);
     // 没有可绑真实内存的存储缓冲槽（地址 0；或地址不在任何池里，k = 0 / 3 的 0x12340 不在池里）：
-    //   照画，绑同一份 64 KiB 空缓冲、不另建缓冲、不登记回写（k = 3：可写的也一样）。UBO 指针来源（k = 2）没绑仍具名跳过，不被这条路接走。
-    //   地址在池里、长度 0 的槽绑真实内存，在 t_sbuf_window 里测。
+    //   照画，绑同一份 64 KiB 空缓冲、不另建缓冲、不登记回写（k = 3：可写的也一样）。只读 UBOP（k = 2）另外绑全零缓冲，具名记账。
+    //   地址在池里、长度 0 的存储槽绑真实内存，在 t_sbuf_window 里测。
+    nvn_unimpl_reset();
     for (int k = 0; k < 4; k++) {
         stream invalid = {0}; q_env(&invalid);
         g_fprog.nent[0] = 1; e = &g_fprog.ent[0][0];
@@ -8196,16 +8228,19 @@ static void t_storage_null_binding(void) {
             b->addr = k == 1 ? 0 : 0x12340; b->size = k == 1 ? 32 : 0;
         }
         int draws = g_gdraws, allocated = g_buf_creates; memset(g_nfb, 0, sizeof g_nfb);
-        uint64_t unbound = nvn_unimpl_count("draw", "storage_buffer_unbound"); int kinds = nvn_unimpl_kinds();
+        uint64_t unbound = nvn_unimpl_count("draw", "storage_buffer_unbound"); int kinds = nvn_unimpl_kinds(), red = g_red_lines;
         q_draw(&invalid); end(&invalid); submit1(&invalid); fake_complete(NVN_GPU_DONE_OK);
-        if (k == 2) CHECK(g_gdraws == draws && nvn_unimpl_count("draw", "storage_buffer_unbound") == unbound + 1 && g_buf_creates == allocated);
-        else {
+        if (k == 2) {
+            CHECK(g_gdraws == draws + 1 && nvn_unimpl_count("draw", "storage_buffer_unbound") == unbound + 1);
+            CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.buf && g_fb[0][0].u.b.buf != empty && g_fb[0][0].u.b.len == 0x10000);
+            CHECK(g_red_lines == red + 1 && strstr(g_last_red, "draw storage_buffer_unbound"));
+        } else {
             CHECK(g_gdraws == draws + 1 && nvn_unimpl_count("draw", "storage_buffer_unbound") == unbound && nvn_unimpl_kinds() == kinds && g_buf_creates == allocated);
             CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.buf == empty && g_fb[0][0].u.b.off == 0 && g_fb[0][0].u.b.len == 0x10000);
         }
     }
     pass_fresh();
-    CHECK(g_buf_releases == released + 1);
+    CHECK(g_buf_releases == released + 2);   // 空存储缓冲与只读零缓冲各释放一次
 }
 static void t_storage_sync_before_pass(void) {
     pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0; g_bind_outside = 0; g_draw_outside = 0; g_pass_open = 0; g_nbw = 0;
@@ -8569,10 +8604,13 @@ static void t_sbuf_window(void) {
         CHECK(g_pmem[4 * PG] == 0x5a && g_pmem[4 * PG + 15] == 0x5a);
         rp_S.ssbo[5][1].addr = 0;
     }
-    {   // 统一缓冲来源（UBOP）长度 0 不按存储槽补长度：仍算没绑、具名跳过
+    {   // 统一缓冲来源（UBOP）长度 0 不按存储槽补长度：具名记账，绑全零缓冲照派发
         const uint64_t ub0 = nvn_unimpl_count("draw", "storage_buffer_unbound");
+        const int red = g_red_lines;
         sbuf_case(5, NVN_RB_UBOP, base + PG, 0, 0, 0);
-        CHECK(g_ndisp == 0 && nvn_unimpl_count("draw", "storage_buffer_unbound") == ub0 + 1);
+        CHECK(g_ndisp == 1 && nvn_unimpl_count("draw", "storage_buffer_unbound") == ub0 + 1);
+        CHECK(g_ncb == 1 && g_cb[0].u.b.buf && g_cb[0].u.b.buf != rp_buf_for_null_storage() && g_cb[0].u.b.off == 0 && g_cb[0].u.b.len == 0x10000);
+        CHECK(g_red_lines == red + 1 && strstr(g_last_red, "draw storage_buffer_unbound"));
     }
     // UBOP 着色器按原基址取数：无法合法移动不对齐的窗口，应具名拒绝，而不是向 Vulkan 交非法偏移。
     const uint64_t unaligned0 = nvn_unimpl_count("draw", "storage_buffer_offset_unaligned");
@@ -11924,6 +11962,52 @@ static void t_image_tbuf_replay(void) {
     g_gx_rec = 0; g_pg_tracked = tracked; nvn_be_pool_del(g_pmem); pass_fresh();
 }
 
+// 未绑 UBOP：计算可写项把写丢到空缓冲。图形只读项必须独立读零，读写项再次碰空缓冲才需要发布计算写。
+static void t_ubop_unbound(void) {
+    static const uint8_t zeros[0x10000];
+    for (int rw = 0; rw < 2; rw++) {
+        ubop_fresh();
+        const int auto0 = g_buf_cpu_auto, red = g_red_lines, bars = g_compute_read_barriers, draws = g_gdraws;
+        g_buf_cpu_auto = 2;   // 后端不替回放清零，漏传初值会读出 0xa5
+        nvn_gpu_buf scratch = rp_buf_for_null_storage();
+        CHECK(scratch && scratch->cpu && scratch->bytes == sizeof zeros);
+        if (scratch && scratch->cpu) memset(scratch->cpu, 0x5a, scratch->bytes);
+        g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_UBOP, 2, NVN_GPU_ACC_W);
+        stream s = {0};
+        put_bind(&s, OP_BIND_UBO, 5, 2, 0, 64);   // 空地址、非零长度
+        put_dispatch1(&s);
+        q_env(&s);
+        g_fprog.nent[0] = 1; g_nfb[0] = 0;
+        g_fprog.ent[0][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_UBOP, .src_reg = 2, .access = rw ? NVN_GPU_ACC_RW : NVN_GPU_ACC_R};
+        q_draw(&s); end(&s); submit1(&s);
+        CHECK(g_ndisp == 1 && g_ncb == 1 && g_cb[0].u.b.buf == scratch && g_cb[0].u.b.off == 0 && g_cb[0].u.b.len == sizeof zeros);
+        CHECK(g_gdraws == draws + 1 && g_nfb[0] == 1 && g_fb[0][0].u.b.off == 0 && g_fb[0][0].u.b.len == sizeof zeros);
+        nvn_gpu_buf bound = g_nfb[0] == 1 ? g_fb[0][0].u.b.buf : NULL;
+        if (rw) CHECK(bound && bound == scratch);
+        else CHECK(bound && bound != scratch && bound->cpu && bound->bytes == sizeof zeros && !memcmp(bound->cpu, zeros, sizeof zeros));
+        CHECK(g_compute_read_barriers == bars + rw);
+        uint64_t skips; rp_draw_stats(NULL, &skips);
+        CHECK(skips == 0 && nvn_unimpl_count("draw", "storage_buffer_unbound") == 2);
+        CHECK(g_red_lines == red + 1 && strstr(g_last_red, "draw storage_buffer_unbound"));
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(pmem_diff(0x11) == 0);
+        g_buf_cpu_auto = auto0; nvn_be_pool_del(g_pmem); pass_fresh();
+    }
+    // 只读零缓冲分配失败时，即使可写空缓冲已存在也不能借用它。下一笔仍能重新申请。
+    ubop_fresh();
+    nvn_gpu_buf scratch = rp_buf_for_null_storage();
+    g_cprog.nent[0] = 1; ubop_ent(0, NVN_RB_UBOP, 2, NVN_GPU_ACC_R);
+    stream s = {0}; put_dispatch1(&s); end(&s);
+    g_buf_fail_bytes = sizeof zeros;
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    g_buf_fail_bytes = 0;
+    CHECK(scratch && !g_ndisp && !g_cbinds && nvn_unimpl_count("draw", "storage_buffer_empty_failed") == 1);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == 1 && g_ncb == 1 && g_cb[0].u.b.buf && g_cb[0].u.b.buf != scratch);
+    CHECK(nvn_unimpl_count("draw", "storage_buffer_unbound") == 2);
+    nvn_be_pool_del(g_pmem); pass_fresh();
+}
+
 // 可写：绑统一缓冲槽 2 的那一段；完成后只有登记的那些字节回到游戏内存；失败的段不回写、登记照撤。同一程序里还有一项 SBUFP（两种来源并存，各取各的表）
 static void t_dispatch_ubop_rw(void) {
     ubop_fresh();
@@ -11953,7 +12037,7 @@ static void t_dispatch_ubop_rw(void) {
     g_buf_cpu_fake = NULL; nvn_be_pool_del(g_pmem); pass_fresh();
 }
 
-// 只读不登记；没绑 / 槽号越界 / 地址不在池里：各记一笔账、整笔不派发（沿用存储缓冲的原因名，不拆开未接清单的计数）
+// 只读不登记回写。合法空槽绑零缓冲；槽号越界、真实地址不在池里仍具名拒绝。
 static void t_dispatch_ubop_ro_skip(void) {
     ubop_fresh();
     uint64_t base = (uint64_t)(uintptr_t)g_pmem;
@@ -11969,14 +12053,14 @@ static void t_dispatch_ubop_ro_skip(void) {
     fake_complete(NVN_GPU_DONE_OK);
     CHECK(pmem_all(3 * PG + 16, 3 * PG + 64, 0xEE) && pmem_diff(0x11) == 48);                                      // 只有可写的那一项回写；只读的统一缓冲段（镜像里同样是 0xEE）一字节没动
     CHECK(pmem_all(2 * PG + 32, 2 * PG + 128, 0x11));
-    // 跳过的三种：统一缓冲槽没绑 / 槽号越界 / 绑的起点不在任何池里；伸出池尾的夹到池尾照做（④，另见 t_sbuf_past_pool_end）
-    int n0 = g_ndisp, b0 = g_cbinds;
     g_cprog.nent[0] = 1; g_cprog.ent[0][0].src_reg = 5;         // ① 统一缓冲槽 5 没绑：同号的存储缓冲槽 5 绑着，也不能拿来顶
     stream u = {0}; put_bind(&u, OP_BIND_SSBO, 5, 5, base + PG, 64);
     put_bind(&u, OP_BIND_UBO, 5, 0, base + 3 * PG, 64); put_bind(&u, OP_BIND_SSBO, 0, 0, base + 3 * PG, 64);   // 给 ② 备的有效段：槽 16 回绕成槽 0、或越界读到 ubo 数组后面紧跟的 ssbo[0][0]，都会取到它们
     put_dispatch1(&u); end(&u);
     submit1(&u); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(nvn_unimpl_count("draw", "storage_buffer_unbound") == 1 && g_ndisp == n0 && g_cbinds == b0);
+    CHECK(nvn_unimpl_count("draw", "storage_buffer_unbound") == 1 && g_ndisp == 2 && g_cbinds == 2);
+    CHECK(g_ncb == 1 && g_cb[0].u.b.buf && g_cb[0].u.b.buf != rp_buf_for_null_storage() && g_cb[0].u.b.off == 0 && g_cb[0].u.b.len == 0x10000);
+    const int n0 = g_ndisp, b0 = g_cbinds;
     g_cprog.ent[0][0].src_reg = 16;                             // ② 槽号越界：统一缓冲只有 0..15（槽 0 与 ssbo[0][0] 都绑着有效段：回绕或越界读都会派发出去）
     submit1(&u); fake_complete(NVN_GPU_DONE_OK);
     CHECK(nvn_unimpl_count("draw", "storage_buffer_unbound") == 2 && g_ndisp == n0 && g_cbinds == b0);
@@ -17141,7 +17225,7 @@ int main(int argc, char **argv) {
     CASE(t_linear_reject);
     CASE(t_registry);
     CASE(t_alias_builder_swizzle);
-    CASE(t_pool_table);
+    CASE(t_pool_table); CASE(t_pool_decl_mismatch);
     CASE(t_pool_table_tbuf);
     CASE(t_pool_wake_targeted);
     CASE(t_pool_wake_clears_patched);
@@ -17243,7 +17327,7 @@ int main(int argc, char **argv) {
     CASE(t_dispatch_ubop_rw); CASE(t_bufops_gpu_order);
     CASE(t_cbuf_device_range);
     CASE(t_dispatch_spill);
-    CASE(t_dispatch_ubop_ro_skip);
+    CASE(t_dispatch_ubop_ro_skip); CASE(t_ubop_unbound);
     CASE(t_compute_image);
     CASE(t_compute_image_class);
     CASE(t_compute_image_bgra_storage);

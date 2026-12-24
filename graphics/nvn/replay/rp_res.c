@@ -3923,11 +3923,14 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
             nvn_unimpl("tex", "cube_view_of_2d_array", NULL);
             return decl_zero(dtt, dcls, c);
         }
-        const int new_pair = mismatch_pair_new(want, have, &t);   // 每种组合首次各打一行：修后还剩哪几种一眼看得出
-        if (nvn_unimpl("tex", "decl_type_mismatch", NULL) == 1 || new_pair) {
+        // 全量建表和增量补槽都会解析着色器未必读到的贴图，分开记账，也不占直接取槽的首次组合日志。
+        const int pool = g_rtls.in_pool_build;
+        const int new_pair = !pool && mismatch_pair_new(want, have, &t);
+        if (nvn_unimpl("tex", pool ? "pool_decl_type_mismatch" : "decl_type_mismatch", NULL) == 1 || new_pair) {
             char m[320], at[96] = "位置不明";
             const int stage = ~g_rtls.decl_stage_not;
-            if (stage >= 0) {
+            if (pool) snprintf(at, sizeof at, "贴图池建表或补槽");
+            else if (stage >= 0) {
                 static const char *const sn[6] = {"vs", "fs", "gs", "tcs", "tes", "cs"};   // NVN 阶段序
                 const uint8_t *k = g_rtls.decl_key;
                 snprintf(at, sizeof at, "%s 贴图槽 %d、着色器键 %02x%02x%02x%02x%02x%02x%02x%02x", stage < 6 ? sn[stage] : "?", ~g_rtls.decl_slot_not,

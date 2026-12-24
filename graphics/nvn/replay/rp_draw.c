@@ -1892,10 +1892,26 @@ static void prepare_graphics_cbuf(nvn_gpu_cmd c, int st, uint32_t i, const nvn_g
     nvn_gpu_buf mb; uint64_t mo;
     if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }
 }
-// 存储缓冲槽「没有可绑的真实内存」：地址 0，或地址不在任何池里（sb_len 返回 0）。绑 64 KiB 空缓冲、这一笔照画（不是整笔跳过）。
-//   「地址有效、长度 0」不在此列：按硬件语义绑到真实内存（见 sb_len）。只管 NVN 存储缓冲槽（SBUFP）；
-//   计算阶段把统一缓冲当存储读（UBOP）的没绑仍具名跳过。
+// SBUFP 地址为 0，或长度为 0 且起点不在池里，绑 64 KiB 空缓冲。有效地址的零长度取池剩余长度。
+// UBOP 按统一缓冲的绑定长度判断，长度 0 也算未绑。
 static int sb_unmapped(const p_bind_buf *sb) { return !sb_len(sb, 1); }
+
+// 对齐 Metal 的 zero_bank：只读 UBOP 永远读零。可写的空存储缓冲会留有前一笔的写入，不能借给只读项。
+// 提交线程按会话复用，偏移 0 满足存储缓冲对齐，不登记游戏地址或回写。
+enum { UBOP_ZERO_BYTES = 0x10000 };
+static nvn_gpu_buf g_ubop_zero;
+static nvn_gpu_buf ubop_zero_buf(void) {
+    if (!g_ubop_zero) {
+        void *zero = calloc(1, UBOP_ZERO_BYTES);
+        if (!zero) return NULL;
+        nvn_gpu_err err = {0};
+        nvn_gpu_buf buf = NULL;
+        if (nvn_gpu_ok(nvn_gpu_buf_create(UBOP_ZERO_BYTES, NVN_GPU_MEM_SHARED, zero, &buf, &err))) g_ubop_zero = buf;
+        free(zero);
+    }
+    return g_ubop_zero;
+}
+
 // Per-draw GPU-populated driver slices. Never retained by the binding cache.
 static nvn_gpu_slice g_cold_drv;   // 只在本笔：归约预录和片元绑定共用的 CPU DRV0
 static nvn_gpu_slice g_ind_drv[RP_PROG_STAGES];
@@ -2439,8 +2455,8 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 cr_over = 1;
                 o->u.b.buf = gm_current->buf; o->u.b.off = GM_LOG; o->u.b.len = GM_LOG_BYTES;
                 break;
-            case NVN_RB_SBUFP: case NVN_RB_UBOP: { cr_over = 1;   // 存储缓冲：取地址、绑池镜像里的那一段；可写的登记一次 GPU 写（完成后回写游戏内存）。两种来源只差在哪张表给地址：
-                // SBUFP 按 NVN 存储缓冲槽（rp_S.ssbo）；UBOP 按计算阶段的用户 UBO 槽（rp_S.ubo；反射映射 NVK_STORAGE_UBO_PTR），段的范围就是这个 UBO 绑定的地址与大小
+            case NVN_RB_SBUFP: case NVN_RB_UBOP: { cr_over = 1;   // 存储缓冲：取地址、绑池镜像里的那一段；可写的登记一次 GPU 写（完成后回写游戏内存）。未绑的内部替身不回写。
+                // SBUFP 按 NVN 存储缓冲槽（rp_S.ssbo）；UBOP 按本阶段的用户 UBO 槽（rp_S.ubo；反射映射 NVK_STORAGE_UBO_PTR），段的范围就是这个 UBO 绑定的地址与大小
                 const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
                 if (sb && e->src_kind == NVN_RB_SBUFP && sb_unmapped(sb)) {   // 没有可绑真实内存的存储缓冲槽：绑 64 KiB 空缓冲、照画（见 sb_unmapped）
                     o->u.b.buf = rp_buf_for_null_storage();
@@ -2448,8 +2464,15 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                     o->u.b.off = 0; o->u.b.len = 0x10000; break;
                 }
                 const int sbufp = e->src_kind == NVN_RB_SBUFP;
-                if (!sb || !sb_len(sb, sbufp)) return skip("storage_buffer_unbound", rec);
-                const uint64_t blen = sb_len(sb, sbufp);   // 「地址有效、长度 0」的槽是池剩余长度（见 sb_len）
+                const uint64_t blen = sb ? sb_len(sb, sbufp) : 0;
+                if (!blen) {
+                    if (!sb || sbufp) return skip("storage_buffer_unbound", rec);   // 槽号越界仍拒绝
+                    nvn_unimpl("draw", "storage_buffer_unbound", rec);
+                    o->u.b.buf = (e->access & NVN_GPU_ACC_W) ? rp_buf_for_null_storage() : ubop_zero_buf();
+                    if (!o->u.b.buf) return skip("storage_buffer_empty_failed", rec);
+                    o->u.b.len = UBOP_ZERO_BYTES;
+                    break;
+                }
                 uint64_t wa, wl; const int clamped = sb_window(sb, sbufp, &wa, &wl);
                 nvn_gpu_buf gb; uint64_t go;
                 if (gfx && i < RP_PROG_ENT_MAX && g_sb_ok[st][i]) { gb = g_sb_buf[st][i]; go = g_sb_off[st][i]; }   // 开通道前已按同一窗口同步（见 rp_draw 开头）
@@ -3962,7 +3985,12 @@ compared_textures:
                     if (e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_UBOP) {
                         const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
                         if (g_sb_ok[st][i] && sb) { uint64_t wa, wl; (void)sb_window(sb, e->src_kind == NVN_RB_SBUFP, &wa, &wl); ACCESS_READ(compute_read_buf(g_sb_buf[st][i], g_sb_off[st][i], wl)); }
-                        else if (sb && sb_unmapped(sb) && e->src_kind == NVN_RB_SBUFP) ACCESS_READ(compute_read_buf(rp_buf_for_null_storage(), 0, 0x10000));
+                        else if (sb) {
+                            // 只有空 SBUFP 和可写的空 UBOP 会读到先前写过的空存储缓冲。
+                            const int sbufp = e->src_kind == NVN_RB_SBUFP;
+                            if ((sbufp || (e->access & NVN_GPU_ACC_W)) && !sb_len(sb, sbufp))
+                                ACCESS_READ(compute_read_buf(rp_buf_for_null_storage(), 0, 0x10000));
+                        }
                     } else if (e->src_kind == NVN_RB_SBUFQ) {   // 推常量槽里的存储缓冲：准备阶段解析好的那一段（g_uboa_*）
                         if (g_uboa_ok[st][i]) ACCESS_READ(compute_read_buf(g_uboa_buf[st][i], g_uboa_off[st][i], g_uboa_len[st][i]));
                     } else if (e->src_kind == NVN_RB_TEXP) {
@@ -5164,9 +5192,8 @@ static int dispatch_touch(const struct rp_prog *pg, int st, const nvn_gpu_view *
         case NVN_RB_CBUF: case NVN_RB_SBUFP: case NVN_RB_UBOP: {
             if (e->src_reg >= 16 || st < 0 || st > 5) return -1;
             const p_bind_buf *b = e->src_kind == NVN_RB_SBUFP ? &rp_S.ssbo[st][e->src_reg] : &rp_S.ubo[st][e->src_reg];
-            if (e->src_kind == NVN_RB_SBUFP && sb_unmapped(b)) break;   // 绑的是 64 KiB 空缓冲，不碰游戏内存
             const uint64_t len = e->src_kind == NVN_RB_CBUF ? cbuf_len(b) : sb_len(b, e->src_kind == NVN_RB_SBUFP);
-            if (!b->addr || !len) { if (e->src_kind == NVN_RB_CBUF) break; return -1; }
+            if (!b->addr || !len) break;   // 合法空槽只绑内部缓冲，不碰游戏内存
             uint64_t end; if (__builtin_add_overflow(b->addr, len, &end)) return -1;
             sp[2 * *nsp] = b->addr; sp[2 * *nsp + 1] = end; (*nsp)++;
             break; }
@@ -5346,6 +5373,8 @@ void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_reset(); iq_r
     g_spill_on = -1; g_spill_said = 0;
     tensor_reset();   // 张量核网络：识别缓存、计数（先打局末一行）、临时图
     rp_dlss_reset();   // DLSS 求值临时图
+    if (g_ubop_zero) nvn_gpu_buf_release(g_ubop_zero, NULL, NULL);
+    g_ubop_zero = NULL;
     gm_reset();
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941
