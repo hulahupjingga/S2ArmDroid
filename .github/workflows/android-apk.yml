@@ -143,8 +143,10 @@ jobs:
           # Android build-tools used to build the app.
           docker run --rm --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/src" \
+            --env "APK=$APK" \
             --entrypoint bash s2arm-android-build:1 -euc '
-              "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "/src/'"$APK"'"
+              . /src/android/tools/versions.sh
+              "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "/src/$APK"
             '
 
           mkdir -p dist
