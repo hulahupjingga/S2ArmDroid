@@ -74,6 +74,8 @@ jobs:
                 chmod 600 "$ANDROID_USER_HOME/s2arm-release.p12" "$ANDROID_USER_HOME/s2arm-release.p12.pass"
                 export S2ARM_ANDROID_RELEASE_KEYSTORE="$ANDROID_USER_HOME/s2arm-release.p12"
               fi
+              # Explicitly fetch and verify the pinned codec source archives before the offline compile phase.
+              bash codecs/build.sh --prepare-sources
               bash cs/build.sh
               bash openssl/build.sh
               gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK" -Ps2arm.nativeMode=game
