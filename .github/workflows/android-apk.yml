@@ -23,80 +23,129 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ inputs.build_type }} APK
+    name: Build ${{ inputs.build_type }} universal APK
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Install pinned-build host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            clang lld llvm gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            cmake ninja-build python3-venv
+
       - name: Build pinned Android toolchain image
         run: docker build --tag s2arm-android-build:1 android/docker
 
-      - name: Compile and verify APK
+      - name: Prepare the game-independent on-device packaging payload
+        env:
+          S2ARM_REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export S2A_BUILD_CACHE="$RUNNER_TEMP/s2arm-build-cache"
+          export S2A_BUILDER_CACHE="$S2A_BUILD_CACHE/builder-cache"
+          export S2A_DSX_SYSROOT="$S2A_BUILDER_CACHE/arm64-sysroot"
+          export S2A_DSX_CLANG=/usr/bin
+          export S2A_PREBUILT_VKLIB_OUT="$RUNNER_TEMP/s2arm-vklib-prebuilt"
+          export S2A_PREBUILT_PREPARE="$RUNNER_TEMP/s2arm-prebuilt-tools"
+          export S2A_PAYLOAD_BIN_OUT="$RUNNER_TEMP/s2arm-payload-bin"
+          export PAYLOAD_BIN="$S2A_PAYLOAD_BIN_OUT"
+          export S2A_FONTS="$RUNNER_TEMP/s2arm-fonts"
+          export S2A_BUILDER_OUT="$GITHUB_WORKSPACE/build/android-builder"
+          export S2A_ENGINE="$GITHUB_WORKSPACE/build/android-direct"
+          export S2A_PREBUILT_VKLIB="$S2A_PREBUILT_VKLIB_OUT/dsh_vklib"
+          export S2A_PREBUILT_SHM="$S2A_PREBUILT_VKLIB_OUT/shmredirect"
+          export S2A_PREBUILT_EXECLD="$S2A_PREBUILT_VKLIB_OUT/execld"
+          export S2A_PREBUILT_HOST="$S2A_PREBUILT_VKLIB_OUT/host"
+
+          mkdir -p "$S2A_BUILD_CACHE" "$S2A_BUILDER_CACHE"
+          # These archives and the arm64 sysroot are pinned and checksum-verified
+          # by fetch_inputs.sh against android/builder/inputs.lock.
+          bash android/builder/fetch_inputs.sh nixport-sysroot-arm64
+          # Exact host SDK version used by the Android compiler/payload scripts.
+          bash android/cs/build.sh --prepare-sdk
+          export S2A_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
+          test -x "$S2A_DOTNET"
+
+          # The payload identity and APK identity must come from the same
+          # direct-identity build using the pinned Android toolchain image.
+          export S2ARM_ANDROID_IMAGE=s2arm-android-build:1
+          export S2ARM_ANDROID_CACHE=s2arm-android-build-cache
+          export S2ARM_ANDROID_CS_SERVICES=static
+          export S2ARM_ANDROID_VK_ENGINE=1
+          export S2ARM_ANDROID_VK_BACKEND=nvk
+          bash android/docker/build.sh --direct-identity
+          test -s "$S2A_ENGINE/identity.json"
+
+          # Cross-build all linux-arm64 tools required by the on-device packer.
+          bash android/builder/build_payload_bin.sh
+          bash android/builder/prebuilt_vklib.sh
+          bash android/builder/prebuilt_host.sh
+          bash android/builder/prebuilt_tools.sh
+
+          # Generate the shared fonts from pinned upstream archives and pinned
+          # font tooling; build_payload.sh embeds these exact files.
+          python3 -m venv "$RUNNER_TEMP/s2arm-font-venv"
+          "$RUNNER_TEMP/s2arm-font-venv/bin/pip" install --disable-pip-version-check \
+            fonttools==4.67.0 skia-pathops==0.9.2
+          mkdir -p "$S2A_FONTS"
+          "$RUNNER_TEMP/s2arm-font-venv/bin/python" pack/fonts/make_open_fonts.py "$S2A_FONTS"
+
+          # Assemble the real on-device packaging payload (not a test-only APK).
+          bash android/builder/build_payload.sh
+          test -s "$S2A_BUILDER_OUT/payload.pkg"
+          test -s "$S2A_BUILDER_OUT/payload-stamp"
+          test -s "$S2A_BUILDER_OUT/manifest.json"
+
+      - name: Build and verify the universal APK
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
-          RELEASE_KEYSTORE_B64: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          S2ARM_ANDROID_IMAGE: s2arm-android-build:1
+          S2ARM_ANDROID_CACHE: s2arm-android-build-cache
+          S2ARM_ANDROID_CS_SERVICES: static
+          S2ARM_ANDROID_VK_ENGINE: "1"
+          S2ARM_ANDROID_VK_BACKEND: nvk
         run: |
           set -euo pipefail
           case "$BUILD_TYPE" in
-            release) GRADLE_TASK=:app:assembleRelease; APK=app/build/outputs/apk/release/app-release.apk ;;
-            debug) GRADLE_TASK=:app:assembleDebug; APK=app/build/outputs/apk/debug/app-debug.apk ;;
+            release|debug) ;;
             *) echo "Unsupported build type: $BUILD_TYPE" >&2; exit 2 ;;
           esac
-          docker volume create s2arm-android-build-cache >/dev/null
-          docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            --mount "type=bind,source=$PWD,target=/src" \
-            --mount type=volume,source=s2arm-android-build-cache,target=/cache \
-            --env HOME=/cache/home \
-            --env S2A_BUILD_CACHE=/cache \
-            --env GRADLE_USER_HOME=/cache/gradle \
-            --env ANDROID_USER_HOME=/cache/android-user \
-            --env S2A_ANDROID_BUILD_TOOLS=36.0.0 \
-            --env S2ARM_ANDROID_CS_SERVICES=static \
-            --env S2ARM_ANDROID_VK_ENGINE=1 \
-            --env S2ARM_ANDROID_VK_BACKEND=nvk \
-            --env GRADLE_TASK="$GRADLE_TASK" \
-            --env APK="$APK" \
-            --env RELEASE_KEYSTORE_B64 \
-            --env RELEASE_KEYSTORE_PASSWORD \
-            --workdir /src/android \
-            --entrypoint bash \
-            s2arm-android-build:1 -euc '
-              mkdir -p "$HOME" "$GRADLE_USER_HOME" "$ANDROID_USER_HOME"
-              if [ -n "${RELEASE_KEYSTORE_B64:-}" ] || [ -n "${RELEASE_KEYSTORE_PASSWORD:-}" ]; then
-                test -n "${RELEASE_KEYSTORE_B64:-}" && test -n "${RELEASE_KEYSTORE_PASSWORD:-}" || { echo "Both release signing secrets are required" >&2; exit 2; }
-                printf %s "$RELEASE_KEYSTORE_B64" | base64 -d > "$ANDROID_USER_HOME/s2arm-release.p12"
-                printf %s "$RELEASE_KEYSTORE_PASSWORD" > "$ANDROID_USER_HOME/s2arm-release.p12.pass"
-                chmod 600 "$ANDROID_USER_HOME/s2arm-release.p12" "$ANDROID_USER_HOME/s2arm-release.p12.pass"
-                export S2ARM_ANDROID_RELEASE_KEYSTORE="$ANDROID_USER_HOME/s2arm-release.p12"
-              fi
-              # Explicitly fetch and verify the pinned codec source archives before the offline compile phase.
-              bash codecs/build.sh --prepare-sources
-              bash cs/build.sh
-              bash openssl/build.sh
-              # Prepare pinned Capstone/LZ4 sources required by the game-mode NRO rewriter.
-              python3 /src/runtime/rewriter/prepare_deps.py /src/build/rewriter-deps
-              export S2A_REWRITER_DEPS=/src/build/rewriter-deps
-              gradle --no-daemon --project-cache-dir /src/build/android-gradle-project "$GRADLE_TASK" -Ps2arm.nativeMode=game -Ps2arm.rewriterDeps=/src/build/rewriter-deps
-              python3 verify-apk.py "$APK"
-              "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "$APK"
-            '
-          test -s "android/$APK"
-          mkdir -p dist
-          cp "android/$APK" "dist/S2Arm-${BUILD_TYPE}-universal.apk"
-          sha256sum "dist/S2Arm-${BUILD_TYPE}-universal.apk" | tee dist/SHA256SUMS.txt
+          python3 android/tools/engine_template.py \
+            --out "build/android-engine-$BUILD_TYPE" \
+            --payload-dir build/android-builder \
+            --variant "$BUILD_TYPE"
 
-      - name: Upload APK
+          APK="build/android-engine-$BUILD_TYPE/universal-unsigned.apk"
+          test -s "$APK"
+          # engine_template verifies package identity, no bundled game, payload,
+          # game-provider link report, optimized native code and 16 KB alignment.
+          python3 android/tools/apk_sign.py sign "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+
+          mkdir -p dist
+          cp "$APK" "dist/S2Arm-$BUILD_TYPE-universal.apk"
+          cp "build/android-engine-$BUILD_TYPE/identity.json" dist/identity.json
+          cp build/android-builder/payload-stamp dist/payload-stamp
+          cp build/android-builder/manifest.json dist/payload-manifest.json
+          sha256sum dist/S2Arm-"$BUILD_TYPE"-universal.apk dist/identity.json \
+            dist/payload-stamp dist/payload-manifest.json | tee dist/SHA256SUMS.txt
+
+      - name: Upload APK and verified payload metadata
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: S2Arm-${{ inputs.build_type }}-universal-apk
           path: |
             dist/S2Arm-${{ inputs.build_type }}-universal.apk
+            dist/identity.json
+            dist/payload-stamp
+            dist/payload-manifest.json
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
