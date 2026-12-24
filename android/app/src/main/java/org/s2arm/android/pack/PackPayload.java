@@ -26,9 +26,10 @@ import java.util.zip.GZIPInputStream;
  * rootfs/、tool/、s2a-fonts/ 三个顶层目录；payload-stamp = payload.pkg 的 sha256；manifest.json 带
  * payload_bytes 与要逐个核对的 sha256（现为 rootfs/usr/lib/s2a/libs2a_execld.so）。
  *
- * <p>期望戳记随 APK 走（app/build.gradle 的 payloadStampAssets 把同一次发版的 payload-stamp 与 manifest.json 打进
- * assets/payload/，{@link #readStamp} 读）。重建（{@link #rebuild}）：解包前先核整个 payload.pkg 的 sha256 = 期望戳记，不符就报
- * 真实原因、本机旧环境一点不动；核过才删戳记、删三个顶层目录、解包（边解边再算一遍，防解包中途文件被换）、核清单里的文件，
+ * 首次安装所需的期望戳记随 APK 走（app/build.gradle 的 payloadStampAssets 把 payload-stamp 与 manifest.json 打进
+ * assets/payload/，{@link #readStamp} 读）。PackService 只在 app-private pack-env 文件夹不存在时读取它；已有环境不按整包戳记判断更新。
+ * 重建（{@link #rebuild}）：解包前先核整个 payload.pkg 的 sha256 = 期望戳记，不符就报真实原因、本机旧环境一点不动；
+ * 核过才删戳记、删三个顶层目录、解包（边解边再算一遍，防解包中途文件被换）、核清单里的文件，
  * 再跑 guest 修补（guest_fix.py 把 rootfs 里的绝对符号链接 / shebang 改到 rootfs 自己的文件；fix_globalization.py 给 .NET
  * 的 runtimeconfig 声明 invariant 模式），最后用 python 导入出包硬门要的包做自检；全过才写戳记。中途断了，下次启动戳记对不上，
  * 整个重来。
