@@ -99,7 +99,7 @@ static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *
 static void same_close(int s) { struct sm_list *p = &g_sm_l[s]; const int big = p->n > SM_NB; p->e = g_sm_open[s]; p->ok = g_sm_mode && !big && !p->e.lbusy; }   // 解析前有日志事件正写到一半（读者会停在它前面）：结果不给下一笔；跟踪不可靠 / 取不到页代号 / 加保护没落地由 rp_buf 推解析代号
 // #3457：c2 贴图 + 游戏 UBO 采样器（src_reg2 = NVN_GPU_SAMP2_UBO | 下标）的采样器号逐笔从常量缓冲读，同 TEXU 不进「贴图相同」短路
 static int same_tex_kind(const nvn_gpu_layout_ent *e) {
-    switch (e->src_kind) { case NVN_RB_TBUF: case NVN_RB_TBUFU: case NVN_RB_FBC: case NVN_RB_TEXU: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMG: return 1; case NVN_RB_TEX: return e->count > 1 || (e->src_reg2 != UINT16_MAX && !(e->src_reg2 & NVN_GPU_SAMP2_CONST) && (e->src_reg2 & NVN_GPU_SAMP2_UBO)); default: return 0; }
+    switch (e->src_kind) { case NVN_RB_TBUF: case NVN_RB_TBUFU: case NVN_RB_FBC: case NVN_RB_TEXU: case NVN_RB_TEXP: case NVN_RB_IMGP: case NVN_RB_SAMPP: case NVN_RB_IMG: return 1; case NVN_RB_TEX: return e->count > 1 || (e->src_reg2 != UINT16_MAX && !(e->src_reg2 & NVN_GPU_SAMP2_CONST) && (e->src_reg2 & NVN_GPU_SAMP2_UBO)); default: return 0; }
 }
 static void sm_tex_ver(uint64_t v[RP_PROG_STAGES][3]) { for (int st = 0; st < RP_PROG_STAGES; st++) { v[st][0] = rp_V.tex[st]; v[st][1] = rp_V.samp[st]; v[st][2] = rp_V.img[st]; } }
 static uint64_t g_sm_tex_ls_now;

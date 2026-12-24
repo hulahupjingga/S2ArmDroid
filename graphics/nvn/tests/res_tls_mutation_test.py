@@ -30,6 +30,8 @@ int test_res_slot_owns(int slot, nvn_gpu_view view) {
 """
 
 MUTANTS = (
+    ("补存储用途前不恢复尾段替身", "if (x && x->pbase && !proxy_back_locked(x, unsupported)) {",
+     "if (0) {", "storage-proxy-restored"),
     ("线程内 AFBC 代号", "static _Atomic uint64_t g_afbc_generation;",
      "static _Thread_local _Atomic uint64_t g_afbc_generation;", "shared-afbc-generation"),
     ("共享线程状态", "_Alignas(64) static _Thread_local struct rp_res_tls g_rtls;",
@@ -98,7 +100,7 @@ def main():
                     raise SystemExit(f"锚点缺失或重复：{name}")
                 run(code.replace(anchor, replacement), expected)
             print("【负对照结束】", flush=True)
-            print("✓ t_res_tls：正例与 5 个变异通过", flush=True)
+            print(f"✓ t_res_tls：正例与 {len(MUTANTS)} 个变异通过", flush=True)
 
 
 if __name__ == "__main__":

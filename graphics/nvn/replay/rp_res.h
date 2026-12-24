@@ -213,6 +213,17 @@ nvn_gpu_samp rp_sampler_for_query(void);
 // 整池数组（NVN_RB_TEXP / SAMPP）的池快照：按键缓存、登记纪元变了才重建；NULL = 建不出，*why 是具名跳过的原因。线程：[提交]，开通道前
 // 整笔取表、查依赖与绑定须在同一提交线程的资源借用窗口内；窗口结束后由命令段持有已绑的表。
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why);
+// 计算存储图像与采样池共用登记事件和快照寿命。整表与增量都用同一份单槽解析，不持有程序或登记表指针。
+struct rp_image_pool_decl {
+    uint8_t access, difmt;
+    uint32_t dummy_format;
+    nvn_gpu_pool_item (*resolve)(nvn_gpu_cmd c, int id, uint8_t dtt, uint8_t dcls, uint8_t difmt);
+};
+nvn_gpu_pool_table rp_image_pool_table(nvn_gpu_cmd c, int base, uint32_t n, uint8_t dtt, uint8_t dcls,
+                                       const struct rp_image_pool_decl *image, const char **why);
+// 返回具名错误则本笔不能建表。永久缺存储能力记账后留空槽（*out == NULL）。
+const char *rp_image_pool_view(const tex_t *t, const view_t *v, nvn_gpu_cmd c, nvn_gpu_view *out);
+void rp_image_pool_mark_writes(nvn_gpu_pool_table table);
 // 这张贴图的内容从此以 GPU 为准（当了渲染目标 / 被拷贝写 / 被着色器写）：不再从游戏内存重传。
 void rp_tex_mark_gpu_written(const tex_t *t);
 // 提交末尾（这次提交里的 GPU 写都录完之后，rp_exec.c 交主段前）：GPU 写进「CPU 可见」贴图的内容要落回游戏内存的，各级拷进暂存缓冲（rp_res.c gland_*）。线程：[提交]

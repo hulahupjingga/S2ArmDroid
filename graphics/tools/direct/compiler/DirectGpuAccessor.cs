@@ -32,7 +32,7 @@ namespace S2A.DirectCompiler
         // 下标 0 是真下标，所以「有没有」只看 >= 0；与 SamplerSlot（采样器也在 c2 表里）互斥。
         public int ConstSampler = -1;
         // 整池数组（追不到槽的句柄，翻译器 BindlessElimination 回退：贴图按整个贴图池、采样器按整个采样器池建数组，下标是句柄的 20 / 12 位编号）：
-        //   "texture" / "sampler"，null = 不是。宿主按 NVN 池建快照、布局来源 NVN_RB_TEXP / NVN_RB_SAMPP 绑整表（nvn_backend.h nvn_gpu_pool_*），此时 Slot = -1
+        //   "texture" / "sampler" / "image"，null = 不是。宿主按 NVN 池建快照、布局来源 NVN_RB_TEXP / NVN_RB_SAMPP / NVN_RB_IMGP 绑整表（nvn_backend.h nvn_gpu_pool_*），此时 Slot = -1
         public string Pool;
         public int SpillBytesPerGroup;   // kind == "spill"：每个线程组的字节数
         // Storage address provenance, resolved from ShaderProgram.Info.SBuffers.
@@ -164,6 +164,7 @@ namespace S2A.DirectCompiler
         {
             _profile = profile; _program = program; _stage = stage; _stageIndex = stageIndex;
             _allocator = allocator; Queries = queries;
+            TextureDescriptorCount = program.TextureArrayLength;
             _requiresLinkedVaryingInterface = requiresLinkedVaryingInterface;
         }
 
@@ -575,8 +576,10 @@ namespace S2A.DirectCompiler
         // 请求里的池长（整池数组的长度据此判定，见 DirectShaderCompiler.ResolvePoolSlots）
         public int TexturePoolLength => _program.TextureArrayLength;
         public int SamplerPoolLength => _program.SamplerArrayLength;
+        // 整池图像的第二次发射包含布局尾项，原请求和绑定合同里的池容量不变。
+        internal int TextureDescriptorCount { get; init; }
         public int QueryTextureArrayLengthFromPool() =>
-            Record("QueryTextureArrayLengthFromPool", "stage=" + _stage.Stage, _program.TextureArrayLength, "texture-pool-capacity");
+            Record("QueryTextureArrayLengthFromPool", "stage=" + _stage.Stage, TextureDescriptorCount, "texture-pool-capacity");
         public int QuerySamplerArrayLengthFromPool() =>
             Record("QuerySamplerArrayLengthFromPool", "stage=" + _stage.Stage, _program.SamplerArrayLength, "sampler-pool-capacity");
         public int QueryTextureArrayLengthFromBuffer(int slot)

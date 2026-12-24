@@ -363,11 +363,14 @@ static int parse_binding_list(struct s2a_jv bindings, int v2, struct fd_stage *s
               //   count 是池长，上限 65534（布局项 count 16 位，还要一项表尾 dummy）。形状不对整份拒，不退化成「从槽 0 起的数组」
               struct s2a_jv cnt = { NULL, 0 }, tmp; uint32_t cnt_v = 0;
               const int stage_idx = nvn_vk_program_graphics_stage_index(dst->stage);
-              const int is_buf = !s2a_jv_str(pool, pool_text, sizeof pool_text) && !strcmp(pool_text, "buffer-texture");
-              if (s2a_jv_str(pool, pool_text, sizeof pool_text) || (!is_buf && strcmp(pool_text, "texture") && strcmp(pool_text, "sampler")) ||
+              if (s2a_jv_str(pool, pool_text, sizeof pool_text)) return fail(why, why_size, "invalid pool array binding");
+              if (!strcmp(pool_text, "image"))
+                  return fail(why, why_size, "graphics storage image pool is not implemented");
+              const int is_buf = !strcmp(pool_text, "buffer-texture");
+              if ((!is_buf && strcmp(pool_text, "texture") && strcmp(pool_text, "sampler")) ||
                   !v2 || dst->kind != 2 || has_slot || !s2a_jv_obj_find(b, "samp_slot", &tmp) || !s2a_jv_obj_find(b, "constSampler", &tmp) ||
                   !s2a_jv_obj_find(b, "uboSlot", &tmp) || s2a_jv_obj_find(b, "count", &cnt) || s2a_jv_u32(cnt, &cnt_v) || cnt_v < 2 || cnt_v > 0xfffe ||
-                  stage_idx < 0 || stage_idx > 4)   // 只认图形阶段（计算分发不建池快照）
+                  stage_idx < 0 || stage_idx > 4)   // 这里只认图形阶段，计算绑定由 compute_pool_binding 校验
                   return fail(why, why_size, "invalid pool array binding");
               if (is_buf) {
                   // 整池纹素缓冲（NVN_RB_TEXP，描述符 UNIFORM_TEXEL_BUFFER）：SPIR-V 必须确实声明 Dim=Buffer 采样图；
@@ -881,26 +884,44 @@ static int compute_const_sampler(struct s2a_jv b, struct s2a_jv csamp, int v2, i
     if (compute_u32(us, ubo_slot) || *ubo_slot >= 16u || compute_u32(uo, ubo_off) || *ubo_off > 0xffffu || (*ubo_off & 3u)) return -1;
     return 1;
 }
-/* 整池数组绑定（pool = "texture" / "sampler"）：整个 NVN 贴图池 / 采样器池当一个描述符数组（编译器 ResolvePoolSlots，
- * 着色器按运行时下标取句柄、追不到槽时的回退）。合同与图形阶段同一份（nvn_vk_program_parse 的 pool 分支）：只认 v2 的贴图绑定、
+/* 整池数组绑定（pool = "texture" / "sampler" / "image"）：整个 NVN 贴图池 / 采样器池当一个描述符数组（编译器 ResolvePoolSlots，
+ * 着色器按运行时下标取句柄、追不到槽时的回退）。合同与图形阶段同一份（nvn_vk_program_parse 的 pool 分支）：只认 v2 的贴图或存储图像绑定、
  * 不带任何槽位来源，count 是池长 2..0xfffe（布局项 count 是 16 位，还要一项表尾 dummy）；计算侧另要求 stage 是 cs，
  * 且不带存储来源字段 / 每组字节数。形状不对整份拒，不退化成「从槽 0 起的数组」。返回 NULL = 已填好 dst，否则是拒绝原因。 */
-static const char *compute_pool_binding(struct s2a_jv b, struct s2a_jv pool, int v2, uint32_t count, struct fd_binding *dst) {
+static const char *compute_pool_binding(struct s2a_jv b, struct s2a_jv pool, int v2, uint32_t count, struct fd_stage *stage, struct fd_binding *dst) {
     static const char *const forbidden[] = {
         "slot", "samp_slot", "constSampler", "uboSlot", "uboOffset", "uboHandle",   /* 槽位 / 句柄来源 */
-        "rw", "cbSlot", "cbOffset", "nvnSlot", "uboPtr", "pushSlot", "pushOffset",    /* 存储来源 */
+        "cbSlot", "cbOffset", "nvnSlot", "uboPtr", "pushSlot", "pushOffset", "sampler", /* 存储 / 采样器来源 */
         "bytesPerGroup" };                                                            /* spill */
     char text[16];
     struct s2a_jv extra;
-    if (s2a_jv_str(pool, text, sizeof text) || (strcmp(text, "texture") && strcmp(text, "sampler")))
-        return "compute pool array: pool is neither texture nor sampler";
+    if (s2a_jv_str(pool, text, sizeof text) || (strcmp(text, "texture") && strcmp(text, "sampler") && strcmp(text, "image")))
+        return "compute pool array: unknown pool kind";
+    const int image = !strcmp(text, "image");
     if (!v2) return "compute pool array needs a v2 result";
-    if (dst->kind != 2 || dst->is_support) return "compute pool array on a non-texture binding";
+    if (dst->kind != (image ? 3 : 2) || dst->is_support) return "compute pool array kind mismatch";
     if (!compute_string_is(b, "stage", "cs")) return "compute pool array binding stage is not cs";
     if (count < 2 || count > 0xfffe) return "compute pool array length is outside 2..65534";
     for (unsigned k = 0; k < sizeof forbidden / sizeof forbidden[0]; ++k)
         if (!s2a_jv_obj_find(b, forbidden[k], &extra)) return "compute pool array binding carries a slot or storage source field";
-    dst->pool = (uint8_t)(strcmp(text, "texture") ? 2 : 1);
+    const int has_rw = !s2a_jv_obj_find(b, "rw", &extra);
+    if (image) {
+        const struct image_slot *slot = stage_image_slot(stage, (uint32_t)dst->set, (uint32_t)dst->binding);
+        if (compute_string_is(b, "source", "buffer-image") || (slot && slot->storage_buffer == 1))
+            return "buffer storage image pool is not implemented";
+        struct s2a_jv source;
+        if (!s2a_jv_obj_find(b, "source", &source) && !compute_string_is(b, "source", "image"))
+            return "compute storage image pool source invalid";
+        if (!slot || slot->storage_buffer != 0 || !slot->decl.known || slot->decl.cls > 2 || slot->decl.format >= 40)
+            return "compute storage image pool declaration invalid";
+        // 越界索引夹到表尾。SPIR-V 必须也声明占位项，否则写会落在最后一张真实贴图。
+        if (slot->storage_count != count + 1)
+            return "compute storage image pool array length mismatch";
+        int rw = 1;   // 缺少读写事实时按可写处理，不漏记首写
+        if (has_rw && s2a_jv_bool(extra, &rw)) return "compute storage image pool rw is not a boolean";
+        dst->storage_writable = (uint8_t)rw;
+    } else if (has_rw) return "compute pool array binding carries a slot or storage source field";
+    dst->pool = (uint8_t)(image ? 3 : strcmp(text, "texture") ? 2 : 1);
     dst->count = (uint16_t)count;
     snprintf(dst->stage, sizeof dst->stage, "cs");
     dst->stage_idx = 5;   /* NVN CS index, same as the other compute bindings. */
@@ -1003,7 +1024,7 @@ int nvn_vk_program_parse_compute(const uint8_t *bytes, size_t length,
         else if (compute_string_is(b, "kind", "poolMark")) dst->kind = 5;   // 整池贴图已读标记（同图形）
         else CS_FAIL("unknown compute binding kind");
         if (has_pool) {   // 整池数组（计算分发按池建快照绑整表，回放 rp_dispatch）：形状整体核、自己收口，不进下面的槽位 / 来源检查，也不当成普通贴图数组
-            const char *bad = compute_pool_binding(b, pool_v, v2, u, dst);
+            const char *bad = compute_pool_binding(b, pool_v, v2, u, &out->stage, dst);
             if (bad) CS_FAIL(bad);
             out->binding_count++;
             continue;

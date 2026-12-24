@@ -353,6 +353,10 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
     }
     if (fake_cs_success > 1) {
         const char *code = fake_cs_success == 2 ? S2A_SAMPLER_QUERY_SPV : S2A_SAMPLER_SAMPLE_SPV;
+        // 手搭 3:0 的 R32ui 存储图像数组 [64 + 表尾]，只把 Dim 从 2D 换成 Buffer 做负对照。
+        if (fake_cs_success >= 12 && fake_cs_success <= 17)
+            code = fake_cs_success == 14 ? "AwIjBwADAQAAAAAABwAAAAAAAABHAAQABgAAACIAAAADAAAARwAEAAYAAAAhAAAAAAAAABUABAABAAAAIAAAAAAAAAAZAAkAAgAAAAEAAAAFAAAAAAAAAAAAAAAAAAAAAgAAACEAAAArAAQAAQAAAAMAAABBAAAAHAAEAAQAAAACAAAAAwAAACAABAAFAAAAAAAAAAQAAAA7AAQABQAAAAYAAAAAAAAA" :
+                                         "AwIjBwADAQAAAAAABwAAAAAAAABHAAQABgAAACIAAAADAAAARwAEAAYAAAAhAAAAAAAAABUABAABAAAAIAAAAAAAAAAZAAkAAgAAAAEAAAABAAAAAAAAAAAAAAAAAAAAAgAAACEAAAArAAQAAQAAAAMAAABBAAAAHAAEAAQAAAACAAAAAwAAACAABAAFAAAAAAAAAAQAAAA7AAQABQAAAAYAAAAAAAAA";
         // 4：整池数组（v2 结果：贴图池 8448 项 + 采样器池 1280 项，#1594 片 8）；5：同样 8448 项但不带 pool 的普通数组（计算侧仍不接，ARRAY_UNSUPPORTED）；
         // 6：带 pool 但池长只有 1（形状不对，整份拒，走 compute_program_parse_failed 而不是 ARRAY_UNSUPPORTED）
         // 7：贴图字在游戏常量缓冲里的常量采样器（uboSlot 2 / uboOffset 160 / 池下标 260，#1594 片 10）；
@@ -378,6 +382,16 @@ static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req
             "[{\"stage\":\"cs\",\"kind\":\"texture\",\"source\":\"texture\",\"set\":2,\"binding\":0,\"count\":1,"
             "\"uboHandle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":3,\"offset\":164,\"sid\":false}},"
             "\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":2,\"offset\":160,\"pair\":{\"slot\":3,\"offset\":164,\"sid\":false}}}}]" :
+            fake_cs_success == 17 ?   // SPIR-V 也是 65 项：没有第 66 项兜住越界索引
+            "[{\"stage\":\"cs\",\"kind\":\"image\",\"source\":\"image\",\"set\":3,\"binding\":0,\"count\":65,\"pool\":\"image\"}]" :
+            fake_cs_success == 16 ?
+            "[{\"stage\":\"cs\",\"kind\":\"image\",\"source\":\"image\",\"set\":3,\"binding\":0,\"count\":63,\"pool\":\"image\"}]" :
+            fake_cs_success == 12 || fake_cs_success == 14 ?
+            "[{\"stage\":\"cs\",\"kind\":\"image\",\"source\":\"image\",\"set\":3,\"binding\":0,\"count\":64,\"pool\":\"image\",\"rw\":true}]" :
+            fake_cs_success == 13 ?
+            "[{\"stage\":\"cs\",\"kind\":\"image\",\"source\":\"image\",\"set\":3,\"binding\":0,\"count\":64,\"pool\":\"image\",\"rw\":false}]" :
+            fake_cs_success == 15 ?
+            "[{\"stage\":\"cs\",\"kind\":\"image\",\"source\":\"buffer-image\",\"set\":3,\"binding\":0,\"count\":64,\"pool\":\"image\"}]" :
             fake_cs_success == 11 ?
             "[{\"stage\":\"cs\",\"kind\":\"poolMark\",\"set\":1,\"binding\":0,\"count\":1}]" :
             "[{\"stage\":\"cs\",\"kind\":\"storage\",\"set\":1,\"binding\":0,\"count\":1,\"rw\":true,\"cbSlot\":0,\"cbOffset\":784,\"nvnSlot\":0},"
@@ -2775,6 +2789,28 @@ static void query_sampler_test(void) {
 //   同样 8448 项但不带 pool 的普通数组：仍拒（装载 0 次）、记 texture_pool_array_unsupported 一次，原因带 stage / 长度与这份代码的 8 字节程序键
 //   （rp_S.skey[5] 按字节十六进制，同现编日志里的键），多个身份 / 多份代码的同类拒绝才能逐个对上
 static void compute_pool_test(void) {
+    for (int mode = 12; mode <= 17; mode++) {
+        rp_state_reset(); rp_shader_reset(); nvn_unimpl_reset(); source(); bind_pools(mode == 17 ? 65 : 64);
+        separate_fixture = 1; last_red[0] = 0; fake_cs_success = mode; cs_loads = 0;
+        const struct rp_prog *p = NULL;
+        const int rc = rp_shader_resolve_compute(&p);
+        if (mode == 16 || mode == 17) {
+            CHECK(rc && !p && !cs_loads && strstr(last_red, "image pool array length"),
+                  "SPIR-V image pool length 65 with guest count %d must fail before load: %s", mode == 17 ? 65 : 63, last_red);
+            continue;
+        }
+        if (mode >= 14) {
+            CHECK(rc && !p && !cs_loads && strstr(last_red, "buffer storage image pool"), "buffer storage image pool rejected: %s", last_red);
+            continue;
+        }
+        CHECK(!rc && p && p->nent[0] == 1 && cs_loads == 1, "compute image pool loads (mode=%d): %s", mode, last_red);
+        if (rc || !p) continue;
+        const nvn_gpu_layout_ent *e = &p->ent[0][0];
+        CHECK(e->src_kind == NVN_RB_IMGP && e->cls == NVN_GPU_RES_IMAGE && e->count == 65 && e->set == 3 &&
+              e->access == (NVN_GPU_ACC_R | (mode == 12 ? NVN_GPU_ACC_W : 0)) && e->stages == (1u << NVN_GPU_SH_CS) &&
+              p->dtt[0][0] == NVN_TEXTURE_TARGET_2D + 1 && p->dcls[0][0] == 1 && p->difmt[0][0] == 33,
+              "compute storage array retains layout, declaration and access (mode=%d)", mode);
+    }
     for (int mode = 4; mode <= 6; ++mode) {
         rp_state_reset(); rp_shader_reset(); nvn_unimpl_reset(); source(); bind_pools(100); separate_fixture = 1; last_red[0] = 0;
         rp_S.skey[0][0] ^= 0xff;   // source() 把图形 VS 阶段的键也设成同一个值；错开它，日志里取错阶段的键才会被抓到（计算只认 skey[5]）

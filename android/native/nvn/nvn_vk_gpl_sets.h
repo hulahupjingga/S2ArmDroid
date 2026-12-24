@@ -92,7 +92,7 @@ static inline int nvn_vk_gpl_sets_remap(int is_fs, const uint32_t *src_words, si
     uint32_t n_ubo = 0;
     for (uint32_t i = 0; i < nent; i++) {
         if (ents[i].set != 0u) return NVK_GPL_SETS_SKIP;
-        if (ents[i].src_kind == NVN_RB_TEXP || ents[i].src_kind == NVN_RB_SAMPP) return NVK_GPL_SETS_SKIP;
+        if (ents[i].src_kind == NVN_RB_TEXP || ents[i].src_kind == NVN_RB_SAMPP || ents[i].src_kind == NVN_RB_IMGP) return NVK_GPL_SETS_SKIP;
         const int is_single_ubo = (ents[i].cls == NVN_GPU_RES_UBO && ents[i].count <= 1u);
         new_set[i] = (uint8_t)(is_single_ubo ? set_ubo : set_nonubo);
         new_bind[i] = ents[i].binding;

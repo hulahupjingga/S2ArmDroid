@@ -9,6 +9,7 @@
 
 #include "nvn_plat.h"
 
+extern int nvn_gpu_vk_test_storage_pool(void);
 extern int nvn_gpu_vk_test_pool_race(void);
 extern int nvn_gpu_vk_test_pool_view_lookup(uint32_t count, uint64_t *probes);
 extern int nvn_gpu_vk_test_pool_view_equiv(uint32_t count, uint32_t ops, uint32_t seed, uint32_t *mismatch);
@@ -37,6 +38,9 @@ int main(void) {
         return 1;
     }
     printf("pool bind race: PASS\n");
+    bad = nvn_gpu_vk_test_storage_pool();
+    if (bad) { printf("FAIL storage image pool: %d failures\n", bad); return 1; }
+    printf("storage image pool: PASS\n");
     enum { VIEW_COUNT = 4096, PROBE_BUDGET = VIEW_COUNT * 16 };
     uint64_t probes = 0;
     bad = nvn_gpu_vk_test_pool_view_lookup(VIEW_COUNT, &probes);

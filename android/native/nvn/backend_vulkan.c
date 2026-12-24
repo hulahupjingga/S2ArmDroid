@@ -103,7 +103,7 @@ void nvn_vk_pd_non_replay_submit(void) {
 #include "spirv_gather_bias.h"
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 34, "核对 Vulkan 后端与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 35, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
@@ -570,6 +570,9 @@ struct nvn_gpu_pool_table_s {
     uint32_t *ihead;    // 对应槽的链头（uviews 下标）
     struct nvn_gpu_pool_table_s *next;
 };
+static inline int pool_is_image(uint32_t kind) {
+    return kind == NVN_GPU_POOL_IMAGE || kind == NVN_GPU_POOL_STORAGE_IMAGE;
+}
 static void pool_destroy_locked(struct nvn_gpu_pool_table_s *table);
 static void pool_blk_drain_locked(void);
 // 按图索引的查找（feedback.inc 在 pool.inc 之前被包含，所以放在这里）：同一张图的第一项（uviews 下标），没有 = UINT32_MAX；表有索引（ikey != NULL）才能调。
@@ -7871,6 +7874,8 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
         uint32_t cnt[NVN_GPU_RES_N] = {0}; uint8_t maxset = 0;
         for (uint32_t i = 0; i < s->layout->nent; i++) {
             const nvn_gpu_layout_ent *e = &s->layout->ent[i];
+            if (e->src_kind == NVN_RB_IMGP && (s->stage != NVN_GPU_SH_CS || e->cls != NVN_GPU_RES_IMAGE || e->count < 3))
+                return spv_dev_fail(err, "storage image pool requires a compute storage image array");
             if (e->cls < NVN_GPU_RES_N) cnt[e->cls] += e->count ? e->count : 1;
             if (e->set > maxset) maxset = e->set;
         }
@@ -14504,6 +14509,15 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     if (ind && x | y | z) { set_sticky(c, NVN_GPU_E_ARG, "间接 dispatch 与计数不能同时给"); return; }
     if (ind) { if (!buf_range(ind, off, 12)) { set_sticky(c, NVN_GPU_E_ARG, "间接 dispatch 参数越界"); return; } }
     c->pipe = p;
+    // 计算没有附件反馈副本。每次派发都核对整池当前布局（即使描述符组沿用），包含可写占位项。
+    if (c->pool_active) for (uint32_t i = 0; i < p->stage_nent[NVN_GPU_SH_CS] && i < 64; i++) {
+        nvn_gpu_pool_table t = c->pool_binds[NVN_GPU_SH_CS][i];
+        if (!t || t->kind != NVN_GPU_POOL_STORAGE_IMAGE) continue;
+        nvn_gpu_view v;
+        for (uint32_t j = 0; (v = nvn_gpu_pool_access_view(t, j)) != NULL; j++)
+            image_barrier(c, v->tex, VK_IMAGE_LAYOUT_GENERAL);
+        if (!rc_is(c->sticky, NVN_GPU_OK)) return;
+    }
     if (!feedback_prepare(c, 1)) return;
     if (!bind_descriptor_groups(c, p, 1)) return;
     feedback_desc_bound(c);
@@ -14846,6 +14860,12 @@ int nvn_gpu_tex_view_format_upgrade(nvn_gpu_tex t, uint32_t format, int attachme
     return !tex_fmt_allowed(t, wanted);
 }
 
+// 只有明确不支持的格式 / 用途才能在存储图像池里换占位图。驱动错误不能当成永久缺能力缓存。
+static int image_create_error(VkResult r) {
+    if (r == VK_ERROR_FORMAT_NOT_SUPPORTED || r == VK_ERROR_FEATURE_NOT_PRESENT) return NVN_GPU_E_UNSUPPORTED;
+    return pipe_vk_res_code(r, NVN_GPU_E_FAILED);
+}
+
 static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_gpu_err *err, int *selected_astc) {
     const uint64_t tc_t0 = now_ns();
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
@@ -14968,8 +14988,9 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
             return fail(err, NVN_GPU_E_UNSUPPORTED, "多重采样计数/级数/目标不支持");
         VkImageFormatProperties ip = {0};
         VkImageCreateFlags flags = iflags | mut_flag;
-        if (vkGetPhysicalDeviceImageFormatProperties(g.phys, fmt, itype, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip) != VK_SUCCESS ||
-            storage_w > ip.maxExtent.width || storage_h > ip.maxExtent.height || layers > ip.maxArrayLayers)
+        const VkResult query = vkGetPhysicalDeviceImageFormatProperties(g.phys, fmt, itype, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip);
+        if (query != VK_SUCCESS) return fail(err, image_create_error(query), "重采样贴图格式查询失败（%d）", query);
+        if (storage_w > ip.maxExtent.width || storage_h > ip.maxExtent.height || layers > ip.maxArrayLayers)
             return fail(err, NVN_GPU_E_UNSUPPORTED, "设备不支持该格式/usage 的 %u 重采样贴图", samples);
         if (!(ip.sampleCounts & samples)) {
             uint32_t actual = samples <= 16 ? msaa_pick(samples, ip.sampleCounts) : 0;
@@ -15106,9 +15127,10 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     }
 
     const uint64_t tip_t0 = g_tip_on ? now_ns() : 0;   // 独立于 tc_t0 / nvk_hitch_log，确保排序使用真实建图耗时
-    if (vkCreateImage(g.d, &ci, NULL, &t->image) != VK_SUCCESS) {
+    const VkResult image_rc = vkCreateImage(g.d, &ci, NULL, &t->image);
+    if (image_rc != VK_SUCCESS) {
         free(t);
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreateImage 拒绝（格式 0x%x / usage 0x%x / %ux%u）", d->d.format, usage, storage_w, storage_h);
+        return fail(err, image_create_error(image_rc), "vkCreateImage 拒绝（格式 0x%x / usage 0x%x / %ux%u）", d->d.format, usage, storage_w, storage_h);
     }
     LIFE_ADD(0);
     VkMemoryDedicatedRequirements dedicated_req = {
@@ -15202,11 +15224,12 @@ static nvn_gpu_rc tex_create_impl(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, n
     vi.format = sample_fmt;
     vi.pNext = vu_def_next;
     vi.subresourceRange = (VkImageSubresourceRange){def_view_aspect, 0, levels, 0, itype == VK_IMAGE_TYPE_3D ? 1 : layers};   // 深度模板格式：采样只取深度面
-    if (vkCreateImageView(g.d, &vi, NULL, &t->view) != VK_SUCCESS) {
+    const VkResult view_rc = vkCreateImageView(g.d, &vi, NULL, &t->view);
+    if (view_rc != VK_SUCCESS) {
         vkDestroyImage(g.d, t->image, NULL);
         tex_release_memory(g.d, t, 0, 0);
         free(t);
-        return fail(err, NVN_GPU_E_OOM, "默认贴图视图创建失败");
+        return fail(err, image_create_error(view_rc), "默认贴图视图创建失败（%d）", view_rc);
     }
     LIFE_ADD(2);
     ma_req = req.size;
@@ -15323,7 +15346,7 @@ static int ma_holders_report_locked(char *buf, int maxl) {
     if (!ndang) return 0;
     for (struct nvn_gpu_view_s *v = g.views; v; v = v->all_next) { v->ma_pool = 0; v->ma_seg = 0; }
     for (struct nvn_gpu_pool_table_s *p = g.pools; p; p = p->next) {
-        if (p->kind != NVN_GPU_POOL_IMAGE || !p->objects) continue;
+        if (!pool_is_image(p->kind) || !p->objects) continue;
         int hit[MH_GRP + 1] = {0};
         for (uint32_t i = 0; i <= p->count; i++) {
             struct nvn_gpu_view_s *v = p->objects[i];
@@ -15573,9 +15596,10 @@ static nvn_gpu_rc view_create(nvn_gpu_tex th, const view_t *v, int color_attachm
         ci.pNext = &vu;  // 重解释只用于附件，不能继承视图格式可能不支持的存储等用途。
     } else ci.pNext = view_usage_next(t, ci.format, &vu);
     OC(OC_VIEW);
-    if (vkCreateImageView(g.d, &ci, NULL, &o->view) != VK_SUCCESS) {
+    const VkResult view_rc = vkCreateImageView(g.d, &ci, NULL, &o->view);
+    if (view_rc != VK_SUCCESS) {
         free(o);
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreateImageView 拒绝（格式 / 范围）");
+        return fail(err, image_create_error(view_rc), "vkCreateImageView 拒绝（%d）", view_rc);
     }
     o->tex = t;
     o->usage = ci.pNext ? vu.usage : t->usage;
@@ -16460,7 +16484,9 @@ int nvn_gpu_tex_zero(nvn_gpu_cmd ch, nvn_gpu_tex th) {
     struct nvn_gpu_cmd_s *c = ch;
     struct nvn_gpu_tex_s *t = th;
     if (!c || !t || !rc_is(c->sticky, NVN_GPU_OK) || c->in_pass) return 0;
-    if (!t->image || t->samples > 1 || t->bc_decoded) return 0;
+    if (!t->image || t->bc_decoded) return 0;
+    // 专用存储占位图也可能是多采样，按整图清零，不能用单样本缓冲上传。
+    if (t->samples > 1 && t->original_usage != NVN_GPU_TEX_STORAGE) return 0;
     if (t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
     if (nvn_vk_format_is_compressed(t->format) || nvn_vk_format_is_depth(t->format)) return 0;
     if (!(t->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;

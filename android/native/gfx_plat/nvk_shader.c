@@ -1555,9 +1555,16 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
     if (b->kind == 2 && b->texel_buffer && b->count == 1 && b->tex_slot >= 0) {
         e->cls = NVN_GPU_RES_TBUF; e->src_kind = NVN_RB_TBUF; e->src_reg = (uint16_t)b->tex_slot; return 1;
     }
-    // 整池数组（解析器 pool = 1 贴图池 / 2 采样器池）：布局来源 NVN_RB_TEXP / NVN_RB_SAMPP，整表一个绑定，count = 池长 + 1（表尾 dummy，
+    // 整池数组（解析器 pool = 1 贴图池 / 2 采样器池 / 3 计算存储图像池）：整表一个绑定，count = 池长 + 1（表尾 dummy，
     //   nvn_backend.h nvn_gpu_pool_*）；资源半边分开（贴图池只是贴图、采样器池只是采样器），回放按池建快照绑（rp_draw.c）。
     //   贴图池里声明为纹理缓冲（texel_buffer，SPIR-V Dim=Buffer）时类别是 NVN_GPU_RES_TBUF，池表写 UNIFORM_TEXEL_BUFFER 描述符数组。
+    if (b->kind == 3 && b->pool == 3) {
+        if (b->stage_idx != 5 || b->texel_buffer || b->count < 2 || b->count >= 0xffff) return 0;
+        e->cls = NVN_GPU_RES_IMAGE; e->src_kind = NVN_RB_IMGP;
+        e->count = (uint16_t)(b->count + 1);
+        if (b->storage_writable) e->access |= NVN_GPU_ACC_W;
+        return 1;
+    }
     if (b->kind == 2 && b->pool) {
         if (b->count >= 0xffff) return 0;
         const int tbuf_pool = b->pool == 1 && b->texel_buffer;

@@ -39,6 +39,8 @@ def barrier_mask(drop):   # 屏障位判据里去掉一个顺序位
 
 # (名字, 文件, [(锚点, 替换)], 期望红的那一行里必须出现的片段)
 mutations = [
+    ('计算存储图像池漏派发前屏障', DRAW, [('            bar |= NVN_BARRIER_INVALIDATE_SHADER_BIT;\n', '')],
+     'g_bar[g_nbar - 2].ndisp == n + 3'),
     ('屏障之后不拆通道（退回修前：只记位）', PASS, [(CUT, 'if (P.open && P.sw_split && 0) { rp_perf_add(RP_PERF_P_CUT_BAR, 1); rp_pass_end(c); }')],
      't_shader_write_barrier_split img=0 W b21 R：通道 1（期望 2）'),
     ('拆了通道不记读数', PASS, [(CUT, 'if (P.open && P.sw_split) { rp_pass_end(c); }')],

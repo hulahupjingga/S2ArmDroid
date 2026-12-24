@@ -444,6 +444,10 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     if (c->pool_active) for (int st = 0; st < 5; st++) {
         for (uint32_t i = 0; i < c->pipe->stage_nent[st] && i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i];
+            // 图形阶段绝不能把可写池改绑到只读反馈副本；正常路径在着色器装载和绑表时已经拒绝。
+            if (t && t->kind == NVN_GPU_POOL_STORAGE_IMAGE) {
+                set_sticky(c, NVN_GPU_E_UNSUPPORTED, "graphics storage image pool is not implemented"); return 0;
+            }
             if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
             const uint32_t set = c->pipe->stage_ents[st][i].set;
             if (!t->ikey) {   // 没有按图索引的表：逐项扫

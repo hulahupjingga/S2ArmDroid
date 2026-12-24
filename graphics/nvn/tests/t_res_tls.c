@@ -111,15 +111,38 @@ static void t_res_tls(void) {
     rp_view_pin_end();
     test_res_tls_snapshot(VIEW_ID, dtt, after);
     expect_state("local-unpin", after[1] == -1 && after[2] == -1 && after[3] == 0 && rp_view_pin_pending() == 0);
+#ifdef S2A_REPLAY_LINKED
+    // 已有采样图走真实换底分支。永久缺用途只留空该槽，临时分配失败必须上报，两者都不能丢掉旧图。
+    nvn_gpu_tex old = rp_tex_backend_by_serial(sampled.serial);
+    nvn_gpu_view v = NULL;
+    CHECK(old && !(old->d.usage & NVN_GPU_TEX_STORAGE));
+    g_image_create_error = NVN_GPU_E_UNSUPPORTED;
+    CHECK(!rp_image_pool_view(&sampled, NULL, &g_fake_cmd, &v) && !v && rp_tex_backend_by_serial(sampled.serial) == old);
+    g_image_create_error = NVN_GPU_E_OOM;
+    CHECK(rp_image_pool_view(&sampled, NULL, &g_fake_cmd, &v) && !v && rp_tex_backend_by_serial(sampled.serial) == old);
+    g_image_create_error = 0;
+    CHECK(!rp_image_pool_view(&sampled, NULL, &g_fake_cmd, &v) && v && v->of != old && (v->of->d.usage & NVN_GPU_TEX_STORAGE));
+#endif
     nvn_be_sub_commit();
     fake_complete(NVN_GPU_DONE_OK);
     res_fresh();
+}
+
+// 仅这个替身提供换底。先核取视图前的存储，避免取视图自行恢复原图掩盖漏掉的恢复。
+static void test_storage_proxy(const tex_t *t) {
+    CHECK(rp_tex_ensure_storage(t, &g_fake_cmd));
+    nvn_gpu_tex full = rp_tex_backend_by_serial(t->serial);
+    CHECK(full && full->d.d.width == 256 && full->d.d.levels == 4 && (full->d.usage & NVN_GPU_TEX_STORAGE));
+    expect_state("storage-proxy-restored", rp_tex_resolve(t, &g_fake_cmd) == full);
 }
 
 int main(void) {
     setenv("T_VIEW_MEMO", "1", 1);
     t_res_tls();
     t_decl_view_1d();
+    g_caps_norender = g_caps_stor[0] = NVN_FORMAT_R8;   // 采样图可回收、可补存储用途，不走 AFBC
+    CHECK(pool_reclaim_run(125, test_storage_proxy));
+    g_caps_norender = ~0u; g_caps_stor[0] = 0;
     if (!g_fail) printf("✓ t_res_tls：%d 检查全过\n", g_checks);
     return g_fail != 0;
 }

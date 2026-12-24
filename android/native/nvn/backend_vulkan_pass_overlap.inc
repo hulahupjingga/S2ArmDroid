@@ -69,7 +69,7 @@ static void open_rd_note(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p
         if (!c->pool_active) continue;
         for (uint32_t i = 0; i < sn && i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i];
-            if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
+            if (!t || !pool_is_image(t->kind)) continue;
             uint32_t k = 0;
             while (k < c->open_rd_npool && c->open_rd_pool[k] != t) k++;
             if (k < c->open_rd_npool) continue;
@@ -241,7 +241,7 @@ static int open_att_binds_conflict(const struct nvn_gpu_cmd_s *c, const struct n
         for (int st = 0; st < 5; st++) {
             for (uint32_t i = 0; i < p->stage_nent[st] && i < 64; i++) {
                 nvn_gpu_pool_table t = c->pool_binds[st][i];
-                if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
+                if (!t || !pool_is_image(t->kind)) continue;
                 if (!t->ikey) {
                     for (uint32_t j = 0; j <= t->count; j++) {
                         const struct nvn_gpu_view_s *v = t->objects[j];

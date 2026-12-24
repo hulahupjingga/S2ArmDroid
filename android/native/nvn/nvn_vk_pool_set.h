@@ -61,8 +61,9 @@ static inline int nvk_pool_set_image_slot(const uint32_t *code, size_t words, ui
     const uint32_t dim = code[image + 3], depth = code[image + 4], arrayed = code[image + 5], ms = code[image + 6];
     if (dim > 3u || depth > 2u || arrayed > 1u || ms > 1u) return -1;   // 1D / 2D / 3D / Cube 之外（Rect / Buffer / SubpassData）不在池里
     for (size_t at = 5; at < words; at += code[at] >> 16) {
-        if (code[at + 1] != sampled) continue;
+        // 只在标量类型声明里找结果 ID。OpEntryPoint 的第一个操作数是执行模型，GLCompute = 5 也可能是 float 的 ID。
         const uint32_t op = code[at] & 0xffffu;
+        if ((op != 21u && op != 22u) || (code[at] >> 16) < 3 || code[at + 1] != sampled) continue;
         if (op == 22u /* OpTypeFloat */ && (code[at] >> 16) >= 3 && code[at + 2] == 32u) slot = 0;
         else if (op == 21u /* OpTypeInt */ && (code[at] >> 16) == 4 && code[at + 2] == 32u) slot = code[at + 3] ? 1 : 2;
         break;
@@ -75,6 +76,7 @@ static inline int nvn_vk_pool_set_remap(uint32_t stage, const uint32_t *code, si
                                         uint32_t pset, uint32_t **out) {
     *out = NULL;
     if (!code || words < 5 || code[0] != 0x07230203u || !ents || !nent || stage > 5u) return NVK_POOL_SET_SKIP;
+    // 只搬采样池。计算存储图像池留在原图像组，混用时也不参与采样池的槽号分配。
     uint32_t npool = 0;
     for (uint32_t i = 0; i < nent; i++) {
         if (ents[i].src_kind == NVN_RB_TEXP || ents[i].src_kind == NVN_RB_SAMPP) npool++;

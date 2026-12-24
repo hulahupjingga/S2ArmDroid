@@ -12,6 +12,7 @@ struct image_id {
 struct image_slot {
     uint32_t set, binding;
     struct fd_image_declaration decl;
+    uint32_t storage_count;   // 一层定长存储图像数组，0 表示不能证明
     int8_t sampled_buffer, storage_buffer;
     uint8_t occupied;
 };
@@ -70,6 +71,19 @@ static const uint32_t *variable_image(const uint32_t *w, struct image_id *ids, u
     return id == UINT32_MAX ? NULL : w + ids[id].pos[strict];
 }
 
+// variable_image 已核过变量和指针。整池只接直接指向 OpTypeArray 的变量，长度须为 32 位整型常量。
+static uint32_t storage_array_length(const uint32_t *w, const struct image_id *ids, uint32_t bound,
+                                     uint32_t var, const uint32_t *image) {
+    const uint32_t *v = w + ids[var].pos[1];
+    const uint32_t *ptr = w + ids[v[1]].pos[1];
+    const uint32_t *a = w + image_pos(ids, bound, ptr[3], 1);
+    if (a[0] != ((4u << 16) | SpvOpTypeArray) || a[2] != image[1]) return 0;
+    const uint32_t *len = w + image_pos(ids, bound, a[3], 0);
+    if (len[0] != ((4u << 16) | SpvOpConstant)) return 0;
+    const uint32_t *type = w + image_pos(ids, bound, len[1], 0);
+    return type[0] == ((4u << 16) | SpvOpTypeInt) && type[2] == 32 ? len[3] : 0;
+}
+
 static void record_image_declaration(struct fd_image_declaration *d, const uint32_t *q,
                                      const uint32_t *w, const struct image_id *ids, uint32_t bound) {
     if (!q || q[4] > 2 || q[5] > 1 || q[6] > 1) return;
@@ -106,6 +120,7 @@ static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
         uint32_t id = 0;
         int strict = 1, loose = 1;
         switch (op) {
+        case SpvOpConstant: if (count == 4) id = q[2]; strict = 0; break;
         case SpvOpTypeInt: if (count >= 4) id = q[1]; strict = 0; break;
         case SpvOpTypeFloat: if (count >= 3) id = q[1]; strict = 0; break;
         case SpvOpTypeImage: if (count >= 9) id = q[1]; break;
@@ -150,6 +165,7 @@ static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
             !(q[3] == SpvDimBuffer && (q[5] || q[6]))) {
             if (q[7] != 2) slot->sampled_buffer = q[3] == SpvDimBuffer;
             if (q[7] != 1) slot->storage_buffer = q[3] == SpvDimBuffer;
+            if (q[7] == 2) slot->storage_count = storage_array_length(w, ids, bound, id, q);
         }
         slot->occupied = 1; slot->set = ids[id].set; slot->binding = ids[id].binding;
         if (!slot->decl.known)

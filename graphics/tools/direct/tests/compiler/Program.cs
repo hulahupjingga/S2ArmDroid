@@ -2787,6 +2787,80 @@ internal static unsafe class Program
             JsonElement stages = content.GetProperty("stages");
             Check(stages.GetArrayLength() == 1 && stages[0].GetProperty("stage").GetString() == "vs", "vs-only: exactly one stage, vs");
         }
+        // SUST.B 的句柄来自寄存器 R8（CS 的线程号或 FS 输入），不能追到一个固定槽。
+        {
+            // 对照 JSON 的逻辑容量 64，模块里必须有 65 项且下标上界为 64，不能把越界写夹到真实的第 63 号。
+            static bool HasImageTail(JsonElement stage)
+            {
+                var w = MemoryMarshal.Cast<byte, uint>(stage.GetProperty("spirv").GetBytesFromBase64());
+                var constants = new Dictionary<uint, uint>();
+                uint image = 0;
+                bool array = false, clamp = false;
+                for (int i = 5; i < w.Length && w[i] >> 16 != 0; i += (int)(w[i] >> 16))
+                {
+                    uint op = w[i] & 0xffff, wc = w[i] >> 16;
+                    if (op == 43 && wc == 4) constants[w[i + 2]] = w[i + 3];
+                    if (op == 25 && w[i + 7] == 2) image = w[i + 1];   // OpTypeImage, Sampled = 2
+                    if (op == 28 && w[i + 2] == image && constants.GetValueOrDefault(w[i + 3]) == 65) array = true;
+                    if (op == 12 && wc == 7 && w[i + 4] == 38 && constants.GetValueOrDefault(w[i + 6]) == 64) clamp = true;   // GLSL.std.450 UMin
+                }
+                return array && clamp;
+            }
+            ulong Store(int dim) => (SustRgba(4, 0, 0, dim) & ~(1UL << 51)) | (8UL << 39);
+            byte[] StoreRequest(int dim) => RequestJson(profile, "compute", 2, 1, "image-pool",
+                cs: ComputeOps(0xF0C8000002170008UL, Fadd32i(0, 0f), Fadd32i(1, 0f), Store(dim)));
+            try
+            {
+                byte[] store = DirectShaderCompiler.Compile(StoreRequest(3));
+                using JsonDocument doc = ParseResult(store);
+                var content = doc.RootElement.GetProperty("content");
+                var b = content.GetProperty("bindings").EnumerateArray().Single(x => x.GetProperty("kind").GetString() == "image");
+                Check(b.GetProperty("pool").GetString() == "image" && b.GetProperty("stage").GetString() == "cs" &&
+                      b.GetProperty("count").GetInt32() == 64 && b.GetProperty("rw").GetBoolean() &&
+                      !b.TryGetProperty("slot", out _) && StorageImageDecl(content.GetProperty("stages")[0]).images == 1,
+                      "compute storage image pool preserves write access, declaration and count");
+                Check(HasImageTail(content.GetProperty("stages")[0]), "imageStore out of range goes to dummy slot 64");
+            }
+            catch (Exception e) { Check(false, "compute storage image pool: " + e.Message); }
+            try
+            {
+                // SULD.B 的结果写到存储缓冲，只读图像不应记成写池。
+                ulong load = (SuldRgba(2, 4, 0) & ~(1UL << 51)) | (8UL << 39);
+                byte[] read = DirectShaderCompiler.Compile(RequestJson(profile, "compute", 2, 1, "image-pool-read",
+                    cs: ComputeOps(0xEF9500310007FF00UL, 0xF0C8000002170008UL, Fadd32i(4, 0f), Fadd32i(5, 0f), load, 0xEEDC200000070002UL),
+                    csCbUse: 1));
+                using JsonDocument doc = ParseResult(read);
+                var b = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().Single(x => x.GetProperty("kind").GetString() == "image");
+                Check(b.GetProperty("pool").GetString() == "image" && !b.GetProperty("rw").GetBoolean(), "read-only compute storage image pool");
+                Check(HasImageTail(doc.RootElement.GetProperty("content").GetProperty("stages")[0]), "imageLoad out of range goes to dummy slot 64");
+            }
+            catch (Exception e) { Check(false, "read-only storage image pool: " + e.Message); }
+            try
+            {
+                // 同一支 CS 先按句柄采样再写图像。两张贴图表都给尾项，采样器的独立长度查询不应跟着变。
+                byte[] mixed = DirectShaderCompiler.Compile(RequestJson(profile, "compute", 2, 1, "image-pool-mixed",
+                    cs: ComputeOps(0xF0C8000002170008UL, Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), TexBindless2D(4, 2, 8),
+                                   Fadd32i(0, 0f), Fadd32i(1, 0f), Store(3))));
+                using JsonDocument doc = ParseResult(mixed);
+                var content = doc.RootElement.GetProperty("content");
+                var pools = content.GetProperty("bindings").EnumerateArray().Where(x => x.TryGetProperty("pool", out _))
+                    .ToDictionary(x => x.GetProperty("pool").GetString(), x => x.GetProperty("count").GetInt32());
+                Check(pools["image"] == 64 && pools["texture"] == 64 && pools["sampler"] == 8 &&
+                      HasImageTail(content.GetProperty("stages")[0]), "mixed image, texture and sampler pools");
+            }
+            catch (Exception e) { Check(false, "mixed compute pools: " + e.Message); }
+            void RejectImagePool(byte[] request, string reason)
+            {
+                try { DirectShaderCompiler.Compile(request); Check(false, "accepted " + reason); }
+                catch (DirectCompileException e)
+                { Check(e.Code == "UNSUPPORTED_PROGRAM" && e.Message.Contains(reason), reason + ": " + e.Code + " " + e.Message); }
+            }
+            string large = Encoding.UTF8.GetString(StoreRequest(3)).Replace("\"textureArrayLength\":64", "\"textureArrayLength\":65535");
+            RejectImagePool(Encoding.UTF8.GetBytes(large), "invalid storage image pool length");
+            RejectImagePool(StoreRequest(1), "buffer storage image pool");
+            RejectImagePool(RequestJson(profile, "graphics", 1, 1, "fs-image-pool", vs,
+                Guest(true, new[] { Ald(1, 0, 8), Store(3) }, new[] { 1 })), "graphics storage image pool");
+        }
         // 按位读（SULD.D）浮点贴图的存储图像：设备支持无格式读时声明 Unknown + uint（回放按贴图字节数绑 uint 视图），
         //   不支持时保留按读大小的 R32ui（回放按声明格式能建就建、建不了报名跳过）。读的是 1x1 RG32F 曝光那一类（空轨 2nd update 核同形）。
         {
