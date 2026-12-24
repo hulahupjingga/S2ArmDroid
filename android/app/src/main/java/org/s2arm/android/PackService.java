@@ -194,7 +194,7 @@ public final class PackService extends Service {
             Runtime.getRuntime().availableProcessors());
         // Reuse an existing, usable app-private environment regardless of the
         // APK's payload stamp. The stamp is only needed to provision a missing
-        // or incomplete environment; an ordinary app update must not rebuild it.
+        // folder; an ordinary app update must not compare stamps or rebuild it.
         boolean hasEnvironment = payload.files().isDirectory();
         if (hasEnvironment && !environmentReady(payload, apk)) {
             throw new OnDevicePack.Failure("pack-env 文件夹存在，但基础运行文件不完整；不会自动下载或覆盖。"
