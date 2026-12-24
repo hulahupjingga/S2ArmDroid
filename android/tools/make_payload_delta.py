@@ -39,7 +39,7 @@ def main():
         subprocess.run(["tar", "-xzf", args.payload, "-C", tmp, "tool/s2a"], check=True)
         staged = Path(tmp) / "tool/s2a"
         raw = git("diff", "--name-status", "-z", "--find-renames", args.base, args.head, "--", *ROOTS)
-        fields = raw.split("\\0")
+        fields = raw.split("\0")
         changes = []
         i = 0
         while i < len(fields) and fields[i]:
