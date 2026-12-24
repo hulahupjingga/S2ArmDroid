@@ -27,7 +27,7 @@ def main():
     files_root.mkdir(parents=True)
 
     raw = git("diff", "--name-status", "-z", "--find-renames", args.base, args.head, "--", *ROOTS)
-    fields = raw.split("\\0")
+    fields = raw.split("\0")
     changes, i = [], 0
     while i < len(fields) and fields[i]:
         status = fields[i]; i += 1
@@ -123,20 +123,20 @@ def main():
                 copied.append(rel)
 
     def write_list(name, values):
-        (out / name).write_text("\\n".join(sorted(set(values))) + ("\\n" if values else ""))
+        (out / name).write_text("\n".join(sorted(set(values))) + ("\n" if values else ""))
     write_list("CHANGED_FILES.txt", copied)
     write_list("DELETIONS.txt", deleted)
     write_list("SKIPPED.txt", skipped)
     write_list("REPLACE_DIRECTORIES.txt", replacements)
     write_list("UNMAPPED_BUILD_INPUTS.txt", unmapped)
     (out / "README.txt").write_text(
-        "Optional manual delta. It is NOT downloaded or required by the APK.\\n"
-        "Merge files/ into the existing app-private pack-env directory, preserving relative paths.\\n"
-        "Before merging, remove directories listed in REPLACE_DIRECTORIES.txt.\\n"
-        "Apply DELETIONS.txt by removing those relative paths from pack-env.\\n"
-        "Generated outputs are included for the build inputs mapped in this script.\\n"
-        "Review UNMAPPED_BUILD_INPUTS.txt: listed builder changes have no safe automatic output mapping.\\n"
-        "A missing pack-env still needs a complete bootstrap payload; this delta is not a first-install environment.\\n"
+        "Optional manual delta. It is NOT downloaded or required by the APK.\n"
+        "Merge files/ into the existing app-private pack-env directory, preserving relative paths.\n"
+        "Before merging, remove directories listed in REPLACE_DIRECTORIES.txt.\n"
+        "Apply DELETIONS.txt by removing those relative paths from pack-env.\n"
+        "Generated outputs are included for the build inputs mapped in this script.\n"
+        "Review UNMAPPED_BUILD_INPUTS.txt: listed builder changes have no safe automatic output mapping.\n"
+        "A missing pack-env still needs a complete bootstrap payload; this delta is not a first-install environment.\n"
     )
     if proc.returncode not in (0, 2):
         raise SystemExit(proc.stderr.decode("utf-8", "replace"))
