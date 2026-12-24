@@ -41,7 +41,7 @@ final class OnDevicePack {
     /** 开发期推进手机的环境包：&lt;media&gt;/payload.pkg（有就先用它，sha256 照样由 rebuild 核）。 */
     static final String LOCAL_PAYLOAD = "payload.pkg";
     /**
-     * 下载地址（按顺序试）：按版本钉死、不用 latest——APK 带的 payload-stamp 只对应它自己那一版的 payload.pkg。
+     * 首次安装 / pack-env 缺失时的引导下载地址（按顺序试）：按版本钉死、不用 latest——APK 带的 payload-stamp 对应它自己那一版的 payload.pkg。
      * %1$s = App 自己的 versionName；版本目录 / 标签同电脑端更新器（pack/jobs/updater.py R2_DOWNLOAD / RELEASE_DOWNLOAD：v&lt;版本&gt;）。
      * 先官方发版域名（R2），不通再 GitHub Release。sha256 照样由 PackPayload.rebuild 按 APK 带的戳记核。
      */
