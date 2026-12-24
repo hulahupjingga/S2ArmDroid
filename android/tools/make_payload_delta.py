@@ -45,7 +45,9 @@ def main():
             derived += ["rootfs/usr/lib/s2a"]
         if rel.startswith("android/builder/shmredirect/"):
             derived += ["tool/lib"]
-        if rel.startswith("android/builder/prebuilt_vklib") or rel.startswith("graphics/tools/direct/vklib/"):
+        if rel.startswith("android/builder/prebuilt_vklib"):
+            derived += ["tool/s2a/Binaries/Prepare/dsh_vklib", "tool/lib", "rootfs/usr/lib/s2a"]
+        elif rel.startswith("graphics/tools/direct/vklib/"):
             derived += ["tool/s2a/Binaries/Prepare/dsh_vklib"]
         if rel.startswith("android/builder/prebuilt_host") or rel.startswith("android/builder/hostguest/"):
             derived += ["tool/s2a/Binaries/Prepare/host"]
