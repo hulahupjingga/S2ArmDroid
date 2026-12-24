@@ -139,10 +139,12 @@ jobs:
           # The project release mechanism is apk_sign.py (v2, standard library),
           # not Gradle's temporary build keystore / a second apksigner pass.
           python3 android/tools/apk_sign.py sign "$APK"
+          # Verify the APK Signature Scheme v2 block with the same pinned
+          # Android build-tools used to build the app.
           docker run --rm --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/src" \
             --entrypoint bash s2arm-android-build:1 -euc '
-              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "/src/'"$APK"'"
+              "$ANDROID_HOME/build-tools/$S2A_ANDROID_BUILD_TOOLS/apksigner" verify "/src/'"$APK"'"
             '
 
           mkdir -p dist
