@@ -186,15 +186,46 @@ public final class PackService extends Service {
 
     private File[] run(File files, File media, OnDevicePack.Listener listener) throws IOException, InterruptedException {
         PackPayload payload = new PackPayload(new File(files, "pack-env"));
-        // Existing app-private pack-env is the user's installed Linux environment.
-        // App commits do not invalidate it: only a missing environment requires
-        // provisioning. Never download or replace it as a side effect of an APK update.
-        if (!payload.files().isDirectory()) {
-            throw new OnDevicePack.Failure(
-                "手机出包环境不存在（" + payload.files() + "）。此安装没有可复用的 pack-env；"
-                + "请先手动安装完整基础环境。普通 App 更新不会下载或重建环境。");
+        // Reuse an existing, usable app-private environment regardless of the
+        // APK's payload stamp. The stamp is only needed to provision a missing
+        // or incomplete environment; an ordinary app update must not rebuild it.
+        boolean reuse = payload.files().isDirectory() && environmentReady(payload, apk);
+        if (reuse) {
+            listener.line("[环境] 复用已有 pack-env（不因 APK / payload 戳记变化而下载或重建）：" + payload.files());
+        } else {
+            if (payload.files().isDirectory()) {
+                listener.line("[环境] 现有 pack-env 不完整，需恢复环境");
+            } else {
+                listener.line("[环境] 没有 pack-env，首次安装需要基础环境");
+            }
+            String stamp;
+            Map<String, Object> manifest;
+            try (InputStream s = getAssets().open(PackPayload.STAMP_ASSET);
+                 InputStream m = getAssets().open(PackPayload.MANIFEST_ASSET)) {
+                stamp = PackPayload.readStamp(s);
+                manifest = Json.object(Json.parse(OnDevicePack.read(m)), PackPayload.MANIFEST_ASSET);
+            } catch (java.io.FileNotFoundException none) {
+                throw new OnDevicePack.Failure(getString(R.string.odpack_no_payload), none);
+            }
+            listener.step(OnDevicePack.Step.DOWNLOAD, -1);
+            String version;
+            try {
+                version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+                throw new OnDevicePack.Failure("读不出本 App 的版本号", e);
+            }
+            File[] pkg = OnDevicePack.obtainPayload(media, files, version, OnDevicePack::download, listener);
+            listener.line("[环境] 环境包 " + pkg[0] + "（" + pkg[0].length() + " 字节）");
+            listener.step(OnDevicePack.Step.PREPARE, 0);
+            payload.rebuild(pkg[0], stamp, OnDevicePack.payloadBytes(manifest), OnDevicePack.payloadSha(manifest),
+                (program, args, out) -> {
+                    OnDevicePack.Run run = guest(payload, envOf(payload, apk), guest, program, args,
+                        t -> { out.append(t).append('\\n'); listener.line(t); });
+                    return run.code;
+                },
+                percent -> listener.step(OnDevicePack.Step.PREPARE, percent));
+            if (pkg[1] != null && !pkg[1].delete()) listener.line("[环境] 删不掉下载的环境包：" + pkg[1]);
         }
-        listener.line("[环境] 复用已有 pack-env：" + payload.files());
         PackEnv env = envOf(payload, apk);
         android.net.Uri tree = PackSource.tree(this);
         if (tree == null) throw new OnDevicePack.Failure(getString(R.string.odpack_no_folder));
@@ -204,6 +235,22 @@ public final class PackService extends Service {
             return OnDevicePack.pack(payload, source, media, new File(files, "pack-out"), System.currentTimeMillis(),
                 (program, args, lines) -> guest(payload, env, guest, program, args, lines::line), listener);
         }
+    }
+
+    /** Existing environment is reusable only if the core runtime and all entry-point files still exist. */
+    private static boolean environmentReady(PackPayload payload, File apk) {
+        try {
+            envOf(payload, apk); // validates the guest linker and execve shim
+        } catch (OnDevicePack.Failure invalid) {
+            return false;
+        }
+        return payload.python().isFile()
+            && new File(payload.rootfs(), "usr/bin/bash").isFile()
+            && new File(payload.tool(), "tools/fd_exec.py").isFile()
+            && new File(payload.tool(), "tools/two_piece.py").isFile()
+            && new File(payload.s2a(), "pack/oneclick/oneclick.sh").isFile()
+            && payload.fonts().isDirectory()
+            && new File(payload.s2a(), "Binaries/Android/engine/identity.json").isFile();
     }
 
     /** 执行内核的环境（环境包解开之后才齐）。 */
