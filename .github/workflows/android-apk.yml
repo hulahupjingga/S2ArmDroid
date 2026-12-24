@@ -38,7 +38,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             clang lld llvm binutils-aarch64-linux-gnu \
-            cmake ninja-build python3-venv
+            cmake ninja-build python3-venv python3-pip rsync
 
       - name: Build pinned Android toolchain image
         run: docker build --tag s2arm-android-build:1 android/docker
@@ -46,9 +46,6 @@ jobs:
       - name: Prepare the game-independent on-device packaging payload
         env:
           S2ARM_REF: ${{ github.sha }}
-          RELEASE_KEYSTORE_B64: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
-          S2ARM_ANDROID_RELEASE_KEYSTORE: /cache/android-user/s2arm-release.p12
         run: |
           set -euo pipefail
           export S2A_BUILD_CACHE="$RUNNER_TEMP/s2arm-build-cache"
@@ -75,77 +72,37 @@ jobs:
           export S2A_PREBUILT_HOST="$S2A_PREBUILT_VKLIB_OUT/host"
 
           mkdir -p "$S2A_BUILD_CACHE" "$S2A_BUILDER_CACHE"
-          # Keep one signing identity for the APK in this build cache. When
-          # repository secrets are configured, reuse that long-lived key;
-          # otherwise create a run-local key (suitable for CI/testing only).
-          docker volume create s2arm-android-build-cache >/dev/null
-          docker run --rm --user "$(id -u):$(id -g)" \
-            --mount type=volume,source=s2arm-android-build-cache,target=/cache \
-            --env RELEASE_KEYSTORE_B64 --env RELEASE_KEYSTORE_PASSWORD \
-            --entrypoint bash s2arm-android-build:1 -euc '
-              mkdir -p "$ANDROID_USER_HOME"
-              key="$ANDROID_USER_HOME/s2arm-release.p12"
-              pass="$key.pass"
-              if [ -n "${RELEASE_KEYSTORE_B64:-}" ] || [ -n "${RELEASE_KEYSTORE_PASSWORD:-}" ]; then
-                test -n "${RELEASE_KEYSTORE_B64:-}" && test -n "${RELEASE_KEYSTORE_PASSWORD:-}" || {
-                  echo "Both release signing secrets are required" >&2; exit 2;
-                }
-                printf %s "$RELEASE_KEYSTORE_B64" | base64 -d > "$key"
-                printf %s "$RELEASE_KEYSTORE_PASSWORD" > "$pass"
-                chmod 600 "$key" "$pass"
-              elif [ ! -s "$key" ] || [ ! -s "$pass" ]; then
-                umask 077
-                od -An -N24 -tx1 /dev/urandom | tr -d " \n" > "$pass"
-                keytool -genkeypair -storetype PKCS12 -keystore "$key" -alias s2arm \
-                  -keyalg RSA -keysize 3072 -validity 36500 -dname "CN=S2Arm player build" \
-                  -storepass:file "$pass" -keypass:file "$pass"
-                chmod 600 "$key" "$pass"
-                echo "::warning::No persistent signing secrets configured; this run uses a temporary signing identity. Configure S2ARM_ANDROID_RELEASE_KEYSTORE_B64 and S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD to preserve install/update identity across runs."
-              fi
-            '
-          # These archives and the arm64 sysroot are pinned and checksum-verified
-          # by fetch_inputs.sh against android/builder/inputs.lock.
           bash android/builder/fetch_inputs.sh nixport-sysroot-arm64
-          # Exact host SDK version used by the Android compiler/payload scripts.
-          bash android/cs/build.sh --prepare-sdk
-          # The host scripts bootstrap their pinned linux-x64 SDK into this cache.
-          unset S2A_DOTNET
 
-          # The payload identity and APK identity must come from the same
-          # direct-identity build using the pinned Android toolchain image.
-          export S2ARM_ANDROID_IMAGE=s2arm-android-build:1
-          export S2ARM_ANDROID_CACHE=s2arm-android-build-cache
-          export S2ARM_ANDROID_CS_SERVICES=static
-          export S2ARM_ANDROID_VK_ENGINE=1
-          export S2ARM_ANDROID_VK_BACKEND=nvk
+          # This is the SDK for host-side publishing tools (linux-x64), installed
+          # and SHA-512 checked by the project's own cs/build.sh helper.
+          bash android/cs/build.sh --prepare-sdk
+          export S2A_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
+          test -x "$S2A_DOTNET"
+
+          # Build compiler identity using the official pinned Docker backend.
           bash android/docker/build.sh --direct-identity
           test -s "$S2A_ENGINE/identity.json"
 
-          # Cross-build all linux-arm64 tools required by the on-device packer.
-          # Supply the same pinned Capstone/LZ4 source archives to the
-          # linux-arm64 rewriter build. Do not let an x86_64 host cross-GCC
-          # without a matching libc sysroot get selected implicitly.
+          # Prebuild guest binaries against the pinned Debian 13 sysroot. Avoid
+          # Ubuntu's bare aarch64-linux-gnu-gcc: it has no libc startup objects.
           python3 runtime/rewriter/prepare_deps.py "$S2A_REWRITER_DEPS"
-          export S2A_REWRITE_CC=/usr/bin/aarch64-linux-gnu-gcc
-          export S2A_REWRITE_SYSROOT="$S2A_DSX_SYSROOT"
-          # Host-side cross-publish tools need the linux-x64 .NET SDK at the
-          # path established by android/cs/build.sh --print-dotnet.
-          export S2A_DOTNET="$S2A_BUILD_CACHE/dotnet/10.0.403/dotnet"
-          test -x "$S2A_DOTNET"
+          export S2A_REWRITE_CC=/usr/bin/clang
+          # build_payload_bin uses the clang branch when S2A_DSX_CLANG is set.
           bash android/builder/build_payload_bin.sh
           bash android/builder/prebuilt_vklib.sh
           bash android/builder/prebuilt_host.sh
           bash android/builder/prebuilt_tools.sh
 
-          # Generate the shared fonts from pinned upstream archives and pinned
-          # font tooling; build_payload.sh embeds these exact files.
+          # Shared fonts: the generator itself checks these exact versions.
           python3 -m venv "$RUNNER_TEMP/s2arm-font-venv"
           "$RUNNER_TEMP/s2arm-font-venv/bin/pip" install --disable-pip-version-check \
-            fonttools==4.67.0 skia-pathops==0.9.2
+            -r pack/fonts/requirements.txt
           mkdir -p "$S2A_FONTS"
           "$RUNNER_TEMP/s2arm-font-venv/bin/python" pack/fonts/make_open_fonts.py "$S2A_FONTS"
 
-          # Assemble the real on-device packaging payload (not a test-only APK).
+          # Produce the actual phone-side toolchain payload, including identity,
+          # fonts, sidecar-verified prebuilts, payload stamp and manifest.
           bash android/builder/build_payload.sh
           test -s "$S2A_BUILDER_OUT/payload.pkg"
           test -s "$S2A_BUILDER_OUT/payload-stamp"
@@ -157,7 +114,6 @@ jobs:
           S2ARM_ANDROID_IMAGE: s2arm-android-build:1
           S2ARM_ANDROID_CACHE: s2arm-android-build-cache
           S2ARM_ANDROID_CS_SERVICES: static
-          S2ARM_ANDROID_RELEASE_KEYSTORE: /cache/android-user/s2arm-release.p12
           S2ARM_ANDROID_VK_ENGINE: "1"
           S2ARM_ANDROID_VK_BACKEND: nvk
         run: |
