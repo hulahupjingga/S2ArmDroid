@@ -186,41 +186,15 @@ public final class PackService extends Service {
 
     private File[] run(File files, File media, OnDevicePack.Listener listener) throws IOException, InterruptedException {
         PackPayload payload = new PackPayload(new File(files, "pack-env"));
-        String stamp;
-        Map<String, Object> manifest;
-        try (InputStream s = getAssets().open(PackPayload.STAMP_ASSET); InputStream m = getAssets().open(PackPayload.MANIFEST_ASSET)) {
-            stamp = PackPayload.readStamp(s);
-            manifest = Json.object(Json.parse(OnDevicePack.read(m)), PackPayload.MANIFEST_ASSET);
-        } catch (java.io.FileNotFoundException none) {
-            throw new OnDevicePack.Failure(getString(R.string.odpack_no_payload), none);   // 构建没带出包环境（engine_template.py 缺 --payload-dir 已判红）
+        // Existing app-private pack-env is the user's installed Linux environment.
+        // App commits do not invalidate it: only a missing environment requires
+        // provisioning. Never download or replace it as a side effect of an APK update.
+        if (!payload.files().isDirectory()) {
+            throw new OnDevicePack.Failure(
+                "手机出包环境不存在（" + payload.files() + "）。此安装没有可复用的 pack-env；"
+                + "请先手动安装完整基础环境。普通 App 更新不会下载或重建环境。");
         }
-        File apk = new File(getApplicationInfo().sourceDir);
-        ActivityManager.MemoryInfo mem = new ActivityManager.MemoryInfo();
-        getSystemService(ActivityManager.class).getMemoryInfo(mem);
-        Map<String, String> guest = payload.guestVariables(Math.round(mem.totalMem / (double) (1L << 30)), mem.availMem >> 20,
-            Runtime.getRuntime().availableProcessors());
-        listener.line("[环境] 期望戳记 " + stamp + "，本机 " + (payload.storedStamp().isEmpty() ? "（没有）" : payload.storedStamp())
-            + "；S2A_NCPU=" + guest.get("S2A_NCPU") + " 内存 " + guest.get("S2A_MEM_TOTAL_GB") + " GB");
-        if (payload.needsRebuild(stamp)) {
-            listener.step(OnDevicePack.Step.DOWNLOAD, -1);
-            String version;
-            try {
-                version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-            } catch (android.content.pm.PackageManager.NameNotFoundException e) {
-                throw new OnDevicePack.Failure("读不出本 App 的版本号", e);
-            }
-            File[] pkg = OnDevicePack.obtainPayload(media, files, version, OnDevicePack::download, listener);
-            listener.line("[环境] 环境包 " + pkg[0] + "（" + pkg[0].length() + " 字节）");
-            listener.step(OnDevicePack.Step.PREPARE, 0);
-            payload.rebuild(pkg[0], stamp, OnDevicePack.payloadBytes(manifest), OnDevicePack.payloadSha(manifest),
-                (program, args, out) -> {
-                    OnDevicePack.Run r = guest(payload, envOf(payload, apk), guest, program, args,
-                        t -> { out.append(t).append('\n'); listener.line(t); });
-                    return r.code;
-                },
-                p -> listener.step(OnDevicePack.Step.PREPARE, p));
-            if (pkg[1] != null && !pkg[1].delete()) listener.line("[环境] 删不掉下载的环境包：" + pkg[1]);
-        }
+        listener.line("[环境] 复用已有 pack-env：" + payload.files());
         PackEnv env = envOf(payload, apk);
         android.net.Uri tree = PackSource.tree(this);
         if (tree == null) throw new OnDevicePack.Failure(getString(R.string.odpack_no_folder));
