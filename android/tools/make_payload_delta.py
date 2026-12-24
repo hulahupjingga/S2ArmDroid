@@ -59,7 +59,12 @@ def main():
             derived += ["rootfs", "tool/toolchain/dotnet"]
         if rel.startswith("android/builder/build_payload_bin"):
             derived += ["tool/nx_unpack", "tool/bin"]
-        if rel in ("android/builder/build_payload.sh", "android/builder/fetch_inputs.sh"):
+        if rel.startswith("android/builder/") and not any(rel.startswith(prefix) for prefix in (
+            "android/builder/execld/", "android/builder/shmredirect/",
+            "android/builder/prebuilt_vklib", "android/builder/prebuilt_host",
+            "android/builder/prebuilt_tools", "android/builder/hostguest/",
+            "android/builder/build_payload_bin",
+        )) and rel != "android/builder/inputs.lock":
             unmapped.append(rel)
 
     derived = sorted(set(derived))
