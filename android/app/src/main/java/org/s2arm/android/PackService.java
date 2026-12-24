@@ -195,15 +195,16 @@ public final class PackService extends Service {
         // Reuse an existing, usable app-private environment regardless of the
         // APK's payload stamp. The stamp is only needed to provision a missing
         // or incomplete environment; an ordinary app update must not rebuild it.
-        boolean reuse = payload.files().isDirectory() && environmentReady(payload, apk);
+        boolean hasEnvironment = payload.files().isDirectory();
+        if (hasEnvironment && !environmentReady(payload, apk)) {
+            throw new OnDevicePack.Failure("pack-env 文件夹存在，但基础运行文件不完整；不会自动下载或覆盖。"
+                + "请手动补齐 payload delta：" + payload.files());
+        }
+        boolean reuse = hasEnvironment;
         if (reuse) {
             listener.line("[环境] 复用已有 pack-env（不因 APK / payload 戳记变化而下载或重建）：" + payload.files());
         } else {
-            if (payload.files().isDirectory()) {
-                listener.line("[环境] 现有 pack-env 不完整，需恢复环境");
-            } else {
-                listener.line("[环境] 没有 pack-env，首次安装需要基础环境");
-            }
+            listener.line("[环境] 没有 pack-env，首次安装需要完整基础环境");
             String stamp;
             Map<String, Object> manifest;
             try (InputStream s = getAssets().open(PackPayload.STAMP_ASSET);
