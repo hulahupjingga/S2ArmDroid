@@ -162,7 +162,7 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" \
             --mount "type=bind,source=$PWD,target=/src" \
             --mount type=volume,source=s2arm-android-build-cache,target=/cache \
-            --env APK --env SIGNED_APK \
+            --env "APK=$APK" --env "SIGNED_APK=$SIGNED_APK" \
             --entrypoint bash s2arm-android-build:1 -euc '
               "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
                 --ks "$ANDROID_USER_HOME/s2arm-release.p12" \
