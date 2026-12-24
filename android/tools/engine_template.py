@@ -63,7 +63,9 @@ def check_universal(apk):
         raise ValueError('通用 App 还带着 APK 签名块')
 
 
-def build(out, payload_dir=None):
+def build(out, payload_dir=None, variant='release'):
+    if variant not in ('release', 'debug'):
+        raise ValueError(f'不支持的 Android 构建类型：{variant}')
     out = Path(out).resolve()
     if out.exists():
         raise ValueError(f'{out} 已存在；换一个目录')
@@ -77,11 +79,12 @@ def build(out, payload_dir=None):
         subprocess.run(['bash', str(builder)], env=env, check=True)
         start_ns = time.time_ns()
         payload = ['-Ps2arm.payloadDir=' + str(Path(payload_dir).resolve())] if payload_dir else []
+        task_variant = variant.capitalize()
         subprocess.run(['bash', str(builder), '-Ps2arm.nativeMode=game', *payload, ':app:clean',
-                        ':app:assembleRelease', ':app:lintRelease'], env=env, check=True)
-        built = src / pkg.apk_output('release')
+                        f':app:assemble{task_variant}', f':app:lint{task_variant}'], env=env, check=True)
+        built = src / pkg.apk_output(variant)
         pkg.verify_game_provider(src, start_ns, built, containerized=backend == 'docker')
-        pkg.verify_native_optimized(src, 'release', start_ns)
+        pkg.verify_native_optimized(src, variant, start_ns)
         stage = Path(tmp) / 'engine'
         stage.mkdir()
         apk = stage / APK_NAME
@@ -97,6 +100,7 @@ def build(out, payload_dir=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--out', required=True)
+    p.add_argument('--variant', choices=('release', 'debug'), default='release', help='Android build variant (default: release)')
     g = p.add_mutually_exclusive_group()
     g.add_argument('--payload-dir', help='build_payload.sh 的输出目录（payload-stamp + manifest.json）；对外发的 APK 必给')
     g.add_argument('--without-payload', action='store_true', help='内部一次性测试包：不带手机出包环境（这样的 APK 不得对外发）')
@@ -108,7 +112,7 @@ def main():
     if a.without_payload:
         print('【黄】--without-payload：这个 APK 不带手机出包环境，只能内部测试用，不得对外发', file=sys.stderr)
     try:
-        doc = build(a.out, a.payload_dir)
+        doc = build(a.out, a.payload_dir, a.variant)
     except subprocess.CalledProcessError as error:
         print(f'【红】通用 App 构建步骤失败，退出码 {error.returncode}', file=sys.stderr)
         return 1
