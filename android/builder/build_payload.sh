@@ -531,13 +531,19 @@ echo ">> python libs (aarch64 / cp313 wheels)"
 # externally-managed Ubuntu system Python. The wheels are still selected
 # for the guest's aarch64 / CPython 3.13 target and installed only under
 # the staging payload directory.
-PIP_BIN=${S2A_PIP:-python3 -m pip}
-read -r -a PIP_CMD <<< "$PIP_BIN"
-"${PIP_CMD[@]}" install -q --no-compile --target "$work/tool/pylibs" \
-    --platform manylinux_2_28_aarch64 --platform manylinux_2_27_aarch64 \
-    --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
-    --python-version 3.13 --implementation cp --abi cp313 --only-binary=:all: \
-    $PY_DEPS
+if [[ -n ${S2A_PIP:-} ]]; then
+    "$S2A_PIP" install -q --no-compile --target "$work/tool/pylibs" \
+        --platform manylinux_2_28_aarch64 --platform manylinux_2_27_aarch64 \
+        --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
+        --python-version 3.13 --implementation cp --abi cp313 --only-binary=:all: \
+        $PY_DEPS
+else
+    python3 -m pip install -q --no-compile --target "$work/tool/pylibs" \
+        --platform manylinux_2_28_aarch64 --platform manylinux_2_27_aarch64 \
+        --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
+        --python-version 3.13 --implementation cp --abi cp313 --only-binary=:all: \
+        $PY_DEPS
+fi
 # guest 的 python 自己找到 tool/pylibs：Debian site.py 把 <prefix>/lib/python3/dist-packages 当站点目录，.pth 里的相对行
 #   按站点目录拼（rootfs/usr/lib/python3/dist-packages 上五层 = 环境包根）。不靠 PYTHONPATH：出包的构建环境白名单
 #   （pack/targets/android/package.py）不放行它，宿主带进来的 PYTHONPATH 不许流进 make_pack
