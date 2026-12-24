@@ -92,8 +92,6 @@ def main():
         # archive paths. Map known build inputs to their exact output subtree.
         derived = []
         for status, rel in changes:
-            if status == "D":
-                continue
             if rel.startswith("android/builder/execld/"):
                 derived += ["rootfs/usr/lib/s2a"]
             if rel.startswith("android/builder/shmredirect/"):
@@ -120,7 +118,9 @@ def main():
             src = staged / rel
             dst = files_root / rel
             if not src.exists():
-                raise SystemExit(f"built payload is missing generated output required by changed input: {rel}")
+                deleted.append(rel)
+                replacements.append(rel)
+                continue
             if src.is_dir():
                 if dst.exists():
                     shutil.rmtree(dst)
@@ -141,7 +141,8 @@ def main():
     (out / "SKIPPED.txt").write_text("\n".join(sorted(skipped)) + ("\n" if skipped else ""))
     (out / "README.txt").write_text(
         "Manual source-file delta only. Merge the contents of files/ into the app's existing pack-env directory, preserving paths.\n"
-        "Apply DELETIONS.txt manually by removing those relative paths from pack-env.\n"
+        "Before copying, remove every directory listed in REPLACE_DIRECTORIES.txt; then merge files/ into pack-env.\n"
+        "Also apply DELETIONS.txt by removing those relative paths from pack-env.\n"
         "This delta includes tracked source files plus mapped generated outputs when known build inputs change.\n"
         "Check UNMAPPED_BUILD_INPUTS.txt; any listed builder logic change needs manual generated-output review.\n"
         "Do not use this delta to initialize a missing pack-env; a complete base environment is required.\n"
