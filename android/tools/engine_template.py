@@ -73,12 +73,27 @@ def build(out, payload_dir=None, variant='release'):
     with tempfile.TemporaryDirectory(prefix='.android-engine-', dir=pkg.build_parent(out.parent)) as tmp:
         src = Path(tmp) / 'src'
         pkg.export_sources(src, env)
+        # The Docker backend mounts only the exported source tree at /src. Stage
+        # the two small payload metadata files inside that tree so Gradle can
+        # read them in both Docker and host builds; payload.pkg itself is
+        # downloaded by the app and must not be embedded in the APK.
+        payload_root = None
+        if payload_dir:
+            supplied_payload = Path(payload_dir).resolve()
+            for name in ('payload-stamp', 'manifest.json'):
+                if not (supplied_payload / name).is_file():
+                    raise ValueError(f'手机出包环境目录缺少 {name}：{supplied_payload}')
+            payload_root = src / 'build' / 'android-builder'
+            payload_root.mkdir(parents=True, exist_ok=True)
+            for name in ('payload-stamp', 'manifest.json'):
+                shutil.copyfile(supplied_payload / name, payload_root / name)
         backend = pkg.build_backend(env)
         builder = src / ('android/docker/build.sh' if backend == 'docker' else 'android/host/build.sh')
         subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
         subprocess.run(['bash', str(builder)], env=env, check=True)
         start_ns = time.time_ns()
-        payload = ['-Ps2arm.payloadDir=' + str(Path(payload_dir).resolve())] if payload_dir else []
+        gradle_payload = '/src/build/android-builder' if backend == 'docker' else str(payload_root)
+        payload = ['-Ps2arm.payloadDir=' + gradle_payload] if payload_dir else []
         task_variant = variant.capitalize()
         subprocess.run(['bash', str(builder), '-Ps2arm.nativeMode=game', *payload, ':app:clean',
                         f':app:assemble{task_variant}', f':app:lint{task_variant}'], env=env, check=True)
