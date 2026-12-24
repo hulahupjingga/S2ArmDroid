@@ -18,12 +18,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-apk-{{ github.ref }}
+  group: android-apk-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build {{ inputs.build_type }} APK
+    name: Build ${{ inputs.build_type }} APK
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -37,9 +37,9 @@ jobs:
 
       - name: Compile and verify APK
         env:
-          BUILD_TYPE: {{ inputs.build_type }}
-          RELEASE_KEYSTORE_B64: {{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
-          RELEASE_KEYSTORE_PASSWORD: {{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          RELEASE_KEYSTORE_B64: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
           case "$BUILD_TYPE" in
@@ -88,9 +88,9 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: S2Arm-{{ inputs.build_type }}-universal-apk
+          name: S2Arm-${{ inputs.build_type }}-universal-apk
           path: |
-            dist/S2Arm-{{ inputs.build_type }}-universal.apk
+            dist/S2Arm-${{ inputs.build_type }}-universal.apk
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
