@@ -102,7 +102,10 @@ def build(out, payload_dir=None, variant='release'):
                             str(rewriter_deps)], env=env, check=True)
             env['S2A_REWRITER_DEPS'] = str(rewriter_deps)
         subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
-        subprocess.run(['bash', str(builder)], env=env, check=True)
+        if backend == 'docker':
+            subprocess.run(['bash', str(builder), '--bootstrap'], env=env, check=True)
+        else:
+            subprocess.run(['bash', str(builder)], env=env, check=True)
         start_ns = time.time_ns()
         gradle_payload = '/src/build/android-builder' if backend == 'docker' else str(payload_root)
         payload = ['-Ps2arm.payloadDir=' + gradle_payload] if payload_dir else []
