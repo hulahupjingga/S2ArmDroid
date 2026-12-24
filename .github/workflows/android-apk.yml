@@ -46,6 +46,8 @@ jobs:
       - name: Prepare the game-independent on-device packaging payload
         env:
           S2ARM_REF: ${{ github.sha }}
+          RELEASE_KEYSTORE_B64: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
           export S2A_BUILD_CACHE="$RUNNER_TEMP/s2arm-build-cache"
@@ -65,6 +67,34 @@ jobs:
           export S2A_PREBUILT_HOST="$S2A_PREBUILT_VKLIB_OUT/host"
 
           mkdir -p "$S2A_BUILD_CACHE" "$S2A_BUILDER_CACHE"
+          # Keep one signing identity for the APK in this build cache. When
+          # repository secrets are configured, reuse that long-lived key;
+          # otherwise create a run-local key (suitable for CI/testing only).
+          docker volume create s2arm-android-build-cache >/dev/null
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount type=volume,source=s2arm-android-build-cache,target=/cache \
+            --env RELEASE_KEYSTORE_B64 --env RELEASE_KEYSTORE_PASSWORD \
+            --entrypoint bash s2arm-android-build:1 -euc '
+              mkdir -p "$ANDROID_USER_HOME"
+              key="$ANDROID_USER_HOME/s2arm-release.p12"
+              pass="$key.pass"
+              if [ -n "${RELEASE_KEYSTORE_B64:-}" ] || [ -n "${RELEASE_KEYSTORE_PASSWORD:-}" ]; then
+                test -n "${RELEASE_KEYSTORE_B64:-}" && test -n "${RELEASE_KEYSTORE_PASSWORD:-}" || {
+                  echo "Both release signing secrets are required" >&2; exit 2;
+                }
+                printf %s "$RELEASE_KEYSTORE_B64" | base64 -d > "$key"
+                printf %s "$RELEASE_KEYSTORE_PASSWORD" > "$pass"
+                chmod 600 "$key" "$pass"
+              elif [ ! -s "$key" ] || [ ! -s "$pass" ]; then
+                umask 077
+                od -An -N24 -tx1 /dev/urandom | tr -d " \n" > "$pass"
+                keytool -genkeypair -storetype PKCS12 -keystore "$key" -alias s2arm \
+                  -keyalg RSA -keysize 3072 -validity 36500 -dname "CN=S2Arm player build" \
+                  -storepass:file "$pass" -keypass:file "$pass"
+                chmod 600 "$key" "$pass"
+                echo "::warning::No persistent signing secrets configured; this run uses a temporary signing identity. Configure S2ARM_ANDROID_RELEASE_KEYSTORE_B64 and S2ARM_ANDROID_RELEASE_KEYSTORE_PASSWORD to preserve install/update identity across runs."
+              fi
+            '
           # These archives and the arm64 sysroot are pinned and checksum-verified
           # by fetch_inputs.sh against android/builder/inputs.lock.
           bash android/builder/fetch_inputs.sh nixport-sysroot-arm64
@@ -126,8 +156,19 @@ jobs:
           test -s "$APK"
           # engine_template verifies package identity, no bundled game, payload,
           # game-provider link report, optimized native code and 16 KB alignment.
-          python3 android/tools/apk_sign.py sign "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+          SIGNED_APK="$APK.signed"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$PWD,target=/src" \
+            --mount type=volume,source=s2arm-android-build-cache,target=/cache \
+            --entrypoint bash s2arm-android-build:1 -euc '
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+                --ks "$ANDROID_USER_HOME/s2arm-release.p12" \
+                --ks-pass "file:$ANDROID_USER_HOME/s2arm-release.p12.pass" \
+                --key-pass "file:$ANDROID_USER_HOME/s2arm-release.p12.pass" \
+                --ks-key-alias s2arm --out "/src/'"$SIGNED_APK"'" "/src/'"$APK"'"
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "/src/'"$SIGNED_APK"'"
+            '
+          mv "$SIGNED_APK" "$APK"
 
           mkdir -p dist
           cp "$APK" "dist/S2Arm-$BUILD_TYPE-universal.apk"
