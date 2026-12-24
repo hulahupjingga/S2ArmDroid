@@ -140,6 +140,7 @@ jobs:
           S2ARM_ANDROID_IMAGE: s2arm-android-build:1
           S2ARM_ANDROID_CACHE: s2arm-android-build-cache
           S2ARM_ANDROID_CS_SERVICES: static
+          S2ARM_ANDROID_RELEASE_KEYSTORE: /cache/android-user/s2arm-release.p12
           S2ARM_ANDROID_VK_ENGINE: "1"
           S2ARM_ANDROID_VK_BACKEND: nvk
         run: |
