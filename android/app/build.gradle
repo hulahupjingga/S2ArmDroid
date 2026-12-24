@@ -120,11 +120,9 @@ def thirdPartyLicenseAssets = tasks.register('thirdPartyLicenseAssets', ThirdPar
     outputDirectory.set(layout.buildDirectory.dir('generated/licenses'))
 }
 
-// 设备端出包环境包的戳记：同一次发版先出 payload.pkg（android/builder/build_payload.sh），再把它的 payload-stamp
-// （整个 payload.pkg 的 sha256）与 manifest.json 打进 APK 的 assets/payload/。App 下载 payload.pkg 后、解包前按它核整文件
-// sha256（PackPayload.rebuild），不符就报真实原因、本机旧环境不动。戳记不能写进源码：payload 里带的就是本仓这一提交的源码。
-// -Ps2arm.payloadDir=<build_payload.sh 的输出目录>；不给就不带戳记（App 端读不到戳记时提示这版不能在手机上出包）。
-// 通用 App 构建入口 android/tools/engine_template.py 缺 --payload-dir 判红，只有显式 --without-payload 的内部测试包才不带。
+// 首次安装的完整环境引导元数据：payload-stamp + manifest.json 打进 APK；仅当 app-private pack-env 缺失时使用。
+// 已有环境时 PackService 直接复用，不比较整个 payload.pkg 的戳记，因此普通 APK 更新不会触发下载或重建。
+// -Ps2arm.payloadDir=<build_payload.sh 输出目录>；手动 delta 由 workflow 单独生成，不作为 APK 启动条件。
 abstract class PayloadStampAssetsTask extends DefaultTask {
     @Optional @InputFile abstract RegularFileProperty getStamp()
     @Optional @InputFile abstract RegularFileProperty getManifest()
