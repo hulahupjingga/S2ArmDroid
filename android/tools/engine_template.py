@@ -87,6 +87,16 @@ def build(out, payload_dir=None, variant='release'):
             payload_root.mkdir(parents=True, exist_ok=True)
             for name in ('payload-stamp', 'manifest.json'):
                 shutil.copyfile(supplied_payload / name, payload_root / name)
+        # Prepare pinned native source dependencies in the exported tree. The
+        # official backend builder performs the C# probe and OpenSSL build, but
+        # codec archives and the game-mode rewriter's Capstone/LZ4 sources are
+        # explicit preparation steps and are not part of git archive.
+        subprocess.run(['bash', str(src / 'android/codecs/build.sh'), '--prepare-sources'],
+                       cwd=str(src / 'android'), env=env, check=True)
+        rewriter_deps = src / 'build' / 'rewriter-deps'
+        subprocess.run([sys.executable, str(src / 'runtime/rewriter/prepare_deps.py'),
+                        str(rewriter_deps)], env=env, check=True)
+        env['S2A_REWRITER_DEPS'] = str(rewriter_deps)
         backend = pkg.build_backend(env)
         builder = src / ('android/docker/build.sh' if backend == 'docker' else 'android/host/build.sh')
         subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
